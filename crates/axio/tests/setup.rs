@@ -180,6 +180,86 @@ fn startup_notices_keep_their_order_and_bytes() {
 }
 
 #[test]
+fn mcp_commands_round_trip_without_revealing_environment() {
+    let f = Fixture::new("mcp-config");
+    f.write(
+        "axio-home/mcp.json",
+        r#"{"extra":42,"mcpServers":{
+        "legacy":{"command":"old","enabled":false,"env":{"KEY":"literal-value"}}
+    }}"#,
+    );
+    let run = |args: &[&str]| {
+        let out = f.run(args, "");
+        assert!(out.status.success(), "{}", f.text(&out.stderr));
+        let text = f.text(&out.stdout);
+        assert!(!text.contains("literal-value") && !text.contains("${KEY}"));
+        text
+    };
+    let read =
+        |file| serde_json::from_slice::<Value>(&fs::read(f.root.join(file)).unwrap()).unwrap();
+    run(&[
+        "mcp",
+        "add",
+        "local",
+        "--env",
+        "KEY",
+        "--",
+        "stub",
+        "--flag",
+        "two words",
+    ]);
+    let user = read("axio-home/mcp.json");
+    assert_eq!(user["extra"], 42);
+    assert_eq!(
+        user["mcpServers"]["local"],
+        json!({
+            "command":"stub","args":["--flag","two words"],"env":{"KEY":"${KEY}"}
+        })
+    );
+    assert!(!f.work().join(".mcp.json").exists());
+
+    run(&["mcp", "add", "--project", "local", "--", "project-stub"]);
+    assert_eq!(
+        read("work/.mcp.json")["mcpServers"]["local"]["command"],
+        "project-stub"
+    );
+    assert_eq!(read("axio-home/mcp.json"), user);
+    run(&["mcp", "disable", "local"]);
+    assert!(run(&["mcp", "list"]).contains("local  disabled"));
+    assert!(run(&["mcp", "list", "--project"]).contains("local  project-stub"));
+    run(&["mcp", "enable", "local"]);
+    assert_eq!(
+        read("axio-home/mcp.json")["mcpServers"]["local"],
+        user["mcpServers"]["local"]
+    );
+    run(&["mcp", "enable", "legacy"]);
+    assert!(run(&["mcp", "list"]).contains("legacy  old"));
+    run(&["mcp", "remove", "--project", "local"]);
+    assert!(read("work/.mcp.json")["mcpServers"]["local"].is_null());
+    assert_eq!(
+        read("axio-home/mcp.json")["mcpServers"]["local"],
+        user["mcpServers"]["local"]
+    );
+}
+
+#[test]
+fn concurrent_mcp_adds_preserve_both_entries() {
+    let f = Fixture::new("mcp-concurrent");
+    std::thread::scope(|scope| {
+        for name in ["one", "two"] {
+            let f = &f;
+            scope.spawn(move || {
+                let out = f.run(&["mcp", "add", name, "--", "stub"], "");
+                assert!(out.status.success(), "{}", f.text(&out.stderr));
+            });
+        }
+    });
+    let out = f.run(&["mcp", "list"], "");
+    assert!(out.status.success(), "{}", f.text(&out.stderr));
+    assert_eq!(f.text(&out.stdout), "one  stub\ntwo  stub\n");
+}
+
+#[test]
 fn mcp_and_agents_listings_stop_where_they_did() {
     let f = Fixture::new("listings");
     f.noisy();

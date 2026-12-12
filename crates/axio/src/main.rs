@@ -1,8 +1,12 @@
 mod auth;
 mod child;
+mod cli;
+mod doctor;
 mod export;
+mod handoff;
 mod oauth;
 mod plugin_cli;
+mod settings_cli;
 mod setup;
 mod stdin;
 #[cfg(not(feature = "tui"))]
@@ -17,7 +21,7 @@ pub use axio_core::{
 };
 
 use std::io::{self, BufRead, IsTerminal, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -26,12 +30,16 @@ const USAGE_HEAD: &str = "axio: a minimal coding agent
 Usage: axio [options] [prompt...]
        axio plugin install|list|update|remove ...
        axio import   (use hooks, plugins and MCP servers from other harnesses)
-       axio mcp list | login <name> | logout <name>
+       axio mcp add|remove|list|enable|disable|login|logout
        axio auth list | set <provider> [field] | remove <provider>
        axio profile [name]   (show or set the default profile)
+       axio settings [get <key> | set <key> <value> | list | path]
        axio update [--check]   (install the latest release)
+       axio completions <bash|zsh|fish|powershell>   (print shell completions)
+       axio doctor   (check this installation and its configuration)
        axio export [-s <session>] [-o <file>] [--full]   (a session as Markdown)
-       axio app   (open the desktop app; macOS, in development)
+       axio sessions [--search <text>]   (this directory's saved sessions)
+       axio gui   (the desktop app; axio app is the same command)
        axio acp [--profile <name>] [--trust]   (serve the Agent Client Protocol)
        axio work [options] <task>   (one task with the smallest axio; see --help)
 
@@ -50,6 +58,8 @@ Options:
   -c, --continue        Continue the most recent session in this directory
   -r, --resume          Pick one of this directory's recent sessions
   -s, --session <file>  Continue a session, by its file or its id
+      --fork <id>       Copy a saved session, by its id or file, and continue there
+      --name <title>    Name this session
       --no-session      Do not save this session
       --profile <name>  minimal, standard (default), full or one in
                         ~/.axio/agent/profiles/ (env AXIO_PROFILE)
@@ -73,7 +83,7 @@ Esc or Ctrl-C stops a running turn, Enter during one sends what you typed to
 the model at its next step, Ctrl-D exits. @path attaches a file.
 Commands: /new, /undo, /rewind, /history, /output, /compact, /status, /context, /init,
 /model <model>, /effort <level>, /ultra, /fast, /permissions, /settings, /mcp, /skills, /agents,
-/hooks, /plugins, /session, /help, /quit, plus your own
+/hooks, /plugins, /name <title>, /sessions [text], /fork, /session, /help, /quit, plus your own
 
 ";
 
@@ -114,6 +124,8 @@ struct Args {
     resume_latest: bool,
     pick_session: bool,
     session: Option<PathBuf>,
+    fork: Option<String>,
+    name: Option<String>,
     no_session: bool,
     trust: bool,
     permission_mode: Option<String>,
@@ -147,6 +159,7 @@ impl Args {
                 _ => workspace::Resume::New,
             },
             no_session: self.no_session,
+            name: self.name.clone(),
             inspect: if self.mcp_command.is_some() {
                 Some(workspace::Inspect::Mcp)
             } else if self.list_roles {
@@ -182,13 +195,27 @@ fn parse_args() -> Result<Option<Args>, String> {
     let mut a = Args::default();
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
-        let mut value = |flag: &str| it.next().ok_or(format!("{flag} needs a value"));
-        match arg.as_str() {
-            "-h" | "--help" => {
+        if arg == "--" {
+            a.prompt.extend(it.by_ref());
+            break;
+        }
+        if !arg.starts_with('-') || arg.len() == 1 {
+            a.prompt.push(arg);
+            continue;
+        }
+        let Some(flag) = cli::flag_named(&arg) else {
+            return Err(format!("unknown option {arg}"));
+        };
+        let mut value = |value: Option<cli::Value>| -> Result<String, String> {
+            debug_assert!(value.is_some(), "{} does not take a value", flag.names[0]);
+            it.next().ok_or(format!("{arg} needs a value"))
+        };
+        match flag.id {
+            cli::FlagId::Help => {
                 println!("{}", usage());
                 return Ok(None);
             }
-            "-V" | "--version" => {
+            cli::FlagId::Version => {
                 let dev = option_env!("AXIO_DEV").map(|version| {
                     (
                         version,
@@ -199,29 +226,89 @@ fn parse_args() -> Result<Option<Args>, String> {
                 println!("{}", version_line(env!("CARGO_PKG_VERSION"), dev));
                 return Ok(None);
             }
-            "-p" | "--print" => a.print = true,
-            "--output-format" => a.format = print::Format::parse(&value(&arg)?)?,
-            "-m" | "--model" => a.model = Some(value(&arg)?),
-            "-e" | "--effort" => a.effort = Some(value(&arg)?),
-            "--ultra" => a.ultra = true,
-            "-c" | "--continue" => a.resume_latest = true,
-            "-r" | "--resume" => a.pick_session = true,
-            "-s" | "--session" => a.session = Some(value(&arg)?.into()),
-            "--no-session" => a.no_session = true,
-            "--trust" => a.trust = true,
-            "--permission-mode" => a.permission_mode = Some(value(&arg)?),
-            "--dangerously-skip-permissions" => {
-                a.permission_mode = Some("bypassPermissions".into())
-            }
-            "--profile" => a.profile = Some(value(&arg)?),
-            "--no-project-config" => a.no_project_config = true,
-            "--no-import" => a.no_import = true,
-            "--" => a.prompt.extend(it.by_ref()),
-            s if s.starts_with('-') && s.len() > 1 => return Err(format!("unknown option {s}")),
-            _ => a.prompt.push(arg),
+            cli::FlagId::Print => a.print = true,
+            cli::FlagId::OutputFormat => a.format = print::Format::parse(&value(flag.value)?)?,
+            cli::FlagId::Model => a.model = Some(value(flag.value)?),
+            cli::FlagId::Effort => a.effort = Some(value(flag.value)?),
+            cli::FlagId::Ultra => a.ultra = true,
+            cli::FlagId::Continue => a.resume_latest = true,
+            cli::FlagId::Resume => a.pick_session = true,
+            cli::FlagId::Session => a.session = Some(value(flag.value)?.into()),
+            cli::FlagId::Fork => a.fork = Some(value(flag.value)?),
+            cli::FlagId::Name => a.name = Some(value(flag.value)?),
+            cli::FlagId::NoSession => a.no_session = true,
+            cli::FlagId::Trust => a.trust = true,
+            cli::FlagId::PermissionMode => a.permission_mode = Some(value(flag.value)?),
+            cli::FlagId::SkipPermissions => a.permission_mode = Some("bypassPermissions".into()),
+            cli::FlagId::Profile => a.profile = Some(value(flag.value)?),
+            cli::FlagId::NoProjectConfig => a.no_project_config = true,
+            cli::FlagId::NoImport => a.no_import = true,
         }
     }
     Ok(Some(a))
+}
+
+const MCP_USAGE: &str =
+    "Usage: axio mcp add <name> [--env NAME]... [--project] -- <command> [args...]
+       axio mcp remove|enable|disable <name> [--project]
+       axio mcp list [--project]
+       axio mcp login|logout <name>";
+
+#[cold]
+fn mcp_config(action: &str, args: &[String]) -> Result<ExitCode, String> {
+    let mut args = args.iter().map(String::as_str);
+    let mut project = false;
+    let mut name = None;
+    use serde_json::{Map, Value};
+
+    let mut env = Map::new();
+    while let Some(arg) = args.next() {
+        match arg {
+            "--project" => project = true,
+            "--env" if action == "add" => {
+                let key = args.next().ok_or(MCP_USAGE)?;
+                if key.is_empty() || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                    return Err("--env needs a variable name".into());
+                }
+                env.insert(key.into(), Value::String(format!("${{{key}}}")));
+            }
+            "--" if action == "add" => break,
+            arg if !arg.starts_with('-') && !arg.is_empty() && name.is_none() => name = Some(arg),
+            _ => return Err(MCP_USAGE.into()),
+        }
+    }
+    let home = context::home();
+    let path = if project {
+        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+        settings::project_root(&cwd).join(".mcp.json")
+    } else {
+        home.join("mcp.json")
+    };
+    if action == "list" && name.is_none() {
+        oauth::set_home(&home);
+        let mut config = mcp::Config::default();
+        config.add_file(&path, None)?;
+        mcp_command(&[], &config)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let name = name.ok_or(MCP_USAGE)?;
+    let edit = match action {
+        "add" => {
+            let command = args.next().filter(|s| !s.is_empty()).ok_or(MCP_USAGE)?;
+            let argv = args.map(|arg| Value::String(arg.into())).collect();
+            let mut entry = Map::new();
+            entry.insert("command".into(), Value::String(command.into()));
+            entry.insert("args".into(), Value::Array(argv));
+            entry.insert("env".into(), Value::Object(env));
+            mcp::ConfigEdit::Add(Value::Object(entry))
+        }
+        "remove" => mcp::ConfigEdit::Remove,
+        "enable" => mcp::ConfigEdit::Enabled(true),
+        "disable" => mcp::ConfigEdit::Enabled(false),
+        _ => return Err(MCP_USAGE.into()),
+    };
+    mcp::edit_config(&path, name, edit)?;
+    Ok(ExitCode::SUCCESS)
 }
 
 /// `axio mcp list | login <name> | logout <name>`.
@@ -248,14 +335,8 @@ fn mcp_command(sub: &[String], servers: &mcp::Config) -> Result<(), String> {
         ["list"] | [] => {
             for s in &servers.servers {
                 let how = match &s.url {
-                    Some(url) => format!(
-                        "{url}{}",
-                        if oauth::signed_in(url) {
-                            " (signed in)"
-                        } else {
-                            ""
-                        }
-                    ),
+                    Some(url) if oauth::signed_in(url) => format!("{} (signed in)", s.transport()),
+                    Some(_) => s.transport().into(),
                     None => [s.command.as_str()]
                         .into_iter()
                         .chain(s.args.iter().map(String::as_str))
@@ -263,6 +344,9 @@ fn mcp_command(sub: &[String], servers: &mcp::Config) -> Result<(), String> {
                         .join(" "),
                 };
                 println!("{}  {how}", s.name);
+            }
+            for server in &servers.disabled {
+                println!("{}  disabled", server.name);
             }
             for skipped in &servers.skipped {
                 println!("skipped: {skipped}");
@@ -284,8 +368,60 @@ fn mcp_command(sub: &[String], servers: &mcp::Config) -> Result<(), String> {
             }
             Ok(())
         }
-        _ => Err("usage: axio mcp list | login <name> | logout <name>".into()),
+        _ => Err(MCP_USAGE.into()),
     }
+}
+
+/// `axio sessions [--search <text>]`: this directory's saved sessions.
+fn sessions_main(
+    args: &[String],
+    home: &std::path::Path,
+    cwd: &std::path::Path,
+) -> Result<(), String> {
+    let mut search = None;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--search" => {
+                search = Some(
+                    it.next()
+                        .map(String::as_str)
+                        .ok_or("--search needs a value")?,
+                );
+            }
+            other => {
+                return Err(format!(
+                    "unknown option {other}; usage: axio sessions [--search <text>]"
+                ));
+            }
+        }
+    }
+    let dir = session::dir_for(home, cwd);
+    let rows = match search {
+        Some(query) => session::search(&dir, query),
+        None => session::recent(&dir, 50),
+    };
+    if rows.is_empty() {
+        println!(
+            "{}",
+            if search.is_some() {
+                "no matching sessions"
+            } else {
+                "no saved sessions"
+            }
+        );
+        return Ok(());
+    }
+    for s in rows {
+        let id = session::plain(s.path.file_stem().and_then(|n| n.to_str()).unwrap_or(""));
+        let shown = s.label();
+        let label: String = session::plain(shown.lines().next().unwrap_or(""))
+            .chars()
+            .take(80)
+            .collect();
+        println!("{id}  {label}");
+    }
+    Ok(())
 }
 
 /// `axio agents`: the sub-agent roles.
@@ -428,6 +564,7 @@ fn main() -> ExitCode {
 /// `axio <command> --help`: the command's usage, for commands that would
 /// otherwise act on the flag or ignore it.
 fn command_help(command: &str) -> Option<&'static str> {
+    cli::command_named(command)?;
     Some(match command {
         "import" => {
             "Usage: axio import\n\nOffers the hooks, plugins and MCP servers found in other harnesses and uses\nthe ones you accept."
@@ -439,17 +576,27 @@ fn command_help(command: &str) -> Option<&'static str> {
             "Usage: axio acp [--profile <name>] [--trust]\n\nServes the Agent Client Protocol on stdin and stdout."
         }
         "update" => update::USAGE,
-        "app" => "Usage: axio app\n\nOpens the desktop app (macOS, in development).",
+        "completions" => {
+            "Usage: axio completions <bash|zsh|fish|powershell>\n\nPrints a completion script generated from axio's command and flag table."
+        }
+        "doctor" => doctor::USAGE,
+        "app" => "Usage: axio app\n\nOpens the desktop app. Same as `axio gui`.",
         #[cfg(feature = "gui")]
         "gui" => axio_gui::USAGE,
+        #[cfg(not(feature = "gui"))]
+        "gui" => "Usage: axio gui\n\nOpens the desktop app. Same as `axio app`.",
         "export" => export::USAGE,
+        "settings" => settings_cli::USAGE,
         "profile" => {
             "Usage: axio profile [name]\n\nShows the default profile, or sets it to <name>: minimal (min), standard,\nfull, or one in ~/.axio/agent/profiles/<name>.json."
         }
         "auth" => auth::USAGE,
         "plugin" => plugin_cli::USAGE,
         "agents" => "Usage: axio agents\n\nLists the sub-agent roles.",
-        "mcp" => "Usage: axio mcp list | login <name> | logout <name>",
+        "mcp" => MCP_USAGE,
+        "sessions" => {
+            "Usage: axio sessions [--search <text>]\n\nLists this directory's saved sessions. --search keeps those whose name or\nfirst prompt contains <text>."
+        }
         "work" => axio_core::work::USAGE,
         _ => return None,
     })
@@ -472,6 +619,24 @@ fn run() -> Result<ExitCode, String> {
     {
         println!("{help}");
         return Ok(ExitCode::SUCCESS);
+    }
+    if all.first().is_some_and(|a| a == "completions") {
+        if all.len() != 2 {
+            return Err("usage: axio completions <bash|zsh|fish|powershell>".into());
+        }
+        let shell = cli::Shell::parse(&all[1])
+            .ok_or("usage: axio completions <bash|zsh|fish|powershell>")?;
+        print!("{}", cli::completion(shell)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    if all.first().is_some_and(|a| a == "doctor") {
+        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+        return doctor::main(&all[1..], &context::home(), &cwd);
+    }
+    // Settings need no session, sign-in or network.
+    if all.first().is_some_and(|a| a == "settings") {
+        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+        return settings_cli::main(&all[1..], &context::home(), &cwd);
     }
     if all.first().is_some_and(|a| a == "import") {
         let home = context::home();
@@ -510,22 +675,10 @@ fn run() -> Result<ExitCode, String> {
     if all.first().is_some_and(|a| a == "update") {
         return update::main(&all[1..]);
     }
-    if all.first().is_some_and(|a| a == "app") {
-        open_app(std::env::consts::OS, |program, args| {
-            std::process::Command::new(program)
-                .args(args)
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-        })?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    // The GPUI app, in a build with the `gui` feature.
-    #[cfg(feature = "gui")]
-    if all.first().is_some_and(|a| a == "gui") {
-        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-        axio_gui::main(&all[1..], &context::home(), &cwd)?;
-        return Ok(ExitCode::SUCCESS);
+    // `ax app` is `ax gui`. With the gui feature the app runs in this
+    // process; without it, both hand off to axio-gui.
+    if all.first().is_some_and(|a| a == "app" || a == "gui") {
+        return gui_command(&all[1..]);
     }
     if all.first().is_some_and(|a| a == "export") {
         let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
@@ -570,7 +723,39 @@ fn run() -> Result<ExitCode, String> {
         plugin_cli::main(&all[1..], &home, &cwd, imported)?;
         return Ok(ExitCode::SUCCESS);
     }
-    let args = if all.first().is_some_and(|a| a == "agents") {
+    if all.first().is_some_and(|a| a == "sessions") {
+        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+        sessions_main(&all[1..], &context::home(), &cwd)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let [command, action, rest @ ..] = all.as_slice()
+        && command == "mcp"
+        && (matches!(action.as_str(), "add" | "remove" | "enable" | "disable")
+            || (action == "list" && rest == ["--project"]))
+    {
+        return mcp_config(action, rest);
+    }
+    // A word this binary does not know may be a piece's command. Flags and
+    // a bare start never get here, so the normal path does not open
+    // pieces.json. No file, or a file that is not the manifest, leaves the
+    // word as a prompt: the error below is the one axio already returns.
+    if let Some(command) = all.first().filter(|a| !a.starts_with('-'))
+        && command != "agents"
+        && command != "mcp"
+        && let Some(piece) = handoff::piece_for(command)
+    {
+        // Dispatch distinguishes run history from scheduling by the first word.
+        let args = if piece.name == "dispatch" && command == "runs" {
+            all.as_slice()
+        } else {
+            &all[1..]
+        };
+        return match piece.path {
+            Some(path) => handoff::run_at(&piece.name, &path, args),
+            None => handoff::run(&piece.name, args),
+        };
+    }
+    let mut args = if all.first().is_some_and(|a| a == "agents") {
         Args {
             list_roles: true,
             print: true,
@@ -609,6 +794,16 @@ fn run() -> Result<ExitCode, String> {
     });
     if interactive && args.format != print::Format::Text {
         return Err("--output-format json and stream-json need -p".into());
+    }
+    if let Some(id) = args.fork.take() {
+        if args.session.is_some() || args.resume_latest || args.pick_session {
+            return Err("--fork copies a session; leave off -s, -c and -r".into());
+        }
+        if args.no_session {
+            return Err("--fork saves the copy; leave off --no-session".into());
+        }
+        let parent = session::named(&home, Path::new(&id))?;
+        args.session = Some(session::fork(&home, &parent, &cwd)?);
     }
     let opened = workspace::prepare(&home, &cwd, &args.options(interactive), &mut setup::Console)?;
     let mut prepared = match opened {
@@ -683,8 +878,6 @@ fn run() -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// `axio app`: opens the desktop app, which is a Mac app so far. `run`
-/// starts a program and says whether it succeeded.
 /// `axio work`: one task, then its result on stdout (`--json`: one JSON
 /// object) and how it ended on stderr.
 fn work_main(args: &[String]) -> Result<ExitCode, String> {
@@ -705,14 +898,19 @@ fn work_main(args: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::from(code))
 }
 
-fn open_app(os: &str, run: impl FnOnce(&str, &[&str]) -> bool) -> Result<(), String> {
-    if os != "macos" {
-        return Err("the desktop app is in development and runs on macOS only so far".into());
+/// `ax gui` and `ax app`. In a `gui` build this is the GPUI app in this
+/// process. Otherwise it is the `axio-gui` piece.
+fn gui_command(args: &[String]) -> Result<ExitCode, String> {
+    #[cfg(feature = "gui")]
+    {
+        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+        axio_gui::main(args, &context::home(), &cwd)?;
+        return Ok(ExitCode::SUCCESS);
     }
-    if run("open", &["-b", "me.umbra.axio"]) {
-        return Ok(());
+    #[cfg(not(feature = "gui"))]
+    {
+        handoff::run("gui", args)
     }
-    Err("the desktop app is not installed. It is in development and has no download yet: https://axio.sh/products/agent#app".into())
 }
 
 #[cfg(test)]
@@ -741,31 +939,6 @@ mod tests {
             version_line("0.13.1", Some(("0.13.1-pr.175+ff5c632", "#175", built))),
             "axio 0.13.1-pr.175+ff5c632 (#175, built 2026-12-11T04:05:06Z)"
         );
-    }
-
-    #[test]
-    fn app_opens_the_desktop_app_by_its_identifier() {
-        let mut seen = Vec::new();
-        let opened = open_app("macos", |program, args| {
-            seen.push((program.to_string(), args.join(" ")));
-            true
-        });
-        assert_eq!(opened, Ok(()));
-        assert_eq!(seen, [("open".to_string(), "-b me.umbra.axio".to_string())]);
-        // Not installed: `open` fails, and the message says where it stands.
-        let missing = open_app("macos", |_, _| false).unwrap_err();
-        assert!(
-            missing.contains("not installed") && missing.contains("https://axio.sh"),
-            "{missing}"
-        );
-        // Anywhere else nothing is run.
-        let mut ran = false;
-        let other = open_app("linux", |_, _| {
-            ran = true;
-            true
-        })
-        .unwrap_err();
-        assert!(!ran && other.contains("macOS"), "{other}");
     }
 
     #[test]
