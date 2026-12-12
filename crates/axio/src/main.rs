@@ -64,6 +64,11 @@ Options:
       --no-session      Do not save this session
       --profile <name>  minimal, standard (default), full or one in
                         ~/.axio/agent/profiles/ (env AXIO_PROFILE)
+      --system-prompt <text|@file>  Replace axio's base prompt; AGENTS.md
+                        files, skills, the date and the working directory
+                        stay (setting systemPrompt)
+      --append-system-prompt <text|@file>  Add to the system prompt
+                        (setting appendSystemPrompt)
       --trust           Trust this project's configuration for this run
       --permission-mode <mode>  default, acceptEdits, plan or bypassPermissions
                         (env AXIO_PERMISSION_MODE";
@@ -131,6 +136,8 @@ struct Args {
     no_session: bool,
     trust: bool,
     permission_mode: Option<String>,
+    system_prompt: Option<String>,
+    append_system_prompt: Option<String>,
     profile: Option<String>,
     no_project_config: bool,
     no_import: bool,
@@ -156,6 +163,8 @@ impl Args {
             effort: self.effort.clone(),
             ultra: self.ultra,
             permission_mode: self.permission_mode.clone(),
+            system_prompt: self.system_prompt.clone(),
+            append_system_prompt: self.append_system_prompt.clone(),
             resume: match (&self.session, self.resume_latest, self.pick_session) {
                 (Some(p), _, _) => workspace::Resume::Named(p.clone()),
                 (None, true, _) => workspace::Resume::Latest,
@@ -247,6 +256,8 @@ fn parse_args() -> Result<Option<Args>, String> {
             cli::FlagId::Profile => a.profile = Some(value(flag.value)?),
             cli::FlagId::NoProjectConfig => a.no_project_config = true,
             cli::FlagId::NoImport => a.no_import = true,
+            cli::FlagId::SystemPrompt => a.system_prompt = Some(value(flag.value)?),
+            cli::FlagId::AppendSystemPrompt => a.append_system_prompt = Some(value(flag.value)?),
             cli::FlagId::GitContext => a.git_context = true,
         }
     }
