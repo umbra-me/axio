@@ -1,14 +1,16 @@
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize))]
 #[serde(tag = "role", rename_all = "lowercase")]
 pub enum Message {
     User { content: Vec<Block> },
     Assistant { content: Vec<Block> },
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Block {
     Text {
@@ -39,6 +41,23 @@ pub enum Block {
 }
 
 impl Message {
+    /// A transcript `message` object. Strings are moved out of `v`, so a
+    /// line parsed once is not copied again. Serde's derived `Deserialize`
+    /// is test-only: in a release build it was one of the larger copies.
+    pub fn from_stored(v: Value) -> Option<Self> {
+        let mut obj = match v {
+            Value::Object(map) => map,
+            _ => return None,
+        };
+        let role = take_string(&mut obj, "role")?;
+        let content = blocks_from_stored(obj.remove("content")?)?;
+        match role.as_str() {
+            "user" => Some(Message::User { content }),
+            "assistant" => Some(Message::Assistant { content }),
+            _ => None,
+        }
+    }
+
     pub fn user_text(text: impl Into<String>) -> Self {
         Message::User {
             content: vec![Block::Text { text: text.into() }],
@@ -86,6 +105,60 @@ impl Message {
     }
 }
 
+/// A JSON array of transcript blocks. `None` when `v` is not that array,
+/// including when one element is not a block. Strings are moved out of `v`.
+pub fn blocks_from_stored(v: Value) -> Option<Vec<Block>> {
+    let Value::Array(items) = v else {
+        return None;
+    };
+    let mut blocks = Vec::with_capacity(items.len());
+    for b in items {
+        blocks.push(block(b)?);
+    }
+    Some(blocks)
+}
+
+fn take_string(obj: &mut serde_json::Map<String, Value>, key: &str) -> Option<String> {
+    match obj.remove(key)? {
+        Value::String(s) => Some(s),
+        _ => None,
+    }
+}
+
+fn block(v: Value) -> Option<Block> {
+    let Value::Object(mut obj) = v else {
+        return None;
+    };
+    match take_string(&mut obj, "type")?.as_str() {
+        "text" => Some(Block::Text {
+            text: take_string(&mut obj, "text")?,
+        }),
+        "tool_call" => Some(Block::ToolCall {
+            id: take_string(&mut obj, "id")?,
+            name: take_string(&mut obj, "name")?,
+            input: obj.remove("input")?,
+        }),
+        "tool_result" => Some(Block::ToolResult {
+            id: take_string(&mut obj, "id")?,
+            output: take_string(&mut obj, "output")?,
+            is_error: match obj.remove("is_error") {
+                None => false,
+                Some(Value::Bool(b)) => b,
+                Some(_) => return None,
+            },
+        }),
+        "image" => Some(Block::Image {
+            media_type: take_string(&mut obj, "media_type")?,
+            data: take_string(&mut obj, "data")?,
+        }),
+        "opaque" => Some(Block::Opaque {
+            provider: take_string(&mut obj, "provider")?,
+            value: obj.remove("value")?,
+        }),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,6 +173,21 @@ mod tests {
             provider: "anthropic".into(),
             value,
         }
+    }
+
+    // A loaded 1,000-turn session holds every block list for the whole
+    // session, so spare capacity is resident memory (peak RSS, #288 review).
+    #[test]
+    fn a_stored_block_list_has_no_spare_capacity() {
+        let blocks = blocks_from_stored(json!([{"type": "text", "text": "hi"}])).unwrap();
+        assert_eq!(blocks.capacity(), blocks.len());
+        let three = json!([
+            {"type": "text", "text": "a"},
+            {"type": "text", "text": "b"},
+            {"type": "text", "text": "c"},
+        ]);
+        let blocks = blocks_from_stored(three).unwrap();
+        assert_eq!(blocks.capacity(), blocks.len());
     }
 
     #[test]
@@ -128,5 +216,43 @@ mod tests {
             ],
         };
         assert_eq!(bare.text(), "Found.");
+    }
+
+    #[test]
+    fn a_stored_message_round_trips_and_omitted_is_error_is_false() {
+        let original = Message::Assistant {
+            content: vec![
+                Block::Text { text: "hi".into() },
+                Block::ToolCall {
+                    id: "t".into(),
+                    name: "bash".into(),
+                    input: json!({"command": "ls"}),
+                },
+                Block::ToolResult {
+                    id: "t".into(),
+                    output: "ok".into(),
+                    is_error: false,
+                },
+                Block::Image {
+                    media_type: "image/png".into(),
+                    data: "aa".into(),
+                },
+                Block::Opaque {
+                    provider: "anthropic".into(),
+                    value: json!({"type": "thinking"}),
+                },
+            ],
+        };
+        let mut stored = serde_json::to_value(&original).unwrap();
+        stored["content"][2]
+            .as_object_mut()
+            .unwrap()
+            .remove("is_error");
+        stored["extra"] = json!(1);
+        assert_eq!(Message::from_stored(stored), Some(original));
+        assert_eq!(
+            Message::from_stored(json!({"role": "nope", "content": []})),
+            None
+        );
     }
 }
