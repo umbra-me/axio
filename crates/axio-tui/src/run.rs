@@ -12,6 +12,60 @@ use axio_core::tool_status::STOPPED;
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
+/// Branch name from `.git/HEAD`, including a worktree `gitdir:` file.
+/// No subprocess: a dirty mark would mean reading the index and the
+/// worktree, so the header shows the branch only. The name is cleaned
+/// and capped: `.git/HEAD` is repository data, not a terminal sequence.
+pub fn git_branch(start: &std::path::Path) -> Option<String> {
+    let mut dir = start.to_path_buf();
+    loop {
+        let git = dir.join(".git");
+        if git.is_dir() {
+            return branch_from_gitdir(&git);
+        }
+        if git.is_file() {
+            let text = read_text_file(&git, 512)?;
+            let rest = text.trim().strip_prefix("gitdir:")?.trim();
+            let rel = std::path::Path::new(rest);
+            let gitdir = if rel.is_absolute() {
+                rel.to_path_buf()
+            } else {
+                git.parent()?.join(rel)
+            };
+            return branch_from_gitdir(&gitdir);
+        }
+        if !dir.pop() {
+            return None;
+        }
+    }
+}
+
+/// A short regular file. A FIFO or a huge HEAD must not stall startup.
+fn read_text_file(path: &std::path::Path, max: usize) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = vec![0; max];
+    let n = std::io::Read::read(&mut file, &mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf[..n]).into_owned())
+}
+
+fn branch_from_gitdir(git: &std::path::Path) -> Option<String> {
+    let head = read_text_file(&git.join("HEAD"), 512)?;
+    let head = head.trim();
+    let raw = if let Some(name) = head.strip_prefix("ref: refs/heads/") {
+        name.to_string()
+    } else if let Some(rest) = head.strip_prefix("ref: ") {
+        rest.rsplit('/').next().unwrap_or("").to_string()
+    } else {
+        head.chars().take(7).collect()
+    };
+    let name: String = term::clean(&raw).chars().take(80).collect();
+    (!name.is_empty()).then_some(name)
+}
+
 /// The interactive header's name. A dev build adds a short `dev` tag.
 fn program_title(dev: Option<&str>) -> &'static str {
     match dev {
@@ -44,7 +98,7 @@ fn status_lines(
     profile: &profile::Profile,
     project: Option<&std::path::Path>,
     term: &ui::Term,
-    servers: &[mcp::ServerConfig],
+    servers: usize,
     failed: &[String],
 ) -> Vec<String> {
     let fast = match (agent.model.fast_mode(), agent.fast) {
@@ -60,7 +114,7 @@ fn status_lines(
     let modules = agent.modules.names().join(", ");
     let running = agent.mcp().servers().len();
     let needs = failed.iter().filter(|f| f.contains(mcp::SIGN_IN)).count();
-    let mcp = match (servers.len(), needs) {
+    let mcp = match (servers, needs) {
         (0, _) => "none configured".to_string(),
         (n, 0) => format!("{running} of {n} running"),
         (n, k) => format!("{running} of {n} running, {k} need sign-in (/mcp)"),
@@ -182,7 +236,13 @@ fn footer(agent: &Agent, items: &[&str]) -> String {
 
 /// The line after a turn, with the chosen items; those not measured this
 /// turn are left out.
-fn turn_line(term: &ui::Term, agent: &Agent, items: &[&str]) -> String {
+fn turn_line(
+    term: &ui::Term,
+    agent: &Agent,
+    items: &[&str],
+    stopped: bool,
+    files: usize,
+) -> String {
     let t = &term.turn;
     let speed = agent.turn_speed();
     let parts: Vec<String> = items
@@ -204,6 +264,11 @@ fn turn_line(term: &ui::Term, agent: &Agent, items: &[&str]) -> String {
             "time" => Some(format!("{:.1}s", term.turn_started.elapsed().as_secs_f64())),
             "speed" => speed.rate().map(|r| format!("{r:.0} tok/s")),
             "first" => speed.first_token().map(|f| format!("first token {f:.1}s")),
+            "files" if files > 0 => {
+                let s = if files == 1 { "" } else { "s" };
+                Some(format!("{files} file{s}"))
+            }
+            "stopped" if stopped => Some("stopped".into()),
             _ => None,
         })
         .collect();
@@ -443,16 +508,37 @@ fn run_shell(command: &str, cwd: &std::path::Path, term: &mut ui::Term) -> Resul
     result
 }
 
+/// Slash commands the terminal understands, including aliases.
+pub fn builtin_slash_commands() -> Vec<String> {
+    BUILTINS
+        .iter()
+        .map(|(name, ..)| format!("/{name}"))
+        .collect()
+}
+
 /// Built-in commands: name, arguments, what each does and its section in
 /// /help.
-const BUILTINS: [(&str, &str, &str, &str); 30] = [
+const BUILTINS: [(&str, &str, &str, &str); 33] = [
     ("new", "", "start a new session", "Session"),
     ("resume", "", "pick a saved session to continue", "Session"),
+    ("name", "<title>", "name this session", "Session"),
+    (
+        "sessions",
+        "[text]",
+        "list sessions, or search names and first prompts",
+        "Session",
+    ),
+    (
+        "fork",
+        "",
+        "copy this session so far and continue in the copy",
+        "Session",
+    ),
     ("compact", "", "summarize the conversation now", "Session"),
     (
         "undo",
-        "",
-        "put back the files the last turn wrote or edited",
+        "[path]",
+        "put back the files the last turn wrote or edited, or one",
         "Session",
     ),
     (
@@ -517,7 +603,7 @@ const BUILTINS: [(&str, &str, &str, &str); 30] = [
     (
         "mcp",
         "",
-        "MCP servers: status, tools, sign-in",
+        "MCP servers: status, tools, session controls, sign-in",
         "Extensions",
     ),
     (
@@ -637,7 +723,7 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
         project,
         profile,
         mut status_line,
-        servers,
+        mut servers,
         mcp_failed: _,
         role_list,
         resumed,
@@ -645,6 +731,9 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
     } = prepared;
     let sessions = session::dir_for(&home, &cwd);
     let mut term = crate::term_for(&cwd);
+    // Live speed is part of the default status line only. A settings file
+    // that sets statusLine keeps the spinner it has today.
+    term.live_speed = status_line.after_turn.is_none();
 
     let _raw = term::RawMode::enter().ok_or("could not configure the terminal")?;
     term.keys = Some(term::Keys::spawn());
@@ -653,9 +742,12 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
         "{} {}",
         term.paint("\x1b[1m", program_title(option_env!("AXIO_DEV"))),
         term.dim(&format!(
-            "{} · {} · {}",
+            "{} · {}{} · {}",
             model_line(&agent),
             profile.name,
+            git_branch(&cwd)
+                .map(|name| format!(" · {name}"))
+                .unwrap_or_default(),
             ui::short_path(
                 &cwd.display().to_string(),
                 std::path::Path::new("/nonexistent")
@@ -744,6 +836,9 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
             ("/logout", p) => interactive::logout(&mut term, &mut models, p),
             ("/effort", "") => interactive::pick_effort(&mut agent, &mut term),
             ("/resume", _) => interactive::resume(&mut agent, &mut term, &sessions),
+            ("/name", title) => interactive::name(&mut agent, &term, title),
+            ("/sessions", query) => interactive::sessions(&term, &sessions, query),
+            ("/fork", _) => interactive::fork(&mut agent, &term, &home, &cwd),
             ("/new" | "/clear", _) => {
                 shell_notes.clear();
                 agent.messages.clear();
@@ -765,22 +860,20 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                 }
                 None => eprintln!("{}", term.dim("no tool has run yet")),
             },
-            ("/undo", _) => match agent.undo() {
-                Ok(done) => {
-                    for (path, restored) in done {
-                        let what = if restored { "restored" } else { "removed" };
-                        let path = ui::short_path(&path.display().to_string(), &cwd);
-                        eprintln!("{}", term.dim(&format!("{what} {path}")));
-                    }
+            ("/undo", path) => {
+                for line in undo(&mut agent, path, &cwd) {
+                    eprintln!("{}", term.dim(&line));
                 }
-                Err(e) => eprintln!("{}", term.dim(&e)),
-            },
+            }
             ("/fast", _) => eprintln!("{}", term.dim(&toggle_fast(&mut agent))),
             ("/ultra", _) => eprintln!("{}", term.dim(&toggle_ultra(&mut agent))),
-            ("/mcp", _) => {
+            ("/mcp", args) => {
                 agent.join_mcp(&mut term);
-                let failed = agent.mcp().failed.clone();
-                interactive::mcp(&agent, &mut term, &servers.servers, &failed);
+                if args.is_empty() {
+                    interactive::mcp(&agent, &mut term, &servers);
+                } else {
+                    interactive::toggle_mcp(&mut agent, &term, &mut servers, args);
+                }
             }
             ("/skills", _) => {
                 if let Some(run) = interactive::skills(&mut term, &library) {
@@ -847,6 +940,7 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                 // Status line changes apply at once.
                 if let Ok(c) = settings::Settings::load(&home, project.as_deref()) {
                     status_line = c.status_line;
+                    term.live_speed = status_line.after_turn.is_none();
                 }
             }
             ("/rewind", _) => {
@@ -874,7 +968,7 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                     &profile,
                     project.as_deref(),
                     &term,
-                    &servers.servers,
+                    servers.servers.len() + servers.disabled.len(),
                     &failed,
                 ) {
                     eprintln!("  {l}");
@@ -915,21 +1009,26 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                 let notes = shell_notes
                     .drain(..)
                     .map(|text| message::Block::Text { text });
-                match agent.prompt_with(&text, notes.collect(), &mut term) {
-                    Ok(()) => {}
+                let stopped = match agent.prompt_with(&text, notes.collect(), &mut term) {
+                    Ok(()) => false,
                     Err(e) if e == agent::ABORTED => {
                         term.event(Event::Notice("stopped"));
+                        true
                     }
                     Err(e) => {
                         term.event(Event::Notice(""));
                         let e = term::clean(&e);
                         eprintln!("{}", term.paint("\x1b[31m", &format!("axio: {e}")));
+                        false
                     }
-                }
+                };
+                term.flush_reads();
                 let line = turn_line(
                     &term,
                     &agent,
                     &panels::shown(&status_line.after_turn, &panels::AFTER_TURN),
+                    stopped,
+                    agent.changed_file_count(),
                 );
                 if !line.is_empty() {
                     eprintln!("{}", term.dim(&line));
@@ -952,9 +1051,50 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
     Ok(())
 }
 
+/// `/undo [path]`: what was put back, or why not.
+fn undo(agent: &mut Agent, path: &str, cwd: &std::path::Path) -> Vec<String> {
+    let only = (!path.is_empty()).then(|| tools::resolve(cwd, path));
+    match agent.undo(only.as_deref()) {
+        Ok(done) => done
+            .into_iter()
+            .map(|(path, restored)| {
+                let what = if restored { "restored" } else { "removed" };
+                format!(
+                    "{what} {}",
+                    ui::short_path(&path.display().to_string(), cwd)
+                )
+            })
+            .collect(),
+        Err(e) => vec![e],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `/undo src/a.rs` asks for that file, found from the working folder.
+    /// e2e/undo.py runs it after a turn: that file alone is put back, and
+    /// refused once the user has changed it.
+    #[test]
+    fn undo_with_a_path_asks_for_that_file() {
+        let dir = std::env::temp_dir();
+        let mut agent = Agent::new(Model::parse("claude-test"), dir.clone(), String::new());
+        assert_eq!(
+            undo(&mut agent, "", &dir),
+            ["nothing to undo: the last turn wrote or edited no files"]
+        );
+        let asked = undo(&mut agent, "src/a.rs", &dir);
+        let want = tools::resolve(&dir, "src/a.rs");
+        assert_eq!(
+            asked,
+            [format!(
+                "nothing to undo: the last turn did not write or edit {}",
+                want.display()
+            )]
+        );
+        assert!(want.starts_with(&dir));
+    }
 
     #[test]
     fn dev_builds_tag_the_header() {
@@ -962,6 +1102,83 @@ mod tests {
         assert_eq!(program_title(Some("")), "axio");
         assert_eq!(program_title(Some("0.13.2-dev.4+ff5c632")), "axio dev");
         assert_eq!(program_title(Some("0.13.1-pr.175+ff5c632")), "axio dev");
+    }
+
+    #[test]
+    fn a_finished_turn_summarises_time_tokens_and_files() {
+        let tmp = std::env::temp_dir();
+        let a = Agent::new(
+            Model::parse("anthropic/claude-opus-5-5"),
+            tmp.clone(),
+            String::new(),
+        );
+        let term = ui::Term::new(&tmp, false, false);
+        assert_eq!(turn_line(&term, &a, &["files"], false, 2), "2 files");
+        assert_eq!(turn_line(&term, &a, &["files"], false, 1), "1 file");
+        assert_eq!(turn_line(&term, &a, &["files"], false, 0), "");
+        assert_eq!(turn_line(&term, &a, &["stopped"], true, 0), "stopped");
+        assert_eq!(turn_line(&term, &a, &["stopped"], false, 3), "");
+        assert_eq!(
+            turn_line(&term, &a, &["output"], true, 2),
+            "0 out",
+            "a chosen list is not given files or stopped"
+        );
+    }
+
+    #[test]
+    fn git_branch_reads_head_and_a_worktree_gitdir() {
+        let root = std::env::temp_dir().join(format!("axio-branch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        let git = proj.join(".git");
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/feat/status\n").unwrap();
+        assert_eq!(git_branch(&proj).as_deref(), Some("feat/status"));
+        let src = proj.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        assert_eq!(git_branch(&src).as_deref(), Some("feat/status"));
+        let linked = root.join("linked");
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::write(linked.join(".git"), "gitdir: ../proj/.git\n").unwrap();
+        assert_eq!(git_branch(&linked).as_deref(), Some("feat/status"));
+        std::fs::write(git.join("HEAD"), "0123456789abcdef\n").unwrap();
+        assert_eq!(git_branch(&proj).as_deref(), Some("0123456"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_branch_name_cannot_write_escape_codes() {
+        let root = std::env::temp_dir().join(format!("axio-branch-esc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        let git = proj.join(".git");
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/\u{1b}]0;x\u{7}evil\n").unwrap();
+        let name = git_branch(&proj).unwrap_or_default();
+        assert!(
+            !name.contains('\u{1b}') && name.chars().all(|c| !c.is_control()),
+            "header branch {name:?}"
+        );
+        assert!(name.chars().count() <= 80);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_named_head_does_not_stall_startup() {
+        let root = std::env::temp_dir().join(format!("axio-branch-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        let git = proj.join(".git");
+        std::fs::create_dir_all(&git).unwrap();
+        let head = git.join("HEAD");
+        let made = std::process::Command::new("mkfifo").arg(&head).status();
+        if made.as_ref().is_ok_and(|s| s.success()) {
+            let started = std::time::Instant::now();
+            assert_eq!(git_branch(&proj), None);
+            assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -975,11 +1192,11 @@ mod tests {
         let profile = profile::load(&tmp, "standard").unwrap();
         let mut term = ui::Term::new(&tmp, false, false);
         term.turns = 1;
-        let lines = status_lines(&a, &profile, None, &term, &[], &[]);
+        let lines = status_lines(&a, &profile, None, &term, 0, &[]);
         let run = lines.iter().find(|l| l.starts_with("this run")).unwrap();
         assert!(run.contains("1 turn ·"), "{run}");
         term.turns = 2;
-        let lines = status_lines(&a, &profile, None, &term, &[], &[]);
+        let lines = status_lines(&a, &profile, None, &term, 0, &[]);
         assert!(lines.iter().any(|l| l.contains("2 turns ·")));
     }
 
@@ -1002,14 +1219,14 @@ mod tests {
         a.set_mode(permissions::Mode::Default);
         assert_eq!(footer(&a, &[]), "", "no items, no line");
         let term = ui::Term::new(&tmp, false, false);
-        let line = turn_line(&term, &a, &["output", "time"]);
+        let line = turn_line(&term, &a, &["output", "time"], false, 0);
         assert!(
             line.starts_with("0 out · ") && line.ends_with('s'),
             "{line}"
         );
         assert!(!line.contains("context"));
         assert_eq!(
-            turn_line(&term, &a, &["speed", "first"]),
+            turn_line(&term, &a, &["speed", "first"], false, 0),
             "",
             "nothing measured yet"
         );
@@ -1029,7 +1246,7 @@ mod tests {
         let _ = std::fs::remove_file(&log);
         let entry = r#"{"time":"2026-12-11T06:24:09Z","version":"0.13.1","launch":"tui","what":"refresh","status":400,"error":"invalid_grant"}"#;
         std::fs::write(&log, entry).unwrap();
-        let lines = status_lines(&a, &profile, None, &term, &[], &[]);
+        let lines = status_lines(&a, &profile, None, &term, 0, &[]);
         let sign_in = lines.iter().find(|l| l.starts_with("sign-in")).unwrap();
         assert!(
             sign_in.contains(
@@ -1045,7 +1262,7 @@ mod tests {
             "error_description": "fixture-description"
         });
         std::fs::write(&log, legacy.to_string()).unwrap();
-        let legacy_lines = status_lines(&a, &profile, None, &term, &[], &[]);
+        let legacy_lines = status_lines(&a, &profile, None, &term, 0, &[]);
         std::fs::write(&log, entry).unwrap();
         // Other models never show it, and without a log nothing is added.
         let other = Agent::new(
@@ -1054,13 +1271,13 @@ mod tests {
             String::new(),
         );
         assert!(
-            status_lines(&other, &profile, None, &term, &[], &[])
+            status_lines(&other, &profile, None, &term, 0, &[])
                 .iter()
                 .all(|l| !l.starts_with("sign-in"))
         );
         let _ = std::fs::remove_file(&log);
         assert!(
-            status_lines(&a, &profile, None, &term, &[], &[])
+            status_lines(&a, &profile, None, &term, 0, &[])
                 .iter()
                 .all(|l| !l.starts_with("sign-in")),
             "no log, no line"

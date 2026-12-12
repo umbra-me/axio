@@ -51,6 +51,8 @@ pub struct Options {
     pub ultra: bool,
     pub permission_mode: Option<String>,
     pub resume: Resume,
+    /// A display name for the session this run opens.
+    pub name: Option<String>,
     pub no_session: bool,
     /// Only what a new session would offer: no session file, MCP servers
     /// or sandbox.
@@ -407,6 +409,20 @@ pub fn prepare(
     options: &Options,
     host: &mut dyn SetupHost,
 ) -> Result<Opened, String> {
+    prepare_with_session(home, cwd, options, host, None)
+}
+
+pub(crate) fn prepare_with_session(
+    home: &Path,
+    cwd: &Path,
+    options: &Options,
+    host: &mut dyn SetupHost,
+    saved: Option<(
+        session::Session,
+        Vec<crate::message::Message>,
+        crate::changes::Log,
+    )>,
+) -> Result<Opened, String> {
     let project = trusted_project(home, cwd, options, host)?;
     let config = settings::Settings::load(home, project.as_deref())?;
     let profile_name = options
@@ -502,18 +518,28 @@ pub fn prepare(
         Resume::Pick => Some(pick_session(&sessions, host)?),
         Resume::New => None,
     };
-    let source = if resume.is_some() {
+    let source = if resume.is_some() || saved.is_some() {
         "resume"
     } else {
         "startup"
     };
     let mut resumed = 0;
-    if let Some(path) = resume {
-        agent.messages = session::load(&path)?;
+    if let Some((file, messages, log)) = saved {
+        resumed = messages.len();
+        agent.messages = messages;
+        agent.changes = std::sync::Mutex::new(log);
+        agent.session = Some(file);
+    } else if let Some(path) = resume {
+        agent.resume(path)?;
         resumed = agent.messages.len();
-        agent.session = Some(session::Session::open(path)?);
     } else if !options.no_session {
         agent.session = Some(session::Session::create(&sessions, cwd)?);
+    }
+    if let Some(name) = &options.name {
+        let Some(session) = agent.session.as_mut() else {
+            return Err("--name needs a saved session; leave off --no-session".into());
+        };
+        session.set_title(name)?;
     }
     agent.hooks = sources.hooks(cwd)?;
     for skipped in &agent.hooks.skipped {
@@ -609,7 +635,7 @@ pub fn prepare(
 
 /// This directory's recent sessions, and the one the host picks.
 fn pick_session(dir: &Path, host: &mut dyn SetupHost) -> Result<PathBuf, String> {
-    let recent = session::recent(dir, 10);
+    let recent = session::list_recent(dir, 10, true);
     if recent.is_empty() {
         return Err("no saved sessions in this directory".into());
     }

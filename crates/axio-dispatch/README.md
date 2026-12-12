@@ -30,10 +30,11 @@ removes matching artifacts. Both commands preserve jobs and history.
 
 ## Integration
 
-- After [#261](https://github.com/axio-sh/axio/pull/261) merges, route
-  `axio schedule …`, `axio runs …` and `axio dispatch …` through the
-  handoff. Forward the command name for `runs` so zero arguments and
-  `--json` remain distinguishable. Until then, use the standalone binary.
+- When the installed dispatch piece declares its commands in the pieces
+  manifest, Axio routes `axio schedule …`, `axio runs …` and `axio dispatch …`
+  to it. The handoff preserves `runs` so the piece can distinguish a history
+  request from a schedule command, including `axio runs --json`. Without a
+  manifest, use the standalone binary.
 - The binary selects `UnattendedModelGate`, which keeps model firing off.
   The test runner exercises lifecycle and permissions with fake children.
   A future production adapter needs the owner's go, workspace hooks and

@@ -5,7 +5,7 @@
 //! recorded sessions without a window.
 
 use axio_core::compact;
-use axio_core::front_end::{Event, FrontEnd};
+use axio_core::front_end::{ABORTED, Event, FrontEnd};
 use axio_core::message::{Block, Message};
 use axio_core::session::{self, Entry};
 use axio_core::text;
@@ -21,6 +21,8 @@ pub enum Item {
     Prompt(String),
     /// The model's words.
     Reply(String),
+    /// The model's streamed reasoning summary.
+    Thinking(String),
     /// A tool call: its title and the detail the terminal shows beside it.
     Tool { title: String, detail: String },
     /// The start of a tool's output, and how many lines are left out.
@@ -90,43 +92,19 @@ impl Transcript {
                 Block::Text { text } if mine && text.starts_with('[') => {}
                 Block::Text { text } if text.trim().is_empty() => {}
                 Block::Text { text } if mine => self.items.push(Item::Prompt(clean(text))),
-                Block::Text { text } => self.reply(text),
-                Block::ToolCall { name, input, .. } => self.tool(name, input),
+                Block::Text { text } => self.push(Item::Reply(text::clean(text))),
+                Block::ToolCall { name, input, .. } => {
+                    self.items.push(tool(name, input, &self.cwd))
+                }
                 Block::ToolResult {
-                    output, is_error, ..
-                } => self.output(output, *is_error),
+                    output: value,
+                    is_error,
+                    ..
+                } => self.items.push(output(value, *is_error)),
                 Block::Image { .. } => self.items.push(Item::Image),
                 Block::Opaque { .. } => {}
             }
         }
-    }
-
-    /// Adds the model's words, joining a reply that arrives in pieces.
-    fn reply(&mut self, piece: &str) {
-        let piece = text::clean(piece);
-        match self.items.last_mut() {
-            Some(Item::Reply(text)) => text.push_str(&piece),
-            _ => self.items.push(Item::Reply(piece)),
-        }
-    }
-
-    fn tool(&mut self, name: &str, input: &serde_json::Value) {
-        let (title, detail) = text::tool_title(name, input, &self.cwd);
-        self.items.push(Item::Tool {
-            title: clean(&title),
-            detail: clean(&detail),
-        });
-    }
-
-    fn output(&mut self, output: &str, error: bool) {
-        let output = text::clean(output);
-        let lines: Vec<&str> = output.trim_end().lines().collect();
-        let shown = lines.len().min(PREVIEW_LINES);
-        self.items.push(Item::Output {
-            preview: lines[..shown].join("\n"),
-            more: lines.len() - shown,
-            error,
-        });
     }
 
     /// The first thing the person asked, for the window's title.
@@ -136,33 +114,83 @@ impl Transcript {
             _ => None,
         })
     }
+
+    pub(crate) fn push(&mut self, item: Item) {
+        match item {
+            Item::Reply(piece) => match self.items.last_mut() {
+                Some(Item::Reply(text)) => text.push_str(&piece),
+                _ => self.items.push(Item::Reply(piece)),
+            },
+            Item::Thinking(piece) => match self.items.last_mut() {
+                Some(Item::Thinking(text)) => text.push_str(&piece),
+                _ if piece.trim().is_empty() => {}
+                _ => self.items.push(Item::Thinking(piece)),
+            },
+            _ => self.items.push(item),
+        }
+    }
 }
 
 fn clean(s: &str) -> String {
     text::clean(s).trim().to_string()
 }
 
-/// A turn as it happens, through the interface every front end implements.
-/// The read-only window does not run turns yet; the speed kit streams a
-/// recorded reply through here, and the next slice sends prompts.
+/// The owned part of a borrowed event that the transcript displays.
+pub(crate) fn row(event: Event<'_>, cwd: &Path) -> Option<Item> {
+    Some(match event {
+        Event::Text(piece) => Item::Reply(text::clean(piece)),
+        Event::ThinkingText(piece) => {
+            let text = text::clean(piece);
+            if text.is_empty() {
+                return None;
+            }
+            Item::Thinking(text)
+        }
+        Event::ToolStart { name, input } => tool(name, input, cwd),
+        Event::ToolEnd(result) => match result {
+            Ok(value) => output(value, false),
+            Err(value) => output(value, true),
+        },
+        Event::Notice(text) => Item::Notice {
+            text: clean(text),
+            error: false,
+        },
+        Event::TurnError(ABORTED) => Item::Stopped,
+        Event::TurnError(text) => Item::Notice {
+            text: clean(text),
+            error: true,
+        },
+        _ => return None,
+    })
+}
+
+fn tool(name: &str, input: &serde_json::Value, cwd: &Path) -> Item {
+    let (title, detail) = text::tool_title(name, input, cwd);
+    Item::Tool {
+        title: clean(&title),
+        detail: clean(&detail),
+    }
+}
+
+fn output(output: &str, error: bool) -> Item {
+    let output = text::clean(output);
+    let mut lines = output.trim_end().lines();
+    let preview = lines
+        .by_ref()
+        .take(PREVIEW_LINES)
+        .collect::<Vec<_>>()
+        .join("\n");
+    Item::Output {
+        preview,
+        more: lines.count(),
+        error,
+    }
+}
+
 impl FrontEnd for Transcript {
     fn event(&mut self, event: Event<'_>) {
-        match event {
-            Event::Text(piece) => self.reply(piece),
-            Event::ToolStart { name, input } => self.tool(name, input),
-            Event::ToolEnd(result) => match result {
-                Ok(output) => self.output(output, false),
-                Err(output) => self.output(output, true),
-            },
-            Event::Notice(text) => self.items.push(Item::Notice {
-                text: clean(text),
-                error: false,
-            }),
-            Event::TurnError(text) => self.items.push(Item::Notice {
-                text: clean(text),
-                error: true,
-            }),
-            _ => {}
+        if let Some(item) = row(event, &self.cwd) {
+            self.push(item);
         }
     }
 }

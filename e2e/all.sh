@@ -83,6 +83,7 @@ awk '{ print NR, $0 }' > "$T/list" <<'LIST'
 60 liveout
 60 undo
 60 resume
+60 name
 60 resize
 60 mention
 60 escapes
