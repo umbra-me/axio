@@ -1,19 +1,18 @@
-import os, pty, select, sys, time
+import os, sys, time
+from terminal import launch
 BIN, HOME = sys.argv[1], sys.argv[2]
 env = dict(os.environ, AXIO_HOME=HOME, AXIO_MODEL='stub/x', STUB_BASE_URL='http://127.0.0.1:9', NO_COLOR='1', TERM='xterm')
-pid, fd = pty.fork()
-if pid == 0: os.execve(BIN, [BIN, '--no-session'], env)
+term = launch(BIN, ['--no-session'], env, cwd=HOME)
 out = b''
 def pump(t):
     global out
     end = time.time() + t
     while time.time() < end:
-        r, _, _ = select.select([fd], [], [], 0.05)
-        if r:
-            try: out += os.read(fd, 65536)
+        if term.ready(0.05):
+            try: out += term.read(65536)
             except OSError: return
 def send(b, t=0.6):
-    os.write(fd, b); pump(t)
+    term.send(b); pump(t)
 pump(1)
 send(b'/ef'); menu = out.decode(errors='replace')
 send(b'\r'); picker = out.decode(errors='replace')

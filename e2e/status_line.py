@@ -1,5 +1,6 @@
 """The status line under the prompt: model, context and an estimated cost; Ctrl-O shows the last output."""
-import http.server, json, os, pty, select, sys, threading, time
+import http.server, json, os, sys, threading, time
+from terminal import launch
 import loopback  # noqa: F401  (skips a 35 s reverse lookup on macOS)
 BIN, HOME = sys.argv[1], sys.argv[2]
 EVENTS = [
@@ -25,20 +26,17 @@ srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Stub)
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 env = dict(os.environ, AXIO_HOME=HOME, AXIO_MODEL='anthropic/claude-opus-5-5', ANTHROPIC_API_KEY='k',
            ANTHROPIC_BASE_URL=f'http://127.0.0.1:{srv.server_port}', NO_COLOR='1', TERM='xterm', COLUMNS='120')
-pid, fd = pty.fork()
-if pid == 0:
-    os.chdir(HOME); os.execve(BIN, [BIN, '--no-session'], env)
+term = launch(BIN, ['--no-session'], env, cwd=HOME)
 out = b''
 def pump(t):
     global out
     end = time.time() + t
     while time.time() < end:
-        r, _, _ = select.select([fd], [], [], 0.05)
-        if r:
-            try: out += os.read(fd, 65536)
+        if term.ready(0.05):
+            try: out += term.read(65536)
             except OSError: return
 def step(k, t=1.5):
-    start = len(out); os.write(fd, k); pump(t); return out[start:].decode(errors='replace')
+    start = len(out); term.send(k); pump(t); return out[start:].decode(errors='replace')
 pump(2)
 first = out.decode(errors='replace')
 after = step(b'hi\r', 2.5)

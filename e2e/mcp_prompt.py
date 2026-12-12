@@ -6,11 +6,11 @@ arrive first. scripts/test-sleep-baseline.json counts that sleep.
 """
 import json
 import os
-import pty
-import select
 import sys
 import threading
 import time
+
+from terminal import launch
 
 import loopback  # noqa: F401  (skips a 35 s reverse lookup on macOS)
 
@@ -59,10 +59,7 @@ def check(name, ok):
 
 
 def main():
-    import fcntl
     import http.server
-    import struct
-    import termios
 
     bin_path, home = sys.argv[1], os.path.abspath(sys.argv[2])
     work = os.path.join(home, "work")
@@ -111,17 +108,10 @@ def main():
     )
     # The MCP stub must not inherit the test's marker path by accident.
     env.pop("AXIO_E2E_MCP", None)
-    pid, fd = pty.fork()
-    if pid == 0:
-        try:
-            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
-            os.chdir(work)
-            os.execve(bin_path, [bin_path, "--no-session", "--no-project-config"], env)
-        finally:
-            os._exit(127)
+    term = launch(bin_path, ["--no-session", "--no-project-config"], env, cwd=work, columns=100)
 
     out = b""
-    ready = b"\r\x1b[2C"
+    ready = "›".encode() if os.name == "nt" else b"\r\x1b[2C"
     ready_at = None
     deadline = time.monotonic() + 20
 
@@ -131,11 +121,10 @@ def main():
             remaining = until - time.monotonic()
             if remaining <= 0:
                 return
-            readable, _, _ = select.select([fd], [], [], min(0.05, remaining))
-            if not readable:
+            if not term.ready(min(0.05, remaining)):
                 continue
             try:
-                chunk = os.read(fd, 65536)
+                chunk = term.read(65536)
             except OSError:
                 return
             if not chunk:
@@ -152,7 +141,7 @@ def main():
         print("no prompt; last output", out[-400:], file=sys.stderr)
         return
 
-    os.write(fd, b"hi\r")
+    term.send(b"hi\r")
     request_deadline = time.monotonic() + 15
     while not requests and time.monotonic() < request_deadline:
         pump(time.monotonic() + 0.05)
@@ -169,12 +158,11 @@ def main():
     )
 
     try:
-        os.write(fd, b"\x04")
+        term.send(b"\x04")
     except OSError:
         pass
     pump(time.monotonic() + 0.3)
-    os.kill(pid, 9)
-    os.waitpid(pid, 0)
+    term.close()
     server.shutdown()
 
 

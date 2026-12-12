@@ -1,5 +1,6 @@
 """Permission modes: asking, remembering for the session, Shift+Tab to accept edits and plan mode, and a sub-agent's question."""
-import http.server, json, os, pty, select, sys, threading, time
+import http.server, json, os, sys, threading, time
+from terminal import launch
 import loopback  # noqa: F401  (skips a 35 s reverse lookup on macOS)
 BIN, HOME = sys.argv[1], sys.argv[2]
 work = os.path.join(HOME, 'work'); os.makedirs(work, exist_ok=True)
@@ -19,7 +20,7 @@ class Stub(http.server.BaseHTTPRequestHandler):
         if last['role'] == 'tool':
             out = sse({'content': 'ok'}, 'stop')
         elif child:
-            out = call('Bash', {'command': f'mkdir {sub}'})
+            out = call('Bash', {'command': 'mkdir sub.txt'})
         else:
             said = json.dumps(last)
             if 'change' in said:
@@ -29,7 +30,7 @@ class Stub(http.server.BaseHTTPRequestHandler):
             elif 'edit' in said:
                 out = call('Write', {'file_path': edited, 'content': 'x'})
             else:
-                out = call('Bash', {'command': f'touch {ran}'})
+                out = call('Bash', {'command': 'touch ran.txt'})
         self.send_response(200); self.send_header('content-type', 'text/event-stream'); self.end_headers()
         self.wfile.write(out.encode())
 srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Stub)
@@ -39,22 +40,19 @@ open(os.path.join(HOME, 'agents', 'runner.md'), 'w').write('---\nname: runner\nd
 env = dict(os.environ, AXIO_HOME=HOME, AXIO_MODEL='stub/m', STUB_BASE_URL=f'http://127.0.0.1:{srv.server_port}/v1',
            STUB_API_KEY='k', NO_COLOR='1', TERM='xterm', COLUMNS='140')
 env.pop('AXIO_PERMISSION_MODE', None)
-pid, fd = pty.fork()
-if pid == 0:
-    os.chdir(work); os.execve(BIN, [BIN, '--no-session'], env)
+term = launch(BIN, ['--no-session'], env, cwd=work)
 out = b''
 def pump(t):
     global out
     end = time.time() + t
     while time.time() < end:
-        r, _, _ = select.select([fd], [], [], 0.05)
-        if r:
-            try: out += os.read(fd, 65536)
+        if term.ready(0.05):
+            try: out += term.read(65536)
             except OSError: return
 def step(keys, t=1.0):
     start = len(out)
     for k in keys:
-        os.write(fd, k); pump(0.4)
+        term.send(k); pump(0.4)
     pump(t)
     return out[start:].decode(errors='replace')
 down = b'\x1b[B'
@@ -78,7 +76,7 @@ planned = step([b'run\r'], 2)
 step([b'\x1b[Z'], 0.5)                      # back to default
 delegated = step([b'delegate\r'], 3)
 step([b'\r'], 3)                            # Yes, for the sub-agent's command
-os.write(fd, b'\x04'); pump(0.5)
+term.send(b'\x04'); pump(0.5)
 checks = [
     ('default mode asks before a command', 'Run `touch' in asked and "Yes, and don't ask again for Bash(touch:*) in this project" in asked),
     ('No means it does not run', declined),

@@ -122,18 +122,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - if: runner.os == 'Linux'
+        run: sh scripts/test-ci-gate.sh
       - run: cargo fmt --all -- --check
       # The GUI and dispatch have their own workflows. Keep the future mobile FFI crate out
       # of these shared jobs when it joins the workspace.
       - run: cargo clippy --workspace --exclude axio-gui --exclude axio-dispatch --all-targets --locked -- -D warnings
       - run: cargo test --workspace --exclude axio-gui --exclude axio-dispatch --locked
-      # The PowerShell installer, against a release served from a local folder.
-      - if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          python e2e/get.py target/debug/axio.exe "$RUNNER_TEMP/get" | tee "$RUNNER_TEMP/get.txt"
-          grep -q PASS "$RUNNER_TEMP/get.txt"
-          ! grep -q FAIL "$RUNNER_TEMP/get.txt"
       - run: cargo build -p axio --no-default-features --locked
       - run: cargo clippy -p axio --no-default-features --all-targets --locked -- -D warnings
       - run: cargo test -p axio --no-default-features --locked
@@ -217,6 +212,28 @@ jobs:
     runs-on: macos-latest
     steps: *terminal-steps
 
+  terminal-windows:
+    name: terminal (windows-latest)
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.full == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - id: build
+        run: cargo build -p axio --release --locked
+      - run: python -X utf8 e2e/windows.py target/release/axio.exe
+      - name: Smoke-test the PowerShell installer
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: python e2e/get.py target/release/axio.exe "$RUNNER_TEMP/get"
+
   supply-chain:
     needs: changes
     if: needs.changes.outputs.code == 'true' && needs.changes.outputs.full == 'true'
@@ -242,7 +259,7 @@ jobs:
   # macOS-specific change and the macOS jobs were skipped.
   gate:
     if: always()
-    needs: [changes, check-ubuntu, check-macos, check-windows, terminal-ubuntu, terminal-macos, supply-chain]
+    needs: [changes, check-ubuntu, check-macos, check-windows, terminal-ubuntu, terminal-macos, terminal-windows, supply-chain]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -285,7 +302,7 @@ jobs:
             ${{ needs.check-ubuntu.result }}
             ${{ needs.changes.outputs.full == 'false' && (needs.check-ubuntu.outputs.audit || 'skipped') || needs.supply-chain.result }}
           FULL_RESULTS: >-
-            ${{ needs.check-windows.result }} ${{ needs.terminal-ubuntu.result }}
+            ${{ needs.check-windows.result }} ${{ needs.terminal-ubuntu.result }} ${{ needs.terminal-windows.result }}
           MACOS_RESULTS: >-
             ${{ needs.check-macos.result }} ${{ needs.terminal-macos.result }}
         run: |

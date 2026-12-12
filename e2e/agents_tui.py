@@ -1,12 +1,13 @@
 """Sub-agents in the terminal: the progress line, finished lines, and Esc stopping them all."""
-import http.server, json, os, pty, select, subprocess, sys, threading, time
+import http.server, json, os, subprocess, sys, threading, time
+from terminal import launch
 import loopback  # noqa: F401  (skips a 35 s reverse lookup on macOS)
 BIN, HOME = sys.argv[1], sys.argv[2]
-# A private copy, so the pgrep for leftover sub-agents below sees only this
+# A private copy, so the process check for leftover sub-agents sees only this
 # script's, even when other checks run at the same time.
 import shutil
 os.makedirs(HOME + '/bin', exist_ok=True)
-BIN = shutil.copy2(BIN, HOME + '/bin/axio')
+BIN = shutil.copy2(BIN, os.path.join(HOME, 'bin', os.path.basename(BIN)))
 mode = {'slow': 1.0}
 
 def sse(delta, fin):
@@ -44,34 +45,44 @@ env.pop('NO_COLOR', None)
 results = {}
 
 def session(keys_after_spin):
-    pid, fd = pty.fork()
-    if pid == 0:
-        os.chdir(HOME + '/proj'); os.execve(BIN, [BIN, '--no-session'], env)
+    term = launch(BIN, ['--no-session'], env, cwd=HOME + '/proj')
     out = b''
     def until(text, t=8.0):
         nonlocal out
         end = time.time() + t
         while time.time() < end:
             if text.encode() in out: return True
-            r, _, _ = select.select([fd], [], [], 0.05)
-            if r:
-                try: out += os.read(fd, 65536)
+            if term.ready(0.05):
+                try: out += term.read(65536)
                 except OSError: return text.encode() in out
         return text.encode() in out
     until('› ')
-    os.write(fd, b'go\r')
+    term.send(b'go\r')
     spun = until('2 agents', 6)
     t0 = time.time()
     if keys_after_spin:
-        os.write(fd, keys_after_spin)
+        term.send(keys_after_spin)
     back = until('all done', 10) if not keys_after_spin else until('stopped', 6)
     took = time.time() - t0
     until('› ', 4)
-    kids = subprocess.run(['pgrep', '-f', f'{BIN} agent --attached'], capture_output=True, text=True).stdout.split()
-    os.write(fd, b'\x04')
+    if os.name == 'nt':
+        ps_env = dict(os.environ, AXIO_E2E_AGENT_EXE=os.path.normpath(BIN))
+        # Windows PowerShell must discover its own system modules.
+        ps_env.pop('PSMODULEPATH', None)
+        result = subprocess.run(
+            ['powershell', '-NoProfile', '-NonInteractive', '-Command',
+             "Get-CimInstance Win32_Process -Filter \"Name = 'axio.exe'\" -ErrorAction Stop | "
+             "Where-Object { $_.ExecutablePath -eq $env:AXIO_E2E_AGENT_EXE -and "
+             "$_.CommandLine -like '* agent --attached*' } | Select-Object -ExpandProperty ProcessId"],
+            env=ps_env,
+            capture_output=True, text=True, check=True, timeout=10,
+        )
+        kids = result.stdout.split()
+    else:
+        kids = subprocess.run(['pgrep', '-f', f'{BIN} agent --attached'], capture_output=True, text=True).stdout.split()
+    term.send(b'\x04')
     time.sleep(0.5)
-    try: os.kill(pid, 9)
-    except OSError: pass
+    term.close()
     return spun, back, took, kids, out.decode(errors='replace')
 
 spun, done, took, kids, screen = session(None)

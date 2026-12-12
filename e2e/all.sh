@@ -28,23 +28,16 @@ check() {
   set --
   if [ "$name" = ask_check ]; then set -- "$P"; fi
   start=$(date +%s)
-  if timeout "$seconds" python3 "$D/$name.py" "$B" "$(mktemp -d "$T/h.XXXXXX")" "$@" > "$CASE" 2>&1; then
+  case_home=$(mktemp -d "$T/h.XXXXXX") || return 1
+  if HOME="$case_home" XDG_CONFIG_HOME="$case_home" timeout "$seconds" python3 "$D/$name.py" "$B" "$case_home" "$@" > "$CASE" 2>&1; then
     case $name in
       progress) sed -i.bak '/fast toggled/d; /\/model shows both/d' "$CASE" ;;
       fkey) sed -i.bak '/F5/!d' "$CASE" ;;
     esac
-    if [ "$name" = modules_check ]; then
-      if grep -Fq "minimal tools: ['Read', 'Write', 'Edit', 'Bash']" "$CASE"; then
-        echo "PASS modules"
-      else
-        echo "FAIL modules"
-      fi
-    else
-      grep -E '^(PASS|FAIL)' "$CASE"
-      if ! grep -q '^PASS' "$CASE"; then
-        echo "FAIL $name reported no passing checks"
-        cat "$CASE" >&2
-      fi
+    grep -E '^(PASS|FAIL)' "$CASE"
+    if ! grep -q '^PASS' "$CASE"; then
+      echo "FAIL $name reported no passing checks"
+      cat "$CASE" >&2
     fi
   else
     echo "FAIL $name exited with status $?"
@@ -69,52 +62,7 @@ export AXIO_PERMISSION_MODE=bypassPermissions
 # Each script has its own home and ports, so they can run side by side.
 jobs=${AXIO_E2E_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}
 
-# Timeout in seconds, then the script. Results print in this order.
-awk '{ print NR, $0 }' > "$T/list" <<'LIST'
-90 pty_check
-120 ask_check
-60 progress
-60 turn_notify
-60 firstrun
-60 setup
-30 tab
-40 pickers
-60 r4
-120 modules_check
-60 retry
-60 liveout
-60 undo
-60 resume
-60 name
-60 resize
-60 mention
-60 paste
-60 file_search
-60 escapes
-60 compact
-60 pick
-60 output
-60 shell
-60 steer
-60 followup
-60 steer_color
-60 fkey
-60 stdin_wait
-60 hook_banner
-60 prompt_after
-60 hook_prompt
-90 agents_tui
-60 fast_mode
-90 panels
-60 status_line
-60 settings_context
-30 settings_cli
-60 rewind_history
-90 permissions
-60 acp
-60 get
-90 mcp_prompt
-LIST
+awk '!/^#/ { print ++n, $0 }' "$D/cases.txt" > "$T/list"
 cases=$(wc -l < "$T/list" | tr -d ' ')
 # Start the long PTY cases first. Keep their original indices so reporting
 # and the missing-worker check still use the complete, ordered manifest.

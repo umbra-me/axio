@@ -1,5 +1,7 @@
 """The guard plugin's `ask` decision, answered in a pseudo-terminal."""
-import http.server, json, os, pty, select, sys, threading, time
+import http.server, json, os, sys, threading, time
+from terminal import displayed, launch
+import shutil
 import loopback  # noqa: F401  (skips a 35 s reverse lookup on macOS)
 
 BIN, HOME, PLUGINS = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -33,13 +35,10 @@ class Stub(http.server.BaseHTTPRequestHandler):
 server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Stub)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 os.makedirs(os.path.join(HOME, 'plugins'), exist_ok=True)
-os.symlink(os.path.join(PLUGINS, 'guard'), os.path.join(HOME, 'plugins', 'guard'))
+shutil.copytree(os.path.join(PLUGINS, 'guard'), os.path.join(HOME, 'plugins', 'guard'))
 env = dict(os.environ, AXIO_HOME=HOME, AXIO_MODEL='stub/test', NO_COLOR='1',
            STUB_BASE_URL=f'http://127.0.0.1:{server.server_port}', TERM='xterm')
-pid, fd = pty.fork()
-if pid == 0:
-    os.chdir(HOME)
-    os.execve(BIN, [BIN, '--no-session'], env)
+term = launch(BIN, ['--no-session'], env, cwd=HOME)
 out = b''
 
 
@@ -47,37 +46,36 @@ def read_until(text, timeout=5.0):
     global out
     start, end = len(out), time.time() + timeout
     while time.time() < end:
-        if text.encode() in out[start:]:
+        if text.encode() in displayed(out[start:]):
             return True
-        if select.select([fd], [], [], 0.05)[0]:
+        if term.ready(0.05):
             try:
-                out += os.read(fd, 4096)
+                out += term.read(4096)
             except OSError:
                 break
-    return text.encode() in out[start:]
+    return text.encode() in displayed(out[start:])
 
 
 ok = read_until('› ')
-os.write(fd, b'push my branch\r')
+term.send(b'push my branch\r')
 asked = read_until('Allow Bash git push origin topic (pushes to a remote)? [y/N]')
-os.write(fd, b'n')
+term.send(b'n')
 answered = read_until('context ')
 result = [m for m in requests[-1]['messages'] if m['role'] == 'tool'][-1]['content'] if len(requests) > 1 else ''
 read_until('› ', 3)
-os.write(fd, b'\x04')
+term.send(b'\x04')
 exited = False
 # A closed terminal makes read_until return at once, so wait by the clock.
 deadline = time.time() + 6
 while time.time() < deadline:
-    done, status = os.waitpid(pid, os.WNOHANG)
-    if done:
+    if term.poll() is not None:
         exited = True
         break
     read_until('\x00', 0.1)
     time.sleep(0.02)
 if not exited:
     print('STILL RUNNING; tail:', repr(out.decode(errors='replace')[-300:]))
-    os.kill(pid, 9)
+    term.close()
 checks = {'prompt': ok, 'guard asked': asked, 'turn finished': answered, 'exits on Ctrl-D': exited,
           'model told it was declined': result == 'the user declined this call (pushes to a remote)'}
 for k, v in checks.items():

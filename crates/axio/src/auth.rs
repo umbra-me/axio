@@ -94,29 +94,94 @@ fn mask(v: &str) -> String {
 /// One line from stdin; on a terminal, typed without echo.
 fn read_secret(prompt: &str, hidden: bool) -> Result<String, String> {
     let tty = std::io::stdin().is_terminal();
-    let stty = |arg: &str| {
-        let _ = std::process::Command::new("stty")
-            .arg(arg)
-            .stdin(std::process::Stdio::inherit())
-            .status();
-    };
+    // Refuse to read a key if the console cannot hide the input.
+    let echo = (tty && hidden)
+        .then(WithoutEcho::enter)
+        .transpose()
+        .map_err(|e| format!("could not turn off terminal echo: {e}"))?;
     if tty {
-        // Echo goes off before the prompt shows, so nothing typed or pasted
-        // right away is displayed.
-        if hidden {
-            stty("-echo");
-        }
         eprint!("{prompt}");
         let _ = std::io::stderr().flush();
     }
     let mut line = String::new();
     let read = std::io::stdin().read_line(&mut line);
-    if tty && hidden {
-        stty("echo");
+    if echo.is_some() {
+        drop(echo);
         eprintln!();
     }
     read.map_err(|e| e.to_string())?;
     Ok(line.trim().to_string())
+}
+
+#[cfg(not(windows))]
+struct WithoutEcho;
+
+#[cfg(not(windows))]
+impl WithoutEcho {
+    fn enter() -> std::io::Result<Self> {
+        let status = std::process::Command::new("stty").arg("-echo").status()?;
+        if status.success() {
+            Ok(Self)
+        } else {
+            Err(std::io::Error::other("stty failed"))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for WithoutEcho {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("stty").arg("echo").status();
+    }
+}
+
+#[cfg(windows)]
+use console::WithoutEcho;
+
+#[cfg(windows)]
+mod console {
+    use std::ffi::c_void;
+    use std::io;
+
+    type Handle = *mut c_void;
+    const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+    const ENABLE_ECHO_INPUT: u32 = 0x0004;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(which: u32) -> Handle;
+        fn GetConsoleMode(console: Handle, mode: *mut u32) -> i32;
+        fn SetConsoleMode(console: Handle, mode: u32) -> i32;
+    }
+
+    pub(super) struct WithoutEcho {
+        input: Handle,
+        mode: u32,
+    }
+
+    impl WithoutEcho {
+        pub(super) fn enter() -> io::Result<Self> {
+            let mut mode = 0;
+            // SAFETY: The mode pointer is valid and the borrowed console handle
+            // stays open throughout the command.
+            unsafe {
+                let input = GetStdHandle(STD_INPUT_HANDLE);
+                if GetConsoleMode(input, &mut mode) == 0
+                    || SetConsoleMode(input, mode & !ENABLE_ECHO_INPUT) == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(Self { input, mode })
+            }
+        }
+    }
+
+    impl Drop for WithoutEcho {
+        fn drop(&mut self) {
+            // SAFETY: This is the still-open input handle and its original mode.
+            unsafe { SetConsoleMode(self.input, self.mode) };
+        }
+    }
 }
 
 #[cfg(test)]

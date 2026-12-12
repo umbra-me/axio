@@ -13,11 +13,23 @@ cargo build --release --locked
 sh e2e/all.sh target/release/axio
 ```
 
-The binary must be named `axio`, because `axio-<name>` selects a profile.
-Temporary homes go under `$TMPDIR`. Python 3 is the only requirement.
+On Windows, run the same case list through native Windows Python and ConPTY.
+Git for Windows supplies Bash for the shell fixtures.
+
+```powershell
+cargo build -p axio --release --locked
+python -X utf8 e2e/windows.py target/release/axio.exe
+```
+
+The Windows runner prints reasons for Unix-only cases, including checks that
+capture the application's exact escape bytes before the terminal renders
+them. The binary must be named `axio` or `axio.exe`, because
+`axio-<name>` selects a profile. Both drivers use temporary homes.
 
 `linux.sh` runs the checks for both builds and `sandbox_linux.py`
-(bubblewrap) in a disposable `rust:1.98.1-bookworm` container.
+(bubblewrap) in a disposable `rust:1.98.1-bookworm` container. CI uses
+`get.py` to install and launch each shipped Linux musl build on its native
+runner before uploading it.
 
 After the default checks, build CLI-only axio and check that it rejects a
 terminal launch before setup, keeps the line prompts, and still reads piped

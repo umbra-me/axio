@@ -1,6 +1,7 @@
 """Edit + Write through the stub, /undo puts both back, the model hears about it.
 /undo <path> puts back one file, and a file changed since the turn is refused."""
-import http.server, json, os, pty, select, sys, threading, time
+import http.server, json, os, sys, threading, time
+from terminal import launch
 import loopback  # noqa: F401  (skips a 35 s reverse lookup on macOS)
 BIN, HOME = sys.argv[1], os.path.abspath(sys.argv[2])
 work = os.path.join(HOME, 'w'); os.makedirs(work)
@@ -26,32 +27,30 @@ class Stub(http.server.BaseHTTPRequestHandler):
 srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Stub)
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 env = dict(os.environ, AXIO_HOME=HOME, AXIO_MODEL='stub/test', STUB_BASE_URL=f'http://127.0.0.1:{srv.server_port}', NO_COLOR='1', TERM='xterm')
-pid, fd = pty.fork()
-if pid == 0: os.chdir(work); os.execve(BIN, [BIN, '--no-session', '--trust'], env)
+term = launch(BIN, ['--no-session', '--trust'], env, cwd=work)
 out = b''
 def pump(t):
     global out
     end = time.time() + t
     while time.time() < end:
-        r, _, _ = select.select([fd], [], [], 0.05)
-        if r:
-            try: out += os.read(fd, 65536)
+        if term.ready(0.05):
+            try: out += term.read(65536)
             except OSError: return
 ok = lambda name, v: print(('PASS ' if v else 'FAIL ') + name)
-pump(1); os.write(fd, b'change\r'); pump(3)
+pump(1); term.send(b'change\r'); pump(3)
 ok('turn changed both files', open(src).read() == 'x = 2\n' and os.path.exists(new))
-os.write(fd, b'/undo\r'); pump(1)
+term.send(b'/undo\r'); pump(1)
 s = out.decode(errors='replace')
 ok('/undo restored and removed', open(src).read() == 'x = 1\n' and not os.path.exists(new) and 'restored a.py' in s and 'removed b.py' in s)
-os.write(fd, b'/undo\r'); pump(0.5)
+term.send(b'/undo\r'); pump(0.5)
 ok('second /undo has nothing to do', 'nothing to undo' in out.decode(errors='replace'))
-os.write(fd, b'next\r'); pump(2)
+term.send(b'next\r'); pump(2)
 ok('model told about the undo', 'undid the file changes' in seen[-1])
-os.write(fd, b'again\r'); pump(3)
+term.send(b'again\r'); pump(3)
 ok('second turn changed both files', open(src).read() == 'x = 2\n' and os.path.exists(new))
-os.write(fd, b'/undo b.py\r'); pump(1)
+term.send(b'/undo b.py\r'); pump(1)
 ok('/undo b.py removed only b.py', not os.path.exists(new) and open(src).read() == 'x = 2\n' and out.decode(errors='replace').count('removed b.py') == 2)
 open(src, 'w').write('x = 2\nmine\n')
-os.write(fd, b'/undo\r'); pump(1)
+term.send(b'/undo\r'); pump(1)
 ok('/undo refuses a file changed since', open(src).read() == 'x = 2\nmine\n' and 'a.py changed since the turn; not undone' in out.decode(errors='replace'))
-os.write(fd, b'\x04'); pump(1)
+term.send(b'\x04'); pump(1)

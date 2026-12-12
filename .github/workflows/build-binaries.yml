@@ -61,6 +61,13 @@ jobs:
             "$AXIO_DEV" "$AXIO_DEV_FROM" "$AXIO_DEV_BUILT" >> "$GITHUB_ENV"
       - run: cargo build --release --locked --target "$TARGET"
         shell: bash
+      - name: Smoke-test the Linux release through the installer
+        if: contains(matrix.target, 'musl')
+        shell: bash
+        run: |
+          home=$(mktemp -d)
+          trap 'rm -rf "$home"' EXIT
+          python3 e2e/get.py "$PWD/target/$TARGET/release/axio" "$home"
       - name: Name the binary for the release
         if: inputs.upload
         shell: bash

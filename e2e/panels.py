@@ -1,5 +1,7 @@
 """/help, /mcp, /skills, /agents, /hooks, /plugins and /status in a terminal."""
-import http.server, json, os, pty, select, subprocess, sys, threading, time
+import http.server, json, os, subprocess, sys, threading, time
+from terminal import launch
+import shutil
 import loopback  # noqa: F401  (skips a 35 s reverse lookup on macOS)
 BIN, HOME = sys.argv[1], sys.argv[2]
 PLUGINS = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'examples', 'plugins')
@@ -33,30 +35,27 @@ write('skills/deploy/SKILL.md', '---\nname: deploy\ndescription: Ship the curren
 write('skills/pdf/SKILL.md', '---\nname: pdf\ndescription: Read PDF files\n---\n')
 write('settings.json', json.dumps({'hooks': {'SessionStart': [{'hooks': [{'type': 'command', 'command': 'true'}]}]}}))
 os.makedirs(os.path.join(HOME, 'plugins'), exist_ok=True)
-os.symlink(os.path.join(PLUGINS, 'guard'), os.path.join(HOME, 'plugins', 'guard'))
+shutil.copytree(os.path.join(PLUGINS, 'guard'), os.path.join(HOME, 'plugins', 'guard'))
 os.makedirs(os.path.join(HOME, 'work'), exist_ok=True)
 env = dict(os.environ, AXIO_HOME=HOME, AXIO_MODEL='stub/m', STUB_BASE_URL=f'http://127.0.0.1:{srv.server_port}/v1',
            STUB_API_KEY='k', NO_COLOR='1', TERM='xterm', COLUMNS='120',
            AXIO_PANELS_STUB_ENV='fixture-marker')
 subprocess.run([BIN, 'mcp', 'add', 'notes', '--env', 'AXIO_PANELS_STUB_ENV',
-                '--', 'python3', os.path.join(HOME, 'notes_mcp.py')],
+                '--', sys.executable, os.path.join(HOME, 'notes_mcp.py')],
                cwd=os.path.join(HOME, 'work'), env=env, check=True)
-pid, fd = pty.fork()
-if pid == 0:
-    os.chdir(os.path.join(HOME, 'work')); os.execve(BIN, [BIN, '--no-session'], env)
+term = launch(BIN, ['--no-session'], env, cwd=os.path.join(HOME, 'work'))
 out = b''
 def pump(t):
     global out
     end = time.time() + t
     while time.time() < end:
-        r, _, _ = select.select([fd], [], [], 0.05)
-        if r:
-            try: out += os.read(fd, 65536)
+        if term.ready(0.05):
+            try: out += term.read(65536)
             except OSError: return
 def step(keys, t=1.0):
     start = len(out)
     for k in keys:
-        os.write(fd, k); pump(0.3)
+        term.send(k); pump(0.3)
     pump(t)
     return out[start:].decode(errors='replace')
 pump(2)
@@ -75,7 +74,7 @@ role = step([b'\r'], 1)
 hooks = step([b'/hooks\r'])
 plugins = step([b'/plugins\r'])
 status = step([b'/status\r'])
-os.write(fd, b'\x04'); pump(0.5)
+term.send(b'\x04'); pump(0.5)
 checks = [
     ('/help groups commands into sections', all(s in help_ for s in ['  Session', '  Model', '  Extensions', '  Yours', '/deploy'])),
     ('the slash menu offers /mcp', '/mcp' in menu and 'MCP servers' in menu),

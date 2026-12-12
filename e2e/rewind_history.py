@@ -1,5 +1,6 @@
 """Rewind (Esc twice) with files, resending the rewound message, and /history."""
-import http.server, json, os, pty, select, sys, threading, time
+import http.server, json, os, sys, threading, time
+from terminal import displayed, launch
 import loopback  # noqa: F401  (skips a 35 s reverse lookup on macOS)
 BIN, HOME = sys.argv[1], sys.argv[2]
 work = os.path.join(HOME, 'work'); os.makedirs(work, exist_ok=True)
@@ -27,17 +28,14 @@ srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Stub)
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 env = dict(os.environ, AXIO_HOME=HOME, AXIO_MODEL='stub/m', STUB_BASE_URL=f'http://127.0.0.1:{srv.server_port}/v1',
            STUB_API_KEY='k', NO_COLOR='1', TERM='xterm', COLUMNS='120')
-pid, fd = pty.fork()
-if pid == 0:
-    os.chdir(work); os.execve(BIN, [BIN], env)
+term = launch(BIN, [], env, cwd=work)
 out = b''
 def pump(t):
     global out
     end = time.time() + t
     while time.time() < end:
-        r, _, _ = select.select([fd], [], [], 0.05)
-        if r:
-            try: out += os.read(fd, 65536)
+        if term.ready(0.05):
+            try: out += term.read(65536)
             except OSError: return
 # The editor draws this when it is ready for a key. The byte count only
 # grows, so a new one after the stub has answered means the prompt is back.
@@ -51,27 +49,27 @@ def line(keys, requests, limit=30):
     the one that matters is a prompt drawn once the stub has answered.
     """
     end = time.time() + limit
-    os.write(fd, keys)
+    term.send(keys)
     armed = None
     while time.time() < end:
-        prompts = out.count(PROMPT)
+        prompts = displayed(out).count(PROMPT)
         pump(0.1)
         if armed is None and len(answered) >= requests:
-            if out.count(PROMPT) > prompts:
+            if displayed(out).count(PROMPT) > prompts:
                 return
-            armed = out.count(PROMPT)
-        elif armed is not None and out.count(PROMPT) > armed:
+            armed = displayed(out).count(PROMPT)
+        elif armed is not None and displayed(out).count(PROMPT) > armed:
             return
 def step(keys, t=1.0, gap=0.3, until=None):
     start = len(out)
     for k in keys:
-        os.write(fd, k); pump(gap)
+        term.send(k); pump(gap)
     end = time.time() + t
     while time.time() < end:
-        if until is not None and until.encode() in out[start:]:
+        if until is not None and until.encode() in displayed(out[start:]):
             break
         pump(0.1)
-    return out[start:].decode(errors='replace')
+    return displayed(out[start:]).decode(errors='replace')
 pump(2)
 line(b'make a file\r', 2)
 wrote = os.path.exists(note)
@@ -88,7 +86,7 @@ step([b'\r'], 2)
 resent = seen[before] if len(seen) > before else []
 hist = step([b'/history\r'], 1)
 picked = step([b'\r'], 1)
-os.write(fd, b'\x04'); pump(0.5)
+term.send(b'\x04'); pump(0.5)
 users = [m for m in resent if m['role'] == 'user']
 checks = [
     ('the first turn wrote the file', wrote),

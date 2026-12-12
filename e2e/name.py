@@ -1,5 +1,6 @@
 """/name stores a title, and -r lists the session by that title."""
-import http.server, os, pty, select, sys, threading, time
+import http.server, os, sys, threading, time
+from terminal import launch
 import loopback  # noqa: F401  (skips a 35 s reverse lookup on macOS)
 BIN, HOME = sys.argv[1], os.path.abspath(sys.argv[2])
 work = os.path.join(HOME, 'w'); os.makedirs(work)
@@ -14,19 +15,17 @@ srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Stub)
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 env = dict(os.environ, AXIO_HOME=HOME, AXIO_MODEL='stub/test', STUB_BASE_URL=f'http://127.0.0.1:{srv.server_port}', NO_COLOR='1', TERM='xterm')
 def run(args, keys):
-    pid, fd = pty.fork()
-    if pid == 0: os.chdir(work); os.execve(BIN, [BIN, '--trust'] + args, env)
+    term = launch(BIN, ['--trust'] + args, env, cwd=work)
     out = b''
     def pump(t):
         nonlocal out
         end = time.time() + t
         while time.time() < end:
-            r, _, _ = select.select([fd], [], [], 0.05)
-            if r:
-                try: out += os.read(fd, 65536)
+            if term.ready(0.05):
+                try: out += term.read(65536)
                 except OSError: return
     pump(1)
-    for k in keys: os.write(fd, k); pump(1.5)
+    for k in keys: term.send(k); pump(1.5)
     return out.decode(errors='replace')
 named = run([], [b'/name Parser bug\r', b'\x04'])
 listed = run(['-r'], [b'1\r', b'\x04'])

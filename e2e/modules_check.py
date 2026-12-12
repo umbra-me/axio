@@ -7,6 +7,8 @@ script = [
     ('Glob', {'pattern': '**/*.txt'}),
     ('Bash', {'command': 'sleep 0.3; echo built', 'run_in_background': True}),
     ('Bash', {'command': 'sleep 1'}),
+    ('Bash', {'command': 'sleep 30', 'run_in_background': True}),
+    ('TaskStop', {'task_id': 'bg2'}),
 ]
 results, tools_offered, notes = [], [], []
 class Stub(http.server.BaseHTTPRequestHandler):
@@ -35,9 +37,16 @@ os.makedirs(os.path.join(HOME, 'proj/docs'), exist_ok=True)
 open(os.path.join(HOME, 'proj/docs/a.txt'), 'w').write('a needle here\n')
 env = dict(os.environ, AXIO_HOME=HOME, AXIO_MODEL='stub/test', STUB_BASE_URL=f'http://127.0.0.1:{server.server_port}')
 p = subprocess.run([BIN, '-p', '--no-session', 'go'], env=env, cwd=os.path.join(HOME, 'proj'), capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
-print('exit', p.returncode)
-print('tools offered:', tools_offered[0])
-for name_args, r in zip(script, results): print(f'{name_args[0]}:', repr(r[:110]))
-print('background note reached the model:', any('bg1' in n and 'exited with code 0' in n for n in notes))
+def ok(name, passed):
+    print(('PASS ' if passed else 'FAIL ') + name)
+
+ok('modules ran a complete turn', p.returncode == 0 and len(results) == len(script))
+ok('Grep and Glob found the fixture', len(results) >= 3 and 'a needle here' in results[1] and 'a.txt' in results[2])
+ok('background completion reached the model', any('bg1' in n and 'exited with code 0' in n for n in notes))
+ok('TaskStop stopped the live background command',
+   len(results) == len(script) and 'Started bg2' in results[-2] and 'stopped bg2' in results[-1])
 q = subprocess.run([BIN, '-p', '--no-session', '--profile', 'minimal', 'go'], env=env, cwd=os.path.join(HOME, 'proj'), capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
-print('minimal tools:', tools_offered[-1])
+ok('minimal profile offers only Read, Write, Edit, Bash',
+   q.returncode == 0 and tools_offered[-1] == ['Read', 'Write', 'Edit', 'Bash'])
+if p.returncode or q.returncode:
+    print(p.stderr, q.stderr, file=sys.stderr)

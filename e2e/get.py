@@ -1,12 +1,15 @@
 """scripts/get.sh, and scripts/get.ps1 on Windows, install a release binary
 only when SHA256SUMS agrees. Serves a fake release from a local folder;
-nothing is downloaded and nothing is compiled."""
+downloads stay on loopback and nothing is compiled."""
 import functools, hashlib, http.server, os, platform, shutil, subprocess, sys, threading
 import loopback  # noqa: F401  (skips a 35 s reverse lookup on macOS)
 BIN, HOME = sys.argv[1], os.path.abspath(sys.argv[2])
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
 WIN = sys.platform == 'win32'
+install_env = dict(os.environ)
 if WIN:
+    # A Windows PowerShell grandchild can inherit PowerShell 7's module path.
+    install_env.pop('PSMODULEPATH', None)
     asset, exe, script = 'axio-x86_64-pc-windows-msvc.exe', 'axio.exe', 'get.ps1'
     shell = ['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File']
 else:
@@ -23,16 +26,22 @@ handler = functools.partial(Quiet, directory=rel)
 srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler)
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 def run(dest, **more):
-    env = dict(os.environ, AXIO_DOWNLOAD_URL=f'http://127.0.0.1:{srv.server_port}', AXIO_INSTALL_DIR=dest, **more)
-    return subprocess.run(shell + [os.path.join(ROOT, 'scripts', script)], env=env, capture_output=True, text=True)
+    env = dict(install_env, AXIO_DOWNLOAD_URL=f'http://127.0.0.1:{srv.server_port}', AXIO_INSTALL_DIR=dest, **more)
+    return subprocess.run(shell + [os.path.join(ROOT, 'scripts', script)], env=env, capture_output=True, text=True, timeout=20)
 def uninstall(dest, *args, without=(), **more):
     # A dead address: uninstalling downloads nothing.
-    env = dict(os.environ, AXIO_DOWNLOAD_URL='http://127.0.0.1:1', AXIO_INSTALL_DIR=dest, AXIO_HOME=os.path.join(HOME, 'kept'), **more)
+    env = dict(install_env, AXIO_DOWNLOAD_URL='http://127.0.0.1:1', AXIO_INSTALL_DIR=dest, AXIO_HOME=os.path.join(HOME, 'kept'), **more)
     for name in without: env.pop(name, None)
     how = list(args) if args else ([] if WIN else ['--uninstall'])
     if WIN and not args: env['AXIO_UNINSTALL'] = '1'
-    return subprocess.run(shell + [os.path.join(ROOT, 'scripts', script)] + how, env=env, capture_output=True, text=True)
-ok = lambda name, v: print(('PASS ' if v else 'FAIL ') + script + ' ' + name)
+    return subprocess.run(shell + [os.path.join(ROOT, 'scripts', script)] + how, env=env, capture_output=True, text=True, timeout=20)
+checks = []
+def ok(name, passed, result=None):
+    checks.append(passed)
+    print(('PASS ' if passed else 'FAIL ') + script + ' ' + name)
+    if not passed and result is not None:
+        print(f'exit {result.returncode}: {result.stdout}{result.stderr}')
+
 def tool(folder, name, body):
     """An executable shell script, standing in for a program on PATH."""
     os.makedirs(folder, exist_ok=True)
@@ -43,11 +52,17 @@ def tool(folder, name, body):
 sums('0' * 64)
 bad = os.path.join(HOME, 'bad')
 r = run(bad)
-ok('refuses a wrong checksum', r.returncode != 0 and 'does not match' in r.stderr and not os.path.exists(os.path.join(bad, exe)))
+ok('refuses a wrong checksum', r.returncode != 0 and 'does not match' in r.stderr and not os.path.exists(os.path.join(bad, exe)), r)
 sums(digest)
 good = os.path.join(HOME, 'good')
 r = run(good, PATH=good + os.pathsep + os.environ['PATH'])
-ok('installs a matching binary', r.returncode == 0 and os.access(os.path.join(good, exe), os.X_OK))
+ok('installs a matching binary', r.returncode == 0 and os.access(os.path.join(good, exe), os.X_OK), r)
+installed = os.path.join(good, exe)
+if os.path.isfile(installed):
+    version = subprocess.run([installed, '--version'], capture_output=True, text=True, timeout=10)
+    ok('the installed binary runs', version.returncode == 0 and version.stdout.startswith('axio '))
+else:
+    ok('the installed binary runs', False)
 if not WIN:
     ok('adds the short names', all(os.readlink(os.path.join(good, n)) == 'axio' for n in ('ax', 'axio-full', 'axio-min')))
 ok('says what to run next', 'axio --help' in r.stdout)
@@ -60,11 +75,13 @@ if WIN:
 else:
     tool(other, 'axio', 'echo axio 0.0.1\n')
 r = run(good, PATH=other + os.pathsep + good + os.pathsep + os.environ['PATH'])
-ok('names another axio that comes first', r.returncode == 0 and os.path.join(other, exe) in r.stdout and 'not this copy' in r.stdout)
+ok('names another axio that comes first', r.returncode == 0 and os.path.join(other, exe) in r.stdout and 'not this copy' in r.stdout, r)
 
 # Uninstalling removes what the installer put there, and nothing else.
 gone = os.path.join(HOME, 'gone')
-run(gone)
+r = run(gone)
+if r.returncode:
+    sys.exit(f'could not prepare uninstall fixture: {r.stdout}{r.stderr}')
 there = lambda name: os.path.lexists(os.path.join(gone, name))
 open(os.path.join(gone, 'notes.txt'), 'w').write('mine')
 os.makedirs(os.path.join(HOME, 'kept'))
@@ -124,3 +141,5 @@ if not WIN:
     tool(fake, 'uname', 'case "$1" in -s) echo MINGW64_NT-10.0 ;; -m) echo x86_64 ;; esac\n')
     r = run(built, PATH=fake + os.pathsep + '/usr/bin:/bin')
     ok('in a Windows shell, points at the PowerShell installer', r.returncode != 0 and 'install.ps1' in r.stderr)
+
+sys.exit(0 if all(checks) else 1)

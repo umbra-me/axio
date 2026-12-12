@@ -1,5 +1,6 @@
 """/context, /settings and /init in a terminal."""
-import http.server, json, os, pty, select, sys, threading, time
+import http.server, json, os, sys, threading, time
+from terminal import launch
 import loopback  # noqa: F401  (skips a 35 s reverse lookup on macOS)
 BIN, HOME = sys.argv[1], sys.argv[2]
 asked = []
@@ -8,7 +9,7 @@ class Stub(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers['content-length'])))
-        asked.append(json.dumps(body['messages'][-1]))
+        asked.append(body['messages'][-1]['content'])
         self.send_response(200); self.send_header('content-type', 'text/event-stream'); self.end_headers()
         for c in [{'choices': [{'delta': {'content': 'done'}}]}, {'choices': [{'delta': {}, 'finish_reason': 'stop'}]}]:
             self.wfile.write(f'data: {json.dumps(c)}\n\n'.encode())
@@ -20,22 +21,19 @@ os.makedirs(os.path.join(work, '.git'), exist_ok=True)
 open(os.path.join(work, 'AGENTS.md'), 'w').write('Run make test.\n' * 50)
 env = dict(os.environ, AXIO_HOME=HOME, AXIO_MODEL='stub/m', STUB_BASE_URL=f'http://127.0.0.1:{srv.server_port}/v1',
            STUB_API_KEY='k', NO_COLOR='1', TERM='xterm', COLUMNS='120')
-pid, fd = pty.fork()
-if pid == 0:
-    os.chdir(work); os.execve(BIN, [BIN, '--no-session'], env)
+term = launch(BIN, ['--no-session'], env, cwd=work)
 out = b''
 def pump(t):
     global out
     end = time.time() + t
     while time.time() < end:
-        r, _, _ = select.select([fd], [], [], 0.05)
-        if r:
-            try: out += os.read(fd, 65536)
+        if term.ready(0.05):
+            try: out += term.read(65536)
             except OSError: return
 def step(keys, t=1.0):
     start = len(out)
     for k in keys:
-        os.write(fd, k); pump(0.3)
+        term.send(k); pump(0.3)
     pump(t)
     return out[start:].decode(errors='replace')
 pump(2)
@@ -45,7 +43,7 @@ parallel = step([b'/settings\r', b'at once', b'\r', b'2', b'\r'])
 toggled = step([b'/settings\r', b'under the', b'\r', b'cost', b'\r', b'\x1b'], 1)
 after_toggle = step([b'x', b'\x15'], 0.5)
 step([b'/init\r'], 2.5)
-os.write(fd, b'\x04'); pump(0.5)
+term.send(b'\x04'); pump(0.5)
 saved = json.load(open(os.path.join(HOME, 'settings.json')))
 checks = [
     ('/context draws the window', 'tokens (' in context and 'Free space' in context and 'compaction starts at' in context),
