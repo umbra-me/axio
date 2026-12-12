@@ -272,6 +272,34 @@ fn the_exit_code_passes_through() {
 }
 
 #[test]
+fn dispatch_receives_the_runs_subcommand_with_and_without_options() {
+    let fx = Fixture::new("dispatch-runs");
+    let file = fx.place(&fx.root.join("path"), "axio-dispatch");
+    for path in [None, Some(file.as_path())] {
+        fx.pieces(&design_manifest(
+            "dispatch",
+            path,
+            "runs",
+            "show run history",
+        ));
+        for args in [
+            &["runs"][..],
+            &["runs", "--json"],
+            &["runs", "cancel", "example"],
+        ] {
+            let out = fx.run(args, &fx.root.join("path"), &[]);
+            assert!(out.status.success(), "{}", text(&out.stderr));
+            let stdout = text(&out.stdout);
+            let received: Vec<_> = stdout
+                .lines()
+                .filter_map(|line| line.strip_prefix("arg:"))
+                .collect();
+            assert_eq!(received, args);
+        }
+    }
+}
+
+#[test]
 fn a_manifest_command_is_an_object() {
     let fx = Fixture::new("pieces");
     let piece = fx.place(&fx.root.join("path"), "axio-dictation");

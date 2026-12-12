@@ -424,6 +424,20 @@ Sub-agents follow the same mode and rules, and their questions come to your
 terminal. Without a terminal (`-p`), a call that would ask is refused with a
 note on how to allow it. PreToolUse hooks can still allow, deny or ask.
 
+
+### Durable dispatch
+
+The optional dispatch piece treats Axio's agent tools as the adversary.
+Arbitrary code running as the same user is out of scope. The protected
+dispatch path blocks Write and Edit. The Bash check covers recognized
+literal words and redirect operands, including supported home prefixes.
+Variables other than HOME, command substitutions, globs, relative paths
+after changing into the dispatch directory, and other computed paths
+need the full profile's OS sandbox. Dispatch binds approvals to a CLI
+generation and the jobs file's identity and modification time. A detected
+rewrite pauses jobs before they can fire. Real unattended firing stays
+gated off until the owner approves it. See the [dispatch crate](crates/axio-dispatch/README.md).
+
 ## Sub-agents
 
 The `Agent` tool hands a self-contained task to a sub-agent: another `axio`
