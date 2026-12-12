@@ -595,11 +595,23 @@ fn turn_paint(color: bool) -> impl Fn(Style, &str) -> String {
 /// as the change it would make, a write by its size. It reads the file and
 /// changes nothing.
 fn preview(name: &str, input: &Value, cwd: &Path, color: bool) -> Option<Vec<String>> {
-    let now = std::fs::read_to_string(cwd.join(input["file_path"].as_str()?)).ok();
+    let read = || std::fs::read_to_string(cwd.join(input["file_path"].as_str()?)).ok();
     let lines = |s: &str| s.lines().count();
     match name {
+        "Edit" if input.get("edits").is_some() => {
+            let path = axio_core::tools::edit_batch_path(cwd, input).ok()?;
+            let before = std::fs::read_to_string(&path).ok()?;
+            let (after, _) =
+                axio_core::tools::apply_edit_batch(before.clone(), input, &path).ok()?;
+            Some(turn::combined_edit_diff(
+                &before,
+                &after,
+                None,
+                &turn_paint(color),
+            ))
+        }
         "Edit" => {
-            let now = now?;
+            let now = read()?;
             let (old, new) = (input["old_string"].as_str()?, input["new_string"].as_str()?);
             let at = now.find(old)?;
             let after = format!("{}{new}{}", &now[..at], &now[at + old.len()..]);
@@ -619,7 +631,7 @@ fn preview(name: &str, input: &Value, cwd: &Path, color: bool) -> Option<Vec<Str
             Some(vec![paint(
                 color,
                 DIM,
-                &match now {
+                &match read() {
                     Some(old) => format!("{size}, replacing {}", lines(&old)),
                     None => format!("{size}, a new file"),
                 },
@@ -632,41 +644,47 @@ fn preview(name: &str, input: &Value, cwd: &Path, color: bool) -> Option<Vec<Str
 impl Term {
     fn asking(&mut self, name: &str, input: &Value) {
         self.flush_reads();
-        let (name, input) = (&term::clean(name), &term::clean_value(input));
-        let Some(lines) = preview(name, input, &self.cwd, self.color) else {
+        let (clean_name, clean_input) = (term::clean(name), term::clean_value(input));
+        let preview_input = if name == "Edit" && input.get("edits").is_some() {
+            input
+        } else {
+            &clean_input
+        };
+        let Some(lines) = preview(&clean_name, preview_input, &self.cwd, self.color) else {
             return;
         };
         self.writing = None;
         self.settle();
         self.shown(Shown::Tool);
-        self.header(name, input);
+        self.header(&clean_name, &clean_input);
         for line in lines {
             eprintln!("  {line}");
         }
-        self.previewed = Some(input.clone());
+        self.previewed = Some(clean_input);
     }
 
     fn tool_start(&mut self, name: &str, input: &Value) {
-        let (name, input) = (term::clean(name), term::clean_value(input));
-        let readonly = note_read(&name, 0, 0).is_some();
+        let call = ToolCall::new(name, input, &self.cwd);
+        let (name, input) = call.parts();
+        let readonly = note_read(name, 0, 0).is_some();
         if !readonly {
             self.flush_reads();
         }
         self.writing = None;
         self.settle();
-        let (title, detail) = tool_title(&name, &input, &self.cwd);
+        let (title, detail) = tool_title(name, input, &self.cwd);
         if !readonly {
             self.shown(Shown::Tool);
             // Asked about and shown already: its header is above the question.
-            if self.previewed.as_ref() != Some(&input) {
+            if self.previewed.as_ref() != Some(input) {
                 self.previewed = None;
                 eprintln!(
                     "{}",
-                    turn::tool_header(&name, &title, &detail, turn_paint(self.color))
+                    turn::tool_header(name, &title, &detail, turn_paint(self.color))
                 );
             }
         }
-        self.tool = Some(ToolCall::new(name, input, &self.cwd));
+        self.tool = Some(call);
         let label = if detail.is_empty() {
             title
         } else {
@@ -1447,6 +1465,74 @@ mod tests {
             None
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_edit_permission_preview_shows_the_combined_diff() {
+        let dir = std::env::temp_dir().join(format!("axio-batch-preview-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("batch.txt");
+        let original = "first\nkeep A\nkeep B\nkeep C\nlast\n";
+        std::fs::write(&file, original).unwrap();
+        let edit = json!({"file_path": "batch.txt", "edits": [
+            {"old_string": "first", "new_string": "intermediate"},
+            {"old_string": "intermediate", "new_string": "start"},
+            {"old_string": "last\n", "new_string": ""},
+        ]});
+        let previewed = preview("Edit", &edit, &dir, false).unwrap();
+        let before_approval = std::fs::read_to_string(&file).unwrap();
+        let call = ToolCall::new("Edit", &edit, &dir);
+        let result = axio_core::tools::run("Edit", &edit, &dir, &mut || false);
+        let rendered = call.result_lines(&result, &dir, turn_paint(false));
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(before_approval, original);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            previewed,
+            [
+                "1 - first",
+                "1 + start",
+                "2   keep A",
+                "    ⋮",
+                "4   keep C",
+                "5 - last",
+            ]
+        );
+        assert_eq!(rendered, previewed);
+    }
+
+    #[test]
+    fn multi_edit_permission_preview_shows_every_changed_line() {
+        let dir = std::env::temp_dir().join(format!("axio-long-preview-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let original: String = (1..=20).map(|n| format!("old {n:02}\n")).collect();
+        std::fs::write(dir.join("batch.txt"), original).unwrap();
+        let edits: Vec<_> = (1..=20)
+            .map(|n| {
+                json!({
+                    "old_string": format!("old {n:02}"), "new_string": format!("new {n:02}"),
+                })
+            })
+            .collect();
+        let edit = json!({"file_path": "batch.txt", "edits": edits});
+        let previewed = preview("Edit", &edit, &dir, false).unwrap();
+        let call = ToolCall::new("Edit", &edit, &dir);
+        let result = axio_core::tools::run("Edit", &edit, &dir, &mut || false);
+        let rendered = call.result_lines(&result, &dir, turn_paint(false));
+        std::fs::remove_dir_all(dir).unwrap();
+        for n in 1..=20 {
+            assert!(
+                previewed.contains(&format!("{n:>2} - old {n:02}")),
+                "missing removal for edit {n}"
+            );
+            assert!(
+                previewed.contains(&format!("{n:>2} + new {n:02}")),
+                "missing addition for edit {n}"
+            );
+        }
+        assert_eq!(previewed.len(), 40);
+        assert_eq!(rendered.len(), 17);
+        assert!(rendered[16].contains("24 more changed lines"));
     }
 
     #[test]

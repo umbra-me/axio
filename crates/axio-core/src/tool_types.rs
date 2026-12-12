@@ -30,6 +30,7 @@ pub struct Modules {
     pub background: bool,
     pub web: bool,
     pub sandbox: bool,
+    pub multi_edit: bool,
     /// The Agent tool: sub-agents.
     pub agents: bool,
     /// The provider's own web search (Anthropic's), which runs inside a
@@ -52,11 +53,12 @@ impl Modules {
                 "search" => m.search = true,
                 "plan" => m.plan = true,
                 "background" => m.background = true,
+                "multi-edit" => m.multi_edit = true,
                 "agents" => m.agents = true,
                 "websearch" => m.websearch = true,
                 other => {
                     return Err(format!(
-                        "unknown module {other}: known are search, plan, background, agents, websearch"
+                        "unknown module {other}: known are search, plan, background, multi-edit, agents, websearch"
                     ));
                 }
             }
@@ -70,6 +72,7 @@ impl Modules {
             ("search", self.search),
             ("plan", self.plan),
             ("background", self.background),
+            ("multi-edit", self.multi_edit),
             ("agents", self.agents),
             ("websearch", self.websearch),
         ]

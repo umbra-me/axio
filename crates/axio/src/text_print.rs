@@ -57,10 +57,11 @@ impl Plain<'_> {
     fn tool_start(&mut self, name: &str, input: &Value) {
         self.finish_line();
         self.shown(Shown::Tool);
-        let (name, input) = (text::clean(name), text::clean_value(input));
-        let (title, detail) = text::tool_title(&name, &input, self.cwd);
-        eprintln!("{}", turn::tool_header(&name, &title, &detail, plain));
-        self.tool = Some(ToolCall::new(name, input, self.cwd));
+        let call = ToolCall::new(name, input, self.cwd);
+        let (name, input) = call.parts();
+        let (title, detail) = text::tool_title(name, input, self.cwd);
+        eprintln!("{}", turn::tool_header(name, &title, &detail, plain));
+        self.tool = Some(call);
     }
 
     fn tool_end(&mut self, result: &Result<String, String>) {

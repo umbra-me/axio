@@ -365,7 +365,7 @@ A profile picks built-in modules, which plugins load, and defaults.
 |---|---|
 | `minimal` | Read, Write, Edit, Bash: the Pi-sized core |
 | `standard` (default) | the core plus the `search`, `plan`, `background`, `agents` and `websearch` modules |
-| `full` | `standard` plus `web` and `sandbox` |
+| `full` | `standard` plus `web`, `sandbox` and `multi-edit` |
 
 | Module | Adds |
 |---|---|
@@ -373,6 +373,7 @@ A profile picks built-in modules, which plugins load, and defaults.
 | `plan` | `TodoWrite`, a short task list shown as it changes |
 | `background` | `Bash` with `run_in_background`: output goes to a log the model reads, `TaskStop` ends it, and the model hears when it exits. Tasks end when axio exits |
 | `agents` | `Agent`: sub-agents, below |
+| `multi-edit` | An `edits` array on `Edit` for ordered replacements in one project file. Each replacement sees the previous one's result. The batch shares one permission prompt and is written only after every replacement succeeds |
 | `web` | `WebFetch`: an http(s) GET, with HTML reduced to text and links kept. With a `prompt`, the fast model answers it from the page and only the answer enters the conversation |
 | `websearch` | Web search, with a model on Anthropic's own API (`api.anthropic.com`): the model searches from inside a reply, up to five times a turn, and each search shows as a `WebSearch` call with the pages it found. Anthropic runs it, and bills a cent a search on top of the tokens the results are read as; both are in the session's cost. No tool of axio's runs, so nothing asks first: `"deny": ["WebSearch"]` turns it off |
 | `sandbox` | Bash may write only in the project and temporary folders, and has no network unless `"sandboxNetwork": true`; Write and Edit follow the same limits. Seatbelt on macOS, bubblewrap on Linux; not available on Windows. Hooks and MCP servers are not sandboxed |

@@ -933,7 +933,13 @@ fn preview(
     cwd: &Path,
     read: &mut dyn FnMut(&Path) -> Option<String>,
 ) -> (Value, Value) {
-    let Some(path) = input["file_path"].as_str().map(|p| absolute(cwd, p)) else {
+    let batch = tool == "Edit" && input.get("edits").is_some();
+    let path = if batch {
+        crate::tools::edit_batch_path(cwd, input).ok()
+    } else {
+        input["file_path"].as_str().map(|p| absolute(cwd, p))
+    };
+    let Some(path) = path else {
         return (json!([]), json!([]));
     };
     let shown = path.display().to_string();
@@ -942,6 +948,29 @@ fn preview(
         "Write" | "Edit" => read(&path),
         _ => None,
     };
+    if batch {
+        let diff = |old: &str, new: &str| diff_content(&shown, Some(old), new);
+        let combined = old.and_then(|old| {
+            let (new, _) = crate::tools::apply_edit_batch(old.clone(), input, &path).ok()?;
+            Some(diff(&old, &new))
+        });
+        let content = combined.map_or_else(
+            || {
+                crate::tools::edit_batch_items(input)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|edit| {
+                        Some(diff(
+                            edit["old_string"].as_str()?,
+                            edit["new_string"].as_str()?,
+                        ))
+                    })
+                    .collect()
+            },
+            |diff| vec![diff],
+        );
+        return (locations, Value::Array(content));
+    }
     let s = |k: &str| input[k].as_str().unwrap_or("");
     let diff = match tool {
         "Write" => diff_content(&shown, old.as_deref(), s("content")),
@@ -2477,6 +2506,57 @@ mod tests {
             INVALID_PARAMS
         );
         assert!(!dir.join("sessions").exists());
+    }
+
+    #[test]
+    fn multi_edit_preview_shows_each_replacement_for_large_files() {
+        let dir = temp("large-batch");
+        let path = dir.join("notes.txt");
+        let mut original = vec![b'x'; DIFF_FILE_LIMIT as usize + 1];
+        original[..3].copy_from_slice(b"one");
+        std::fs::write(&path, original).unwrap();
+        let input = json!({"file_path": "notes.txt", "edits": [
+            {"old_string": "one", "new_string": "two"},
+            {"old_string": "two", "new_string": "three"},
+        ]});
+        let (_, content) = preview("Edit", &input, &dir, &mut disk_text);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            content,
+            json!([
+                {"type": "diff", "path": path, "oldText": "one", "newText": "two"},
+                {"type": "diff", "path": path, "oldText": "two", "newText": "three"},
+            ])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multi_edit_preview_keeps_the_clients_path_under_a_symlinked_cwd() {
+        let dir = temp("aliased-batch");
+        let project = dir.join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("notes.txt"), "on disk").unwrap();
+        let alias = dir.join("alias");
+        std::os::unix::fs::symlink(project, &alias).unwrap();
+        let path = alias.join("notes.txt");
+        let input = json!({"file_path": "notes.txt", "edits": [
+            {"old_string": "unsaved", "new_string": "updated"},
+        ]});
+        let mut reads = Vec::new();
+        let (locations, content) = preview("Edit", &input, &alias, &mut |p| {
+            reads.push(p.to_path_buf());
+            Some("unsaved buffer".into())
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(reads.as_slice(), std::slice::from_ref(&path));
+        assert_eq!(locations, json!([{"path": path}]));
+        assert_eq!(
+            content,
+            json!([
+                {"type": "diff", "path": path, "oldText": "unsaved buffer", "newText": "updated buffer"},
+            ])
+        );
     }
 
     #[test]

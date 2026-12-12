@@ -38,20 +38,30 @@ pub struct ToolCall {
     name: String,
     input: Value,
     edit_at: Option<usize>,
+    edit_before: Option<(PathBuf, String)>,
 }
 
 impl ToolCall {
-    /// Capture where an Edit would begin using the cleaned name and input.
-    pub fn new(name: String, input: Value, cwd: &Path) -> Self {
+    /// Capture the old file for a batch, or the match location for a single edit.
+    pub fn new(name: &str, input: &Value, cwd: &Path) -> Self {
         let mut call = Self {
-            name,
-            input,
-            edit_at: None,
+            name: clean(name),
+            input: super::clean_value(input),
+            ..Self::default()
         };
-        call.edit_at = call
-            .edit_path(cwd)
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .and_then(|file| file.find(call.input["old_string"].as_str()?));
+        if name == "Edit" && input.get("edits").is_some() {
+            call.edit_before = crate::tools::edit_batch_path(cwd, input)
+                .ok()
+                .and_then(|path| {
+                    let before = std::fs::read_to_string(&path).ok()?;
+                    Some((path, before))
+                });
+        } else {
+            call.edit_at = call
+                .edit_path(cwd)
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .and_then(|file| file.find(call.input["old_string"].as_str()?));
+        }
         call
     }
 
@@ -73,6 +83,20 @@ impl ToolCall {
         cwd: &Path,
         paint: impl Fn(Style, &str) -> String,
     ) -> Vec<String> {
+        if let Ok(text) = result
+            && self.name == "Edit"
+            && self.input.get("edits").is_some()
+        {
+            if let Some((path, before)) = &self.edit_before
+                && let Ok(after) = std::fs::read_to_string(path)
+            {
+                let diff = combined_edit_diff(before, &after, Some(MAX_DIFF_LINES), &paint);
+                if !diff.is_empty() {
+                    return diff;
+                }
+            }
+            return vec![paint(Style::Dim, text)];
+        }
         let after = result
             .is_ok()
             .then(|| self.edit_path(cwd))
@@ -193,6 +217,36 @@ fn edit_diff(
     if let Some(l) = all.get(next - 1) {
         rows.push((' ', next, l));
     }
+    Some(diff_lines(&rows, Some(MAX_DIFF_LINES), paint))
+}
+
+/// One numbered diff from the original file to the end of the batch.
+pub fn combined_edit_diff(
+    before: &str,
+    after: &str,
+    limit: Option<usize>,
+    paint: &impl Fn(Style, &str) -> String,
+) -> Vec<String> {
+    let old: Vec<&str> = before.split_inclusive('\n').collect();
+    let new: Vec<&str> = after.split_inclusive('\n').collect();
+    let rows: Vec<_> = line_diff(&old, &new)
+        .into_iter()
+        .map(|op| match op {
+            Op::Same(n) => (' ', n + 1, new[n]),
+            Op::Del(o) => ('-', o + 1, old[o]),
+            Op::Add(n) => ('+', n + 1, new[n]),
+        })
+        .collect();
+    diff_lines(&rows, limit, &|style, row| {
+        paint(style, &clean(row.trim_end_matches('\n')))
+    })
+}
+
+fn diff_lines(
+    rows: &[(char, usize, &str)],
+    limit: Option<usize>,
+    paint: &impl Fn(Style, &str) -> String,
+) -> Vec<String> {
     let changed = |k: usize| rows.get(k).is_some_and(|r| r.0 != ' ');
     let width = rows
         .iter()
@@ -209,7 +263,7 @@ fn edit_diff(
             gap = true;
             continue;
         }
-        if shown >= MAX_DIFF_LINES {
+        if limit.is_some_and(|limit| shown >= limit) {
             out.push(paint(
                 Style::Dim,
                 &format!("{:>width$}   … {} more changed lines", "", total - shown),
@@ -228,7 +282,7 @@ fn edit_diff(
         out.push(paint(code, &format!("{n:>width$} {sign} {text}")));
         shown += usize::from(*sign != ' ');
     }
-    Some(out)
+    out
 }
 
 const MAX_DIFF_LINES: usize = 16;

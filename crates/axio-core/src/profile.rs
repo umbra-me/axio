@@ -37,6 +37,7 @@ fn builtin(name: &str) -> Option<Profile> {
             background: true,
             web: true,
             sandbox: true,
+            multi_edit: true,
             agents: true,
             websearch: true,
         },
