@@ -6,6 +6,7 @@ mod export;
 mod handoff;
 mod oauth;
 mod plugin_cli;
+mod settings_cli;
 mod setup;
 mod stdin;
 #[cfg(not(feature = "tui"))]
@@ -32,6 +33,7 @@ Usage: axio [options] [prompt...]
        axio mcp add|remove|list|enable|disable|login|logout
        axio auth list | set <provider> [field] | remove <provider>
        axio profile [name]   (show or set the default profile)
+       axio settings [get <key> | set <key> <value> | list | path]
        axio update [--check]   (install the latest release)
        axio completions <bash|zsh|fish|powershell>   (print shell completions)
        axio doctor   (check this installation and its configuration)
@@ -584,6 +586,7 @@ fn command_help(command: &str) -> Option<&'static str> {
         #[cfg(not(feature = "gui"))]
         "gui" => "Usage: axio gui\n\nOpens the desktop app. Same as `axio app`.",
         "export" => export::USAGE,
+        "settings" => settings_cli::USAGE,
         "profile" => {
             "Usage: axio profile [name]\n\nShows the default profile, or sets it to <name>: minimal (min), standard,\nfull, or one in ~/.axio/agent/profiles/<name>.json."
         }
@@ -629,6 +632,11 @@ fn run() -> Result<ExitCode, String> {
     if all.first().is_some_and(|a| a == "doctor") {
         let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
         return doctor::main(&all[1..], &context::home(), &cwd);
+    }
+    // Settings need no session, sign-in or network.
+    if all.first().is_some_and(|a| a == "settings") {
+        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+        return settings_cli::main(&all[1..], &context::home(), &cwd);
     }
     if all.first().is_some_and(|a| a == "import") {
         let home = context::home();

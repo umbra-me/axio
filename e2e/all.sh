@@ -101,6 +101,7 @@ awk '{ print NR, $0 }' > "$T/list" <<'LIST'
 90 panels
 60 status_line
 60 settings_context
+30 settings_cli
 60 rewind_history
 90 permissions
 60 acp
