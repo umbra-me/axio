@@ -45,6 +45,17 @@ pub fn interactive(launch: Launch) -> Result<(), String> {
     run::run(launch)
 }
 
+/// `axio settings` at a terminal: the `/settings` list until Esc, each
+/// change saved as it is made. No session, model or network.
+pub fn settings(home: &Path, cwd: &Path) -> Result<(), String> {
+    let mut term = term_for(cwd);
+    let _raw = term::RawMode::enter().ok_or("could not configure the terminal")?;
+    term.keys = Some(term::Keys::spawn());
+    let mut models = interactive::ModelCache::new();
+    while interactive::settings(None, &mut term, home, &mut models) {}
+    Ok(())
+}
+
 /// One turn drawn the default way: the answer on stdout, tool calls and
 /// notices on stderr. `prompt` gives the text to send once the session has
 /// started; an error from it ends the run before the turn.

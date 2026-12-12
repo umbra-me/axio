@@ -25,13 +25,6 @@ fn every_shells_completion_names_every_subcommand_from_the_table() {
                 );
                 continue;
             }
-            if command.name == "gui" && !cfg!(feature = "gui") {
-                assert!(
-                    !contains_word(&script, "gui"),
-                    "{shell:?} offers gui in a build without that feature"
-                );
-                continue;
-            }
             assert!(
                 contains_word(&script, command.name),
                 "{shell:?} completion does not name {}",
@@ -261,6 +254,11 @@ fn each_command_flag_is_accepted_by_its_parser() {
         for flag in command.flags {
             let mut args = vec![command.name];
             match (command.name, *flag) {
+                ("settings", "--project") => args.extend(["--project", "list"]),
+                ("settings", "--force") => {
+                    args.extend(["--project", "--force", "set", "model", "stub/m"])
+                }
+                ("settings", "--json") => args.extend(["list", "--json"]),
                 ("plugin" | "mcp", "--project") => args.extend(["list", "--project"]),
                 ("mcp", "--env") => {
                     args.extend(["add", "example", "--env", "TEST", "--", "example"])
@@ -277,7 +275,7 @@ fn each_command_flag_is_accepted_by_its_parser() {
             };
             let run = home.run(&[], &args, extra);
             let all = text(&run);
-            if command.name == "mcp" {
+            if matches!(command.name, "mcp" | "settings") {
                 assert!(
                     run.status.success(),
                     "axio {} failed:\n{all}",
