@@ -224,6 +224,15 @@ fn command_description(f: &HashMap<String, String>, body: &str) -> String {
     }
 }
 
+/// A command line's name and its arguments, split at the first whitespace
+/// (a newline too) and trimmed: `/compact\nfocus` is `("/compact", "focus")`.
+pub fn split_command(input: &str) -> (&str, &str) {
+    let input = input.trim();
+    input
+        .split_once(char::is_whitespace)
+        .map_or((input, ""), |(name, rest)| (name, rest.trim()))
+}
+
 /// `/name args` for a command or invocable skill. `None` for ordinary text,
 /// including paths such as `/usr/bin/x`.
 pub fn command(lib: &Library, input: &str) -> Option<Result<String, String>> {
@@ -241,6 +250,19 @@ pub fn command(lib: &Library, input: &str) -> Option<Result<String, String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_line_splits_at_any_whitespace() {
+        assert_eq!(
+            split_command("/compact\nfocus on the parser"),
+            ("/compact", "focus on the parser")
+        );
+        assert_eq!(
+            split_command(" /compact  keep\tit \n"),
+            ("/compact", "keep\tit")
+        );
+        assert_eq!(split_command("/compact"), ("/compact", ""));
+    }
 
     #[test]
     fn reads_the_frontmatter_real_skills_use() {
