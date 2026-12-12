@@ -19,11 +19,15 @@ use axio_core::{
     subagent, tools, workspace,
 };
 
+mod clipboard;
+mod compose;
 mod editor;
+mod highlight;
 mod interactive;
 mod markdown;
 mod menu;
 mod panels;
+mod paste;
 mod queue;
 mod run;
 
@@ -89,8 +93,8 @@ pub fn first_run(home: &Path, cwd: &Path, signed_in: bool) -> Result<Terminal, S
     Ok(Terminal { term, raw, models })
 }
 
-/// A session at the terminal until the user leaves it. The terminal is in
-/// raw mode for the whole session and is restored on return or panic.
+/// A session in raw mode at the terminal. External editors use cooked mode,
+/// and the terminal is restored on return or panic.
 pub fn interactive(launch: Launch) -> Result<(), String> {
     run::run(launch)
 }
@@ -145,12 +149,42 @@ pub fn text(
 }
 
 /// The front end for `cwd`, in colour on each stream that is a terminal
-/// unless `NO_COLOR` is set or the theme is `none`.
+/// unless `NO_COLOR` or the `none` theme disables colour. Code blocks use `theme`.
 fn term_for(cwd: &Path, theme: Option<&str>) -> ui::Term {
-    let no_color = std::env::var_os("NO_COLOR").is_some() || theme == Some("none");
-    ui::Term::new(
+    let allowed = color_allowed(
+        std::env::var_os("NO_COLOR").is_some() || theme == Some("none"),
+        std::env::var("TERM").ok().as_deref(),
+    );
+    let mut term = ui::Term::new(
         cwd,
-        io::stderr().is_terminal() && !no_color,
-        io::stdout().is_terminal() && !no_color,
-    )
+        io::stderr().is_terminal() && allowed,
+        io::stdout().is_terminal() && allowed,
+    );
+    term.set_theme(theme);
+    term
+}
+
+/// Whether colour may be used: not under `NO_COLOR`, nor `TERM=dumb`. An
+/// unset or empty `TERM` means an unknown terminal on Unix, but is how
+/// Windows consoles run.
+fn color_allowed(no_color: bool, term: Option<&str>) -> bool {
+    !no_color
+        && match term {
+            Some("dumb") => false,
+            None | Some("") => cfg!(windows),
+            Some(_) => true,
+        }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn dumb_or_unknown_terminals_get_no_colour() {
+        assert!(super::color_allowed(false, Some("xterm-256color")));
+        assert!(!super::color_allowed(true, Some("xterm")), "NO_COLOR");
+        assert!(!super::color_allowed(false, Some("dumb")));
+        // Windows consoles set no TERM and still take colour.
+        assert_eq!(super::color_allowed(false, None), cfg!(windows));
+        assert_eq!(super::color_allowed(false, Some("")), cfg!(windows));
+    }
 }

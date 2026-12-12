@@ -388,7 +388,7 @@ pub struct Prepared {
     pub project: Option<PathBuf>,
     pub profile: profile::Profile,
     pub status_line: settings::StatusLine,
-    /// `dark`, `light` or `none`, from settings.
+    /// The `theme` setting, for the terminal's code blocks.
     pub theme: Option<String>,
     pub notify: settings::Notify,
     pub servers: mcp::Config,
