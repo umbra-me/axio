@@ -5,10 +5,12 @@
 {"message":{"content":[{"id":"call-2","input":{"file_path":"notes.txt"},"name":"Read","type":"tool_call"}],"role":"assistant"},"type":"message"}
 {"message":{"content":[{"id":"call-2","is_error":false,"output":"cedar\nriver\n","type":"tool_result"}],"role":"user"},"type":"message"}
 {"message":{"content":[{"id":"call-3","input":{"file_path":"notes.txt","new_string":"willow","old_string":"cedar"},"name":"Edit","type":"tool_call"}],"role":"assistant"},"type":"message"}
+{"type":"change","n":0,"at":0,"call":"call-3","path":"<WORK>/notes.txt","before":{"sha256":"ddb4f724ea8f79eb09bb58f75e103c41dcd3e867af35af5ccab82dcc4a6c446b","text":"cedar\nriver\n"},"after":{"sha256":"67e6098f59e43e858b97bc71ca7f975faee3151eb81011d549acc8a7456c3d74"},"file":[0,0],"remote":false}
 {"message":{"content":[{"id":"call-3","is_error":false,"output":"edited <WORK>/notes.txt","type":"tool_result"}],"role":"user"},"type":"message"}
 {"message":{"content":[{"id":"call-4","input":{"path":"notes.txt","pattern":"willow"},"name":"Grep","type":"tool_call"}],"role":"assistant"},"type":"message"}
 {"message":{"content":[{"id":"call-4","is_error":false,"output":"<WORK>/notes.txt","type":"tool_result"}],"role":"user"},"type":"message"}
 {"message":{"content":[{"id":"call-5","input":{"content":"Willow by the river.\n","file_path":"summary.txt"},"name":"Write","type":"tool_call"}],"role":"assistant"},"type":"message"}
+{"type":"change","n":1,"at":0,"call":"call-5","path":"<WORK>/summary.txt","before":null,"after":{"sha256":"91e147c91df07f84edcf10bcdbe3f383435c9208cf150aea38893e0ee06dd297"},"file":[0,0],"remote":false}
 {"message":{"content":[{"id":"call-5","is_error":false,"output":"wrote 21 bytes to <WORK>/summary.txt","type":"tool_result"}],"role":"user"},"type":"message"}
 {"message":{"content":[{"id":"call-6","input":{"pattern":"summary.*"},"name":"Glob","type":"tool_call"}],"role":"assistant"},"type":"message"}
 {"message":{"content":[{"id":"call-6","is_error":false,"output":"<WORK>/summary.txt","type":"tool_result"}],"role":"user"},"type":"message"}

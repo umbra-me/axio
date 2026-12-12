@@ -171,7 +171,7 @@ pub const COMMANDS: &[Command] = &[
         &[],
     ),
     command("app", &[], &[]),
-    command_offered("gui", &[], &[], cfg!(feature = "gui")),
+    command("gui", &[], &[]),
     command(
         "export",
         &[],

@@ -22,6 +22,9 @@ pub mod auth;
 pub mod authlog;
 /// Background commands that outlive the call that started them.
 pub mod background;
+/// Per-call records of the files Write and Edit changed, the session lines
+/// that keep them, and the one checked write that puts a file back.
+pub mod changes;
 /// Sign in with ChatGPT: the token, its refresh and the model list.
 pub mod chatgpt;
 /// A sub-agent's process: the task spec it reads, the agent it runs and the
