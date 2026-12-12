@@ -15,14 +15,64 @@
 //! and the parent and child always speak the same version of the child
 //! protocol. A `--features gui` build run as `axio gui` is its own helper.
 
+// Not called at startup. The settings screen is a later slice, so this
+// stays unused until then; the model is still tested.
+#[allow(dead_code)]
+mod appearance;
+pub mod diff;
+pub mod highlight;
+
+pub mod keys;
+pub mod palette;
+pub mod text_field;
+
 pub mod bench;
 pub mod components;
 pub mod theme;
+
+pub mod sidebar;
+
+pub mod tools;
+
+// Not wired to a screen yet.
+#[allow(dead_code)]
+mod composer;
+
 pub mod transcript;
+mod usage;
+
+#[allow(dead_code)]
+mod git;
+
 mod window;
+
+pub mod foreign;
+
+// Window routing will consume these models.
+#[allow(dead_code)]
+mod layout;
+
+#[allow(dead_code)]
+mod files;
+
+#[allow(dead_code)]
+mod links;
+#[allow(dead_code)]
+mod organize;
+mod thread_id;
+
+// Not shown yet: the file view that uses it is a later slice.
+#[allow(dead_code)]
+mod render;
 
 use axio_core::session;
 use std::path::Path;
+
+#[allow(dead_code)]
+mod acp;
+
+#[allow(dead_code)]
+pub mod projects;
 
 pub const USAGE: &str = "Usage: axio gui [-s <session>] [--theme light|dark]
 

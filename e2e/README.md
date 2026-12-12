@@ -4,8 +4,9 @@
 feature, against local stub model servers: no model is called and nothing is
 spent. Each script prints `PASS` or `FAIL` lines; `all.sh` prints only the
 failures, the five slowest scripts and a count, and exits nonzero if a script
-fails. Scripts run one per CPU at a time (`AXIO_E2E_JOBS` sets another
-number); each has its own home and ports.
+fails. The longest scripts start first. Results keep their original order.
+Local runs default to one script per CPU. The hosted terminal jobs set
+`AXIO_E2E_JOBS=6`. Each script has its own home and ports.
 
 ```sh
 cargo build --release --locked

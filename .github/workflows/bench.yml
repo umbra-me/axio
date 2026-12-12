@@ -4,9 +4,11 @@ name: bench
 # release mode and measured in alternating rounds (bench/compare.py). Size,
 # start-up, memory and terminal latency block; build time only warns. Size and
 # memory are also held to bench/ratchet.json, which only goes down.
-# Docs- and config-only changes skip it, as in ci.yml.
+# Docs- and config-only changes skip it, as in ci.yml. A draft skips it too:
+# it runs when the pull request is marked ready, or with the full-ci label.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths-ignore:
       - "*.md"
       - "docs/**"
@@ -36,6 +38,10 @@ jobs:
     # Linux only: it runs every measure (the terminal ones need a pty, which
     # Windows lacks), and one job keeps the queue short. Hosted runners are
     # free for this public repository, macOS included.
+    if: >-
+      github.event_name != 'pull_request' ||
+      !github.event.pull_request.draft ||
+      contains(github.event.pull_request.labels.*.name, 'full-ci')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -59,7 +65,7 @@ jobs:
       - name: Compare
         env:
           ROUNDS: ${{ inputs.rounds || '10' }}
-        run: python3 bench/compare.py --base-tree "$RUNNER_TEMP/base" --head-tree . --rounds "$ROUNDS" --out "$RUNNER_TEMP/compare.json"
+        run: python3 bench/compare.py --base-tree "$RUNNER_TEMP/base" --head-tree . --rounds "$ROUNDS" --ratchet bench/ratchet.json --out "$RUNNER_TEMP/compare.json"
       # The head against bench/ratchet.json: size and memory may not grow
       # past what is held, and what is held only goes down without a reason.
       - name: Ratchets

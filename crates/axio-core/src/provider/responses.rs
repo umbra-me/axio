@@ -94,6 +94,9 @@ fn push_input(out: &mut Vec<Value>, m: &Message, provider: &str) {
                         "type": "function_call", "call_id": id, "name": name,
                         "arguments": match input {
                             Value::String(raw) => raw.clone(),
+                            #[cfg(feature = "ordered-json")]
+                            other => crate::sorted_json(other).to_string(),
+                            #[cfg(not(feature = "ordered-json"))]
                             other => other.to_string(),
                         },
                     })),

@@ -4,15 +4,27 @@ name: gui
 # on Linux, macOS and Windows, and measured by its speed kit on Linux. It
 # runs only when the app or the core interface it reads changes, so ci.yml's
 # required checks never build GPUI and never wait for it. It is not part of
-# `gate`.
+# `gate`. A draft runs only the Linux check; macOS, Windows and the speed kit
+# run when the pull request is marked ready, or with the full-ci label set
+# before a push.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths: &gui-paths
       - "crates/axio-gui/**"
+      - "crates/axio-core/Cargo.toml"
+      - "crates/axio/Cargo.toml"
+      - "crates/axio-core/src/acp.rs"
+      - "crates/axio-core/src/child.rs"
       - "crates/axio-core/src/front_end.rs"
       - "crates/axio-core/src/session.rs"
       - "crates/axio-core/src/message.rs"
       - "crates/axio-core/src/text.rs"
+      - "crates/axio-core/src/provider.rs"
+      - "crates/axio-core/src/provider/**"
+      - "crates/axio-core/src/print.rs"
+      - "crates/axio/tests/golden.rs"
+      - "crates/axio/tests/golden/**"
       - ".github/workflows/gui.yml"
       - "bench/gui.py"
       - "bench/gui-budgets.json"
@@ -63,6 +75,7 @@ jobs:
       - run: cargo clippy -p axio-gui --all-targets --locked --no-deps -- -D warnings
       - run: cargo clippy -p axio --features gui --locked --no-deps -- -D warnings
       - run: cargo test -p axio-gui --locked
+      - run: cargo test -p axio --features gui --locked --test golden
       # The app as people run it: `axio gui`, linked on this system.
       - run: cargo build -p axio --features gui --locked
 
@@ -72,11 +85,19 @@ jobs:
     name: gui check (macos-latest)
     needs: check-linux
     runs-on: macos-latest
+    if: >-
+      github.event_name != 'pull_request' ||
+      !github.event.pull_request.draft ||
+      contains(github.event.pull_request.labels.*.name, 'full-ci')
     timeout-minutes: 60
     steps: *check-steps
 
   check-windows:
     name: gui check (windows-latest)
+    if: >-
+      github.event_name != 'pull_request' ||
+      !github.event.pull_request.draft ||
+      contains(github.event.pull_request.labels.*.name, 'full-ci')
     runs-on: windows-latest
     timeout-minutes: 60
     steps: *check-steps
@@ -86,6 +107,10 @@ jobs:
   # runner; when the base has no app yet, head is compared with itself.
   speed:
     name: gui speed kit (ubuntu-latest)
+    if: >-
+      github.event_name != 'pull_request' ||
+      !github.event.pull_request.draft ||
+      contains(github.event.pull_request.labels.*.name, 'full-ci')
     runs-on: ubuntu-latest
     timeout-minutes: 75
     env:

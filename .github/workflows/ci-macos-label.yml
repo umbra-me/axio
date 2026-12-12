@@ -1,9 +1,10 @@
 name: ci macos label
 
-# Adding ci:macos to a pull request starts a full ci run (macOS included) on
-# its branch. Labels set before a push are read by ci itself; this covers a
-# label added afterwards. Only branches in this repository: a fork's branch
-# cannot be dispatched here.
+# Adding ci:macos or full-ci to a pull request starts a full ci run (macOS
+# included) on its branch; full-ci, which a draft needs for them, also starts
+# bench. Labels set before a push are read by ci and bench themselves; this
+# covers a label added afterwards. Only branches in this repository: a fork's
+# branch cannot be dispatched here.
 on:
   pull_request:
     types: [labeled]
@@ -14,7 +15,7 @@ permissions:
 jobs:
   dispatch:
     if: >-
-      github.event.label.name == 'ci:macos' &&
+      (github.event.label.name == 'ci:macos' || github.event.label.name == 'full-ci') &&
       github.event.pull_request.state == 'open' &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
@@ -26,4 +27,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
-        run: gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$HEAD_REF"
+          LABEL: ${{ github.event.label.name }}
+        run: |
+          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$HEAD_REF"
+          if [ "$LABEL" = full-ci ]; then
+            gh workflow run bench.yml --repo "$GITHUB_REPOSITORY" --ref "$HEAD_REF"
+          fi

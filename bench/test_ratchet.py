@@ -2,10 +2,12 @@
 
     python3 -m unittest discover -s bench
 """
+import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import ratchet
 
@@ -110,6 +112,29 @@ class Main(unittest.TestCase):
             self.assertEqual(ratchet.main(["--ratchet", str(d / "ratchet.json"), "--report",
                                            str(d / "compare.json"), "--base-ratchet",
                                            str(d / "absent.json")]), 0)
+
+
+class Stopped(unittest.TestCase):
+    """compare.py stops before the timed rounds when the size is over held."""
+
+    def test_only_the_measures_taken_are_judged(self):
+        with tempfile.TemporaryDirectory() as raw:
+            d = Path(raw)
+            (d / "ratchet.json").write_text(json.dumps({"schema": 1, "measures": HELD}))
+            (d / "compare.json").write_text(json.dumps({"base": {"size.release_bytes": [900]},
+                                                        "head": {"size.release_bytes": [2000]},
+                                                        "stopped": "size over held"}))
+            (d / "base.json").write_text(json.dumps({"schema": 1, "measures": HELD}))
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out):
+                code = ratchet.main(["--ratchet", str(d / "ratchet.json"), "--report", str(d / "compare.json"),
+                                     "--base-ratchet", str(d / "base.json")])
+        self.assertEqual(code, 1)
+        text = out.getvalue()
+        self.assertIn("| `size.release_bytes` | 1,000 B | 2,000 B | **over** |", text)
+        self.assertNotIn("memory.idle_rss", text.split("\n\n")[0])
+        self.assertIn("timed rounds did not run", text)
+        self.assertNotIn("went away", text)  # a measure not taken is not a measure removed
 
 
 if __name__ == "__main__":

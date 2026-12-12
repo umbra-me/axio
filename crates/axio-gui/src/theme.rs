@@ -198,6 +198,16 @@ mod tests {
                 assert!(contrast(c.muted, bg) >= 4.5, "{mode:?} muted");
                 assert!(contrast(c.error, bg) >= 4.5, "{mode:?} error");
             }
+            // The diff view paints `text` (marks and line numbers) on these
+            // washes: accent or error at 16% over `surface`. Body text needs
+            // 4.5:1 on the composited colour, in both modes.
+            for wash in [c.accent.opacity(0.16), c.error.opacity(0.16)] {
+                let ground = c.surface.blend(wash);
+                assert!(
+                    contrast(c.text, ground) >= 4.5,
+                    "{mode:?} text on diff wash"
+                );
+            }
         }
     }
 }

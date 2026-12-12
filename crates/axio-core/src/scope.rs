@@ -6,6 +6,7 @@
 //! result. Bash is not judged here: `axio work` refuses to offer it with a
 //! scope until its sandbox confines reads.
 
+use crate::tool_status::tool_status_text;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -155,7 +156,10 @@ impl Scope {
             log.refused
                 .push(json!({"tool": name, "path": given, "why": why}));
         }
-        Some(format!("Refused by axio work's scope: {given}: {why}."))
+        Some(format!(
+            concat!(tool_status_text!(WORK_SCOPE_REFUSAL_PREFIX), "{}: {}."),
+            given, why
+        ))
     }
 
     /// Notes a Read of a file with inlined sections that reaches past them.

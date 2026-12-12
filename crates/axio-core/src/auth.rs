@@ -47,7 +47,7 @@ pub fn path() -> Option<&'static PathBuf> {
 /// The file as a change starts from it: missing is empty, but a file that
 /// cannot be read or parsed is an error, since writing over it would lose
 /// every key it holds.
-fn read_whole(path: &Path) -> Result<Map<String, Value>, String> {
+pub(crate) fn read_whole(path: &Path) -> Result<Map<String, Value>, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
@@ -176,7 +176,14 @@ pub fn write(path: &Path, all: &Map<String, Value>) -> Result<(), String> {
         let mut f = options
             .open(&temp)
             .map_err(|e| format!("{}: {e}", temp.display()))?;
-        writeln!(f, "{:#}", Value::Object(all.clone())).map_err(|e| e.to_string())?;
+        let value = Value::Object(all.clone());
+        #[cfg(feature = "ordered-json")]
+        let value = {
+            let mut value = value;
+            value.sort_all_objects();
+            value
+        };
+        writeln!(f, "{value:#}").map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
         std::fs::rename(&temp, path).map_err(|e| format!("{}: {e}", path.display()))
     })();
@@ -488,6 +495,21 @@ mod tests {
         assert_eq!(all["mcp"]["https://s/mcp"]["access_token"], "old");
         assert_eq!(all["anthropic"]["apiKey"], "k");
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn auth_json_bytes_match_default_order() {
+        let dir = std::env::temp_dir().join(format!("axio-auth-json-bytes-{}", std::process::id()));
+        let path = dir.join("auth.json");
+        let all =
+            serde_json::from_str(r#"{"openai":{"refresh":"r","access":"a"},"mcp":{}}"#).unwrap();
+        write(&path, &all).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            bytes,
+            b"{\n  \"mcp\": {},\n  \"openai\": {\n    \"access\": \"a\",\n    \"refresh\": \"r\"\n  }\n}\n"
+        );
     }
 
     #[test]

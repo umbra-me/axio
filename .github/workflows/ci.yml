@@ -4,9 +4,12 @@ name: ci
 # config-only changes skip the build jobs: nothing here builds from them.
 # Pull requests skip macOS only when scripts/ci-scope.sh (the base branch's
 # copy) finds nothing but macOS-neutral files, and no ci:macos label. Main, the
-# nightly run and a run by hand always run everything.
+# nightly run and a run by hand always run everything. A draft pull request
+# runs only the Linux check and supply-chain; the rest of the matrix runs when
+# it is marked ready, or at once with the full-ci (or ci:macos) label.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
   schedule:
@@ -29,6 +32,7 @@ jobs:
     outputs:
       code: ${{ steps.diff.outputs.code }}
       macos: ${{ steps.scope.outputs.macos }}
+      full: ${{ steps.full.outputs.full }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,6 +58,15 @@ jobs:
             done <<< "$files"
           fi
           echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+      - id: full
+        shell: bash
+        env:
+          DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
+          ASKED: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') || contains(github.event.pull_request.labels.*.name, 'ci:macos') }}
+        run: |
+          full=true
+          if [ "$DRAFT" = true ] && [ "$ASKED" != true ]; then full=false; fi
+          echo "full=$full" | tee -a "$GITHUB_OUTPUT"
       # Fails, rather than skipping macOS, when it cannot read the change.
       - id: scope
         shell: bash
@@ -85,20 +98,33 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    outputs:
+      audit: ${{ steps.deny.outcome }}
     steps: &check-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # rust-toolchain.toml pins the compiler; rustup installs it here.
       - run: rustup toolchain install
+      # An ordinary draft uses this runner for the dependency audit. Full
+      # runs keep the separate parallel job. Share both steps and their pin.
+      - &install-deny
+        if: &audit-here runner.os == 'Linux' && (github.job == 'supply-chain' || needs.changes.outputs.full == 'false')
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-deny@0.22.3
+      - &run-deny
+        id: deny
+        if: *audit-here
+        run: cargo deny --locked check
       # Restores the cache main saved; only main saves, so a pull request
       # cannot change what later runs restore.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all -- --check
-      # axio-gui (GPUI) has its own workflow, gui.yml: it would slow every
-      # check here, and Linux needs system libraries for it.
+      # The GUI has its own workflow. Keep the future mobile FFI crate out
+      # of these shared jobs when it joins the workspace.
       - run: cargo clippy --workspace --exclude axio-gui --all-targets --locked -- -D warnings
       - run: cargo test --workspace --exclude axio-gui --locked
       # The PowerShell installer, against a release served from a local folder.
@@ -111,40 +137,50 @@ jobs:
       - run: cargo build -p axio --no-default-features --locked
       - run: cargo clippy -p axio --no-default-features --all-targets --locked -- -D warnings
       - run: cargo test -p axio --no-default-features --locked
+      - run: cargo clippy -p axio-core --features memory --all-targets --locked -- -D warnings
+      - run: "cargo test -p axio-core --features memory --locked --lib memory::"
+      - run: "cargo test -p axio-core --features memory --locked --doc memory::"
       - name: Check that CLI-only axio has no TUI dependency
         shell: bash
         run: |
           cargo tree -p axio --no-default-features --locked -e features > "$RUNNER_TEMP/axio-cli-tree.txt"
           ! grep -F axio-tui "$RUNNER_TEMP/axio-cli-tree.txt"
-      # GPUI is the `gui` feature's alone: the default build (and `axio
-      # work`, which is the same binary) and the CLI-only build never have it.
-      - name: Check that default and CLI-only axio have no GPUI
+      - name: Check that default and CLI-only axio have no GUI, mobile or async dependencies
         shell: bash
         run: |
-          cargo tree -p axio --locked -e normal,build > "$RUNNER_TEMP/axio-trees.txt"
-          cargo tree -p axio --no-default-features --locked -e normal,build >> "$RUNNER_TEMP/axio-trees.txt"
-          ! grep -F -e gpui -e axio-gui "$RUNNER_TEMP/axio-trees.txt"
+          tree="$RUNNER_TEMP/axio-trees.txt"
+          cargo tree -p axio --locked -e normal,build --prefix none --format '{p}' > "$tree"
+          cargo tree -p axio --no-default-features --locked -e normal,build --prefix none --format '{p}' >> "$tree"
+          cargo tree -p axio-core --locked -e normal,build --prefix none --format '{p}' >> "$tree"
+          cargo tree -p axio-tui --locked -e normal,build --prefix none --format '{p}' >> "$tree"
+          ! grep -E '^(gpui[^ ]*|axio-gui|axio-protocol|axio-remote|uniffi[^ ]*|tokio|async-std|smol) v' "$tree"
+      - name: Check axio-remote dependencies
+        shell: bash
+        run: |
+          tree="$RUNNER_TEMP/axio-remote-tree.txt"
+          cargo tree -p axio-remote --all-features --locked --prefix none --format '{p}' > "$tree"
+          ! grep -E '^(axio-core|ureq|gpui[^ ]*|uniffi[^ ]*|tokio|async-std|smol) v' "$tree"
 
   # The macOS jobs wait for the Linux check: a run that a newer push replaces,
   # or that fails on Linux, never takes one of the few macOS runners.
   check-macos:
     name: check (macos-latest)
     needs: [changes, check-ubuntu]
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.macos != 'false'
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.macos != 'false' && needs.changes.outputs.full == 'true'
     runs-on: macos-latest
     steps: *check-steps
 
   check-windows:
     name: check (windows-latest)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.full == 'true'
     runs-on: windows-latest
     steps: *check-steps
 
   terminal-ubuntu:
     name: terminal (ubuntu-latest)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
     steps: &terminal-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -158,7 +194,11 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --release --locked
       - run: python3 e2e/golden_tui.py
+      # Most terminal scripts wait for PTY output. Bound concurrency
+      # independently of the runner's reported CPU count.
       - run: sh e2e/all.sh target/release/axio
+        env:
+          AXIO_E2E_JOBS: "6"
       # Deny-rule checker against the real bash on this runner.
       - run: cargo test --locked -p axio-core --lib -- --ignored allowed_lines_never_run_a_denied_program
       # CLI-only release build. Every check job builds and tests CLI-only axio
@@ -173,13 +213,13 @@ jobs:
   terminal-macos:
     name: terminal (macos-latest)
     needs: [changes, check-ubuntu]
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.macos != 'false'
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.macos != 'false' && needs.changes.outputs.full == 'true'
     runs-on: macos-latest
     steps: *terminal-steps
 
   supply-chain:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.full == 'true'
     # What the dependency tree may contain: advisories, bans, licences and
     # sources. deny.toml says which; cargo deny says whether the tree keeps
     # to it.
@@ -190,13 +230,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # cargo-deny 0.22.3, from its own release, with the checksum checked.
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
-        with:
-          tool: cargo-deny@0.22.3
-      # rust-toolchain.toml pins the compiler; rustup installs it here.
       - run: rustup toolchain install
-      - run: cargo deny --locked check
+      - *install-deny
+      - *run-deny
+      # A job with skipped steps can report success. Require the audit itself.
+      - if: steps.deny.outcome != 'success'
+        run: exit 1
 
   # The one required check. It passes when every build job passed, or when
   # `changes` found a docs-only change and they were skipped, or found no
@@ -220,7 +259,12 @@ jobs:
           exit 1
       # The base branch's copy, so a pull request cannot rewrite the rule that
       # excuses its own macOS jobs.
-      - if: github.event_name == 'pull_request'
+      - if: >-
+          github.event_name == 'pull_request' &&
+          needs.changes.outputs.code == 'true' &&
+          needs.changes.outputs.full == 'true' &&
+          needs.changes.outputs.macos != 'false' &&
+          (needs.check-macos.result != 'success' || needs.terminal-macos.result != 'success')
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -234,21 +278,43 @@ jobs:
           RUN: ${{ github.run_id }}
           CODE: ${{ needs.changes.outputs.code }}
           MACOS: ${{ needs.changes.outputs.macos }}
+          FULL: ${{ needs.changes.outputs.full }}
           CHANGES: ${{ needs.changes.result }}
+          # A missing draft audit is a skipped check, even if the full job ran.
           RESULTS: >-
-            ${{ needs.check-ubuntu.result }} ${{ needs.check-windows.result }}
-            ${{ needs.terminal-ubuntu.result }} ${{ needs.supply-chain.result }}
+            ${{ needs.check-ubuntu.result }}
+            ${{ needs.changes.outputs.full == 'false' && (needs.check-ubuntu.outputs.audit || 'skipped') || needs.supply-chain.result }}
+          FULL_RESULTS: >-
+            ${{ needs.check-windows.result }} ${{ needs.terminal-ubuntu.result }}
           MACOS_RESULTS: >-
             ${{ needs.check-macos.result }} ${{ needs.terminal-macos.result }}
         run: |
-          echo "changes=$CHANGES code=$CODE macos=$MACOS jobs: $RESULTS macOS: $MACOS_RESULTS"
+          echo "changes=$CHANGES code=$CODE macos=$MACOS full=$FULL jobs: $RESULTS $FULL_RESULTS macOS: $MACOS_RESULTS"
           [ "$CHANGES" = success ] || exit 1
+          # Only a draft pull request may leave out the full matrix.
+          case $EVENT/$FULL in
+            */true|pull_request/false) ;;
+            *) exit 1 ;;
+          esac
           for r in $RESULTS; do
             case $CODE/$r in
               */success|false/skipped) ;;
               *) exit 1 ;;
             esac
           done
+          for r in $FULL_RESULTS; do
+            case $CODE/$FULL/$r in
+              */*/success|false/*/skipped|*/false/skipped) ;;
+              *) exit 1 ;;
+            esac
+          done
+          if [ "$FULL" = false ]; then
+            for r in $MACOS_RESULTS; do
+              [ "$r" = skipped ] || exit 1
+            done
+            echo "a draft: the full matrix runs when it is marked ready"
+            exit 0
+          fi
           # macOS may be skipped only when changes said so in as many words.
           missed=false
           for r in $MACOS_RESULTS; do

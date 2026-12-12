@@ -1,0 +1,13 @@
+{"timestamp":"2026-11-01T00:00:00Z","type":"session_meta","payload":{"id":"codex-fixture-1","cwd":"/fixture/engine","model_provider":"openai"}}
+{"timestamp":"2026-11-01T00:00:00Z","type":"turn_context","payload":{"model":"codex-fixture-a"}}
+{"timestamp":"2026-11-01T00:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":60,"output_tokens":9,"reasoning_output_tokens":3},"last_token_usage":{"input_tokens":100,"cached_input_tokens":60,"output_tokens":9}}}}
+{"timestamp":"2026-11-01T00:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":60,"output_tokens":9},"last_token_usage":{"input_tokens":100,"cached_input_tokens":60,"output_tokens":9}}}}
+{"timestamp":"2026-11-01T00:00:02Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"primary":{"used_percent":12}}}}
+{"timestamp":"2026-11-01T00:00:03Z","type":"turn_context","payload":{"model":"codex-fixture-b","cwd":"/fixture/engine/subproject"}}
+{"timestamp":"2026-11-01T00:00:04Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":140,"cached_input_tokens":66,"output_tokens":14}}}}
+{"timestamp":"bad-time","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":160,"cached_input_tokens":66,"output_tokens":15}}}}
+{"timestamp":"2026-11-01T00:00:06Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":170,"cached_input_tokens":73,"output_tokens":17}}}}
+{"timestamp":"2026-11-01T00:00:07Z","type":"event_msg","payload":{"type":"token_count","message_id":"codex-fixture-msg","info":{"last_token_usage":{"input_tokens":30,"cache_read_input_tokens":4,"cache_write_input_tokens":2,"output_tokens":12}}}}
+{"timestamp":"2026-11-01T00:00:08Z","type":"event_msg","payload":{"type":"token_count","message_id":"codex-fixture-msg","info":{"last_token_usage":{"input_tokens":30,"cache_read_input_tokens":4,"cache_write_input_tokens":2,"output_tokens":12}}}}
+{"timestamp":"2026-11-01T00:00:09Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":200,"cached_input_tokens":77,"cache_creation_input_tokens":2,"output_tokens":29}}}}
+{"timestamp":"2026-11-01T00:00:10Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":25,"cached_input_tokens":26,"output_tokens":4}}}}

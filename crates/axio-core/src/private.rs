@@ -5,6 +5,16 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+#[cfg(feature = "memory")]
+mod store_dir;
+#[cfg(feature = "memory")]
+pub(crate) use store_dir::StoreDir;
+
+#[cfg(unix)]
+const DIR_MODE: u32 = 0o700;
+#[cfg(unix)]
+const FILE_MODE: u32 = 0o600;
+
 static LOGS: OnceLock<PathBuf> = OnceLock::new();
 
 /// Creates `path` (and its parents) and makes it private to this user.
@@ -13,7 +23,7 @@ pub fn dir(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(DIR_MODE))?;
     }
     Ok(())
 }
@@ -24,7 +34,7 @@ pub(crate) fn options() -> std::fs::OpenOptions {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600);
+        o.mode(FILE_MODE);
     }
     o
 }

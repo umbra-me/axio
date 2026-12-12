@@ -163,8 +163,7 @@ pub fn agent(
         return Ok(a);
     }
     if let Some(path) = &spec.resume {
-        a.messages = crate::session::load(path)?;
-        a.session = Some(crate::session::Session::open(path.clone())?);
+        a.resume(path.clone())?;
     } else {
         let dir = match &spec.session_dir {
             Some(d) => d.clone(),
@@ -261,6 +260,12 @@ struct Lines<'a> {
 
 impl Lines<'_> {
     fn emit(&mut self, v: Value) {
+        #[cfg(feature = "ordered-json")]
+        let v = {
+            let mut v = v;
+            v.sort_all_objects();
+            v
+        };
         if writeln!(self.out, "{v}")
             .and_then(|_| self.out.flush())
             .is_err()

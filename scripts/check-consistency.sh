@@ -129,6 +129,7 @@ echo "consistency: no file outside CHANGELOG.md names the old repository"
 slow=$(python3 -I scripts/check-e2e-loopback.py e2e) || fail "scripts/check-e2e-loopback.py failed"
 [ -z "$slow" ] || fail "these e2e scripts start a stub server without importing loopback: $slow"
 echo "consistency: every e2e stub server skips the reverse lookup"
+sh scripts/test-terminal-queue.sh || fail "terminal queue fixtures failed"
 # 6. Development releases publish only commits ci passed: they start when a
 #    ci run on a push to main succeeds (or, run by hand, take the newest
 #    such commit), and they build and tag that commit, never the branch tip.
@@ -204,6 +205,10 @@ echo "consistency: the build scope fixtures pass"
 #    workflow-guard holds any change to it for review.
 sh scripts/test-ci-unacquired.sh > /dev/null || fail "scripts/test-ci-unacquired.sh failed: run it to see which case"
 sh scripts/test-ci-gate.sh > /dev/null || fail "scripts/test-ci-gate.sh failed: run it to see which case"
+# workflow-guard passes a PR that changes .github/ only on the event of a
+# maintainer adding the label at its head; its fixtures run its step from
+# workflow-guard.yml against a stand-in gh.
+sh scripts/test-workflow-guard.sh > /dev/null || fail "scripts/test-workflow-guard.sh failed: run it to see which case"
 grep -q 'python3 -I base/.github/scripts/ci-unacquired.py' .github/workflows/ci.yml &&
   grep -q 'ref: ${{ github.event.pull_request.base.sha }}' .github/workflows/ci.yml ||
   fail ".github/workflows/ci.yml does not run the base branch's .github/scripts/ci-unacquired.py"
