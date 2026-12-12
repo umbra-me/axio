@@ -443,13 +443,15 @@ fn with_queue(status: &str, queue: &Queue) -> String {
 /// last one back to edit.
 fn read_prompt(
     editor: &mut editor::Editor,
-    keys: &mut term::Keys,
-    queue: &mut Queue,
+    term: &mut ui::Term,
     cycle: &mut dyn FnMut(&mut Agent) -> String,
     agent: &mut Agent,
+    pastes: &std::path::Path,
     mut painted: bool,
     mut initial_key: Option<term::Key>,
 ) -> Input {
+    let keys = term.keys.as_mut().expect("keys");
+    let queue = &mut term.follow_ups;
     let mut status = std::mem::take(&mut editor.footer);
     // Follow-ups taken back with Up during the turn continue here.
     let mut back = keys.take_recalled();
@@ -544,6 +546,18 @@ fn read_prompt(
                 status = cycle(agent);
                 editor.footer = with_queue(&status, queue);
             }
+            editor::Outcome::PasteImage => match crate::paste::from_clipboard(pastes) {
+                Ok(path) => {
+                    editor.handle(term::Key::Paste(path));
+                }
+                Err(note) => {
+                    print!("\r\x1b[J\x1b[2m{note}\x1b[0m\n");
+                    drawn = editor.layout(width);
+                    print!("{}", drawn.redraw(0));
+                    let _ = io::stdout().flush();
+                    continue;
+                }
+            },
             editor::Outcome::Redraw => {
                 width = term::width();
                 print!("\x1b[2J\x1b[H");
@@ -658,6 +672,12 @@ const BUILTINS: &[(&str, &str, &str, &str)] = &[
         "Session",
     ),
     ("history", "", "pick a prompt you typed before", "Session"),
+    (
+        "paste",
+        "",
+        "paste a clipboard image (or Ctrl-V)",
+        "Session",
+    ),
     (
         "queue",
         "[clear]",
@@ -986,7 +1006,6 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                 late.clear();
                 editor.footer = status;
             }
-            let keys = term.keys.as_mut().expect("keys");
             let items = panels::shown(&status_line.under_prompt, &panels::UNDER_PROMPT);
             let mut cycle = |agent: &mut Agent| {
                 agent.set_mode(agent.permissions().mode.next());
@@ -995,10 +1014,10 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
             let painted = std::mem::take(&mut late.painted);
             match read_prompt(
                 &mut editor,
-                keys,
-                &mut term.follow_ups,
+                &mut term,
                 &mut cycle,
                 &mut agent,
+                &sessions,
                 painted,
                 initial_key.take(),
             ) {
@@ -1021,6 +1040,15 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
             if let Some(command) = shell_command(input) {
                 let result = run_shell(command, &agent.cwd, &mut term);
                 shell_notes.push(tools::shell_note(command, &result));
+            }
+            continue;
+        }
+        if crate::paste::command(input) {
+            match crate::paste::from_clipboard(&sessions) {
+                Ok(path) => {
+                    editor.handle(term::Key::Paste(path));
+                }
+                Err(note) => eprintln!("{}", term.dim(note)),
             }
             continue;
         }
@@ -1597,5 +1625,17 @@ mod tests {
         assert_eq!(shell_command("!"), None, "nothing to run");
         assert_eq!(shell_command("!   "), None);
         assert_eq!(shell_command("why does !x fail"), None);
+    }
+
+    #[test]
+    fn paste_is_listed_with_the_commands() {
+        let about = command_list(&skills::Library::default())
+            .into_iter()
+            .find(|(name, _)| name == "paste")
+            .map(|(_, about)| about);
+        assert_eq!(
+            about.as_deref(),
+            Some("paste a clipboard image (or Ctrl-V)")
+        );
     }
 }

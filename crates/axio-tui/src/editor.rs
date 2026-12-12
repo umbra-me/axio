@@ -20,6 +20,8 @@ pub enum Outcome {
     /// Shift+Tab: the next permission mode.
     CycleMode,
     Redraw,
+    /// Ctrl-V: read a clipboard image and insert it as an `@` mention.
+    PasteImage,
 }
 
 #[derive(Default)]
@@ -433,6 +435,9 @@ impl Editor {
             }
             Key::Ctrl('i') | Key::Tab => self.complete(),
             Key::Ctrl('o') if self.buf.is_empty() => return Outcome::Submit("/output".into()),
+            // Free: Ctrl-V is not a line-editing key here. Terminals that
+            // paste text themselves still send that as a bracketed paste.
+            Key::Ctrl('v') => return Outcome::PasteImage,
             Key::BackTab => return Outcome::CycleMode,
             Key::Char(c) => self.insert(&c.to_string()),
             Key::Paste(s) => {
@@ -781,6 +786,14 @@ mod tests {
         e.handle(Key::Paste(dir.join("notes.txt").display().to_string()));
         assert!(!e.text().starts_with('@'), "only images");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ctrl_v_asks_to_paste_a_clipboard_image() {
+        let mut e = Editor::default();
+        e.handle(Key::Paste("look ".into()));
+        assert_eq!(e.handle(Key::Ctrl('v')), Outcome::PasteImage);
+        assert_eq!(e.text(), "look ", "Ctrl-V is not a typed character");
     }
 
     #[test]
