@@ -183,6 +183,13 @@ pub fn run(
     ok
 }
 
+/// A run stopped before its turn, such as one with no sign-in: the
+/// `error` object that ends either format, alone.
+pub fn stopped(model: &str, message: &str, out: &mut dyn Write) {
+    let last = json!({"type": "error", "model": model, "session": null, "message": message});
+    let _ = writeln!(out, "{last}").and_then(|_| out.flush());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

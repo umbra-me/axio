@@ -24,7 +24,7 @@ fn display_name(provider: &str) -> String {
     }
 }
 
-fn note(term: &ui::Term, s: &str) {
+pub(crate) fn note(term: &ui::Term, s: &str) {
     eprintln!("{}", term.dim(&crate::term::clean(s)));
 }
 
@@ -48,7 +48,12 @@ fn short_tokens(n: u64) -> String {
     }
 }
 
-fn model_detail(spec: &str, provider: &str, current: &str, default: Option<&str>) -> String {
+pub(crate) fn model_detail(
+    spec: &str,
+    provider: &str,
+    current: &str,
+    default: Option<&str>,
+) -> String {
     let info = provider::info(spec);
     let model = Model::parse(spec);
     // Size and marks first: a long description is what gets cut short.
@@ -138,7 +143,7 @@ fn model_groups(
 }
 
 /// Fetches the model lists of `providers` at once, reusing earlier lists.
-fn load_models(providers: &[String], cache: &mut ModelCache, term: &ui::Term) {
+pub(crate) fn load_models(providers: &[String], cache: &mut ModelCache, term: &ui::Term) {
     let missing: Vec<String> = providers
         .iter()
         .filter(|p| !cache.contains_key(*p))
@@ -291,7 +296,7 @@ fn report_choice(term: &ui::Term, agent: &Agent, saved: Result<&str, String>) {
     }
 }
 
-fn provider_choices(signed_in: &[String], current: &str) -> Vec<Choice> {
+pub(crate) fn provider_choices(signed_in: &[String], current: &str) -> Vec<Choice> {
     let mut names: Vec<String> = provider::KNOWN.iter().map(|p| p.to_string()).collect();
     for p in signed_in {
         if !names.contains(p) {
@@ -321,7 +326,7 @@ fn provider_choices(signed_in: &[String], current: &str) -> Vec<Choice> {
 
 /// The environment variables that hold `provider`'s key after its saved
 /// one is removed, so it stays signed in.
-fn keys_in_environment(provider: &str) -> Vec<String> {
+pub(crate) fn keys_in_environment(provider: &str) -> Vec<String> {
     auth::key_names(provider)
         .into_iter()
         .filter(|env| provider::env(env).is_some())
@@ -330,7 +335,7 @@ fn keys_in_environment(provider: &str) -> Vec<String> {
 
 /// Asks for what `provider` needs and saves it; `other` also asks for a name
 /// and a base URL. Returns the provider's name once saved.
-fn login_to(term: &mut ui::Term, provider: &str) -> Option<String> {
+pub(crate) fn login_to(term: &mut ui::Term, provider: &str) -> Option<String> {
     if provider == crate::chatgpt::PROVIDER {
         return chatgpt_sign_in(term).then(|| provider.to_string());
     }
@@ -1044,7 +1049,7 @@ fn change_setting(
             Some(v) => serde_json::json!(v),
             None => return,
         },
-        ["theme"] => match pick_one(term, "Code colours", &crate::highlight::THEMES) {
+        ["theme"] => match pick_one(term, "Theme", &crate::highlight::THEMES) {
             Some(v) => serde_json::json!(v),
             None => return,
         },

@@ -308,12 +308,6 @@ pub fn settings_rows(s: &crate::settings::Settings) -> Vec<Setting> {
             about: "what the line after each turn shows",
         },
         Setting {
-            path: &["theme"],
-            label: "Code colours",
-            value: or(s.theme.clone(), crate::highlight::THEMES[0]),
-            about: "code blocks in the terminal's colours: dark, light or none",
-        },
-        Setting {
             path: &["permissions", "defaultMode"],
             label: "Permission mode",
             value: s
@@ -340,6 +334,12 @@ pub fn settings_rows(s: &crate::settings::Settings) -> Vec<Setting> {
             label: "Fast mode by default",
             value: on(s.fast_mode),
             about: "faster output at a higher price, on models that have it",
+        },
+        Setting {
+            path: &["theme"],
+            label: "Theme",
+            value: or(s.theme.clone(), crate::highlight::THEMES[0]),
+            about: "code blocks in the terminal's colours: dark, light or none",
         },
         Setting {
             path: &["profile"],
@@ -662,11 +662,11 @@ mod tests {
         };
         assert_eq!(value("Default model"), "anthropic/claude-opus-5-5");
         assert_eq!(value("Fast mode by default"), "on");
-        assert_eq!(value("Code colours"), "light");
+        assert_eq!(value("Theme"), "light");
         assert_eq!(
             settings_rows(&Default::default())
                 .iter()
-                .find(|r| r.label == "Code colours")
+                .find(|r| r.label == "Theme")
                 .unwrap()
                 .value,
             "dark (default)"
@@ -675,6 +675,7 @@ mod tests {
         assert_eq!(value("Sub-agents at once"), "2");
         assert_eq!(value("Sub-agent nesting"), "0 (default)");
         assert_eq!(value("Compaction model"), "main model (default)");
+        assert_eq!(rows.iter().filter(|r| r.path == ["theme"]).count(), 1);
         assert!(rows.iter().all(|r| !r.about.is_empty()));
     }
 
