@@ -1,4 +1,4 @@
-use super::{Delta, Reply, Request, Stop, Usage, post_stream};
+use super::{Delta, Reply, Request, Stop, Usage, post_stream, request_object};
 use crate::message::{Block, Message};
 use crate::sse;
 use serde_json::{Value, json};
@@ -112,38 +112,40 @@ fn body(req: &Request) -> Value {
         .tools
         .iter()
         .map(|t| {
-            json!({
-                "name": t.name,
-                "description": t.description,
-                "input_schema": t.schema,
+            request_object! {
+                "name": t.name.as_str(),
+                "description": t.description.as_str(),
+                "input_schema": t.schema.clone(),
                 "eager_input_streaming": true,
-            })
+            }
         })
         .collect();
     if req.web_search {
-        tools.push(json!({"type": SEARCH_TOOL, "name": "web_search", "max_uses": SEARCH_USES}));
+        tools.push(request_object! {
+            "type": SEARCH_TOOL, "name": "web_search", "max_uses": SEARCH_USES,
+        });
     }
-    let mut body = json!({
-        "model": req.model.id,
+    let mut body = request_object! {
+        "model": req.model.id.as_str(),
         "max_tokens": 64000,
         "stream": true,
         // Automatic caching moves the breakpoint to the end of the conversation
         // each turn, so every request reads the previous one's prefix.
-        "cache_control": {"type": "ephemeral"},
+        "cache_control": request_object! { "type": "ephemeral" },
         "system": req.system,
         "tools": tools,
         "messages": req.messages.iter().map(message).collect::<Vec<_>>(),
-    });
+    };
     if let Some(effort) = supported_effort(&req.model.id, req.effort) {
-        body["output_config"] = json!({ "effort": effort });
+        body["output_config"] = request_object! { "effort": effort };
     }
     if req.fast && fast_mode(&req.model.id).is_some() {
-        body["speed"] = json!("fast");
+        body["speed"] = Value::from("fast");
     }
     if summarizes_thinking(&req.model.id) {
         // Summaries cost nothing extra and let the interface show progress;
         // without them current models stream thinking as empty text.
-        body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
+        body["thinking"] = request_object! { "type": "adaptive", "display": "summarized" };
     }
     body
 }
@@ -206,29 +208,33 @@ fn message(m: &Message) -> Value {
     for b in content {
         let sent = match b {
             Block::Text { text } if text.is_empty() => None,
-            Block::Text { text } => Some(json!({"type": "text", "text": text})),
+            Block::Text { text } => Some(request_object! { "type": "text", "text": text.as_str() }),
             Block::ToolCall { id, name, input } => {
                 let input = if input.is_object() {
                     input.clone()
                 } else {
                     json!({})
                 };
-                Some(json!({"type": "tool_use", "id": id, "name": name, "input": input}))
+                Some(request_object! {
+                    "type": "tool_use", "id": id.as_str(), "name": name.as_str(), "input": input,
+                })
             }
             Block::ToolResult {
                 id,
                 output,
                 is_error,
-            } => Some(json!({
+            } => Some(request_object! {
                 "type": "tool_result",
-                "tool_use_id": id,
-                "content": output,
-                "is_error": is_error,
-            })),
-            Block::Image { media_type, data } => Some(json!({
+                "tool_use_id": id.as_str(),
+                "content": output.as_str(),
+                "is_error": *is_error,
+            }),
+            Block::Image { media_type, data } => Some(request_object! {
                 "type": "image",
-                "source": {"type": "base64", "media_type": media_type, "data": data},
-            })),
+                "source": request_object! {
+                    "type": "base64", "media_type": media_type.as_str(), "data": data.as_str(),
+                },
+            }),
             Block::Opaque { provider, value } if provider == PROVIDER => Some(value.clone()),
             Block::Opaque { .. } => None,
         };
@@ -244,7 +250,7 @@ fn message(m: &Message) -> Value {
         }
         after_text = matches!(b, Block::Text { text } if !text.is_empty());
     }
-    json!({"role": role, "content": blocks})
+    request_object! { "role": role, "content": blocks }
 }
 
 enum Building {
@@ -505,6 +511,16 @@ pub(crate) fn parse_input(json: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minimal_request_wire_bytes() {
+        let body = super::super::with_model("anthropic/claude-3", body);
+        let expected: Value = serde_json::from_str(
+            r#"{"model":"claude-3","max_tokens":64000,"stream":true,"cache_control":{"type":"ephemeral"},"system":"","tools":[],"messages":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(body.to_string(), expected.to_string());
+    }
 
     const STREAM: &str = r#"event: message_start
 data: {"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":4,"cache_creation_input_tokens":3}}}

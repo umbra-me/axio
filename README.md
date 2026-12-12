@@ -28,7 +28,8 @@ with cargo.
 ```sh
 ./install.sh               # from a checkout: axio, ax, axio-full, axio-min
 cargo install --git https://github.com/axio-sh/axio --locked axio   # just axio
-axio                      # interactive; offers every way to sign in on first run
+axio                      # interactive; the first run asks a few setup questions
+axio setup                # ask them again (axio setup theme asks one)
 axio auth set anthropic   # or set or change it here, or export ANTHROPIC_API_KEY
 axio -p "explain src/"    # one answer, then exit
 git diff | axio -p "review this"
@@ -38,9 +39,43 @@ axio -r                   # pick one of this directory's recent sessions
 axio --name "parser bug"  # name the session you are starting
 axio sessions --search parser
 axio export -o session.md # the last session here as Markdown, to read or pass on
+axio settings set effort high   # change a setting without starting a session
 axio update               # install the latest release (--check only looks)
-axio app                  # open the desktop app (macOS; in development, no download yet)
+axio doctor               # check the install and local configuration
+axio gui                  # the desktop app; axio app is the same command (see Pieces)
 ```
+
+### Shell completions
+
+The completion scripts come from the same command and flag table as the CLI,
+including built-in model names and slash commands. Install one for your shell:
+
+```sh
+# bash (create the folder first when needed)
+mkdir -p ~/.local/share/bash-completion/completions
+axio completions bash > ~/.local/share/bash-completion/completions/axio
+
+# zsh: put ~/.zfunc in fpath and run compinit from ~/.zshrc
+mkdir -p ~/.zfunc
+axio completions zsh > ~/.zfunc/_axio
+# Add these before the first `compinit` in ~/.zshrc:
+fpath=(~/.zfunc $fpath)
+autoload -Uz compinit && compinit
+
+# fish
+mkdir -p ~/.config/fish/completions
+axio completions fish > ~/.config/fish/completions/axio.fish
+```
+
+```powershell
+# PowerShell: all new sessions (create $PROFILE first when needed)
+axio completions powershell >> $PROFILE
+# Or load it only in the current session:
+axio completions powershell | Out-String | Invoke-Expression
+```
+
+Restart the shell after installation. The scripts cover `axio`, `ax`,
+`axio-full` and `axio-min`.
 
 Release binaries for macOS, Linux and Windows are on the
 [releases page](https://github.com/axio-sh/axio/releases), each listed in
@@ -67,6 +102,31 @@ Your keys, settings and sessions are not the installer's to remove: they
 stay in `~/.axio/agent` (or `AXIO_HOME`), and the uninstaller says so.
 Delete that folder to erase them. A project's own `.axio/` folder stays
 with the project.
+
+## Pieces
+
+The desktop app and later optional programs are pieces: their own
+executables, named `axio-<piece>`, installed beside `axio` or on `PATH`.
+`axio gui` opens the desktop app, and `axio app` is the same command. A
+build that includes the `gui` feature runs the app in this process.
+A build without it hands the command to `axio-gui`.
+
+A piece can add commands without a change to axio. `~/.axio/pieces.json`
+lists them:
+
+```json
+{"pieces": [{"name": "dictation", "path": "/absolute/path/to/axio-dictation", "commands": [{"name": "dictate", "summary": "push-to-talk, on this computer"}]}]}
+```
+
+`axio dictate` then hands off to that program, or to `axio-dictation` beside
+`axio` or in an absolute directory on `PATH` when `path` is absent. A
+relative path, and a `PATH` entry that is `.`, empty or relative, is not
+used. A command axio already knows stays axio's. If the file is missing,
+a symlink, or not this manifest, nothing changes.
+
+`ax pieces add <piece>` will install a piece. That command is not built
+yet. Until it is, put `axio-<piece>` beside `axio` or on `PATH` yourself.
+If it is not there, axio says it is not installed and names this section.
 
 ## Try work in progress
 
@@ -227,10 +287,25 @@ read-only sub-agents are held to read-only by permission rules instead.
   directory unless `-s` names one, and `-o <file>` writes it to a file.
   A call's input and output are left out, because they hold whatever the
   tool saw, secrets included; `--full` adds them.
+  Each Write and Edit adds a `change` line: the file's SHA-256 before and
+  after, and what it held before the turn, up to 1 MiB a file and 32 MiB a
+  session (past that, only the hash), so `/undo` and `/rewind` work after
+  `-c`. Export leaves these lines out.
 - **Compaction**: at 85% of the model's context window, the conversation is
   replaced by your recent requests (about 20k tokens, verbatim) and a summary
-  of everything else. `/compact` does it on
-  demand; `AXIO_CONTEXT_WINDOW` and `AXIO_COMPACT_AT` override the numbers.
+  of everything else. `/compact` does it on demand, and `/compact focus on
+  the parser` tells the summary what to keep (text only: over ACP, a
+  `/compact` with a file or image attached is refused);
+  `AXIO_CONTEXT_WINDOW` and `AXIO_COMPACT_AT` override the numbers.
+- **System prompt**: `--system-prompt <text|@file>` replaces axio's base
+  prompt, and `--append-system-prompt <text|@file>` adds to it, in `-p` and
+  in the terminal. A replaced prompt still has the rules for how AGENTS.md
+  files apply, the AGENTS.md files themselves, the skills list, the date and
+  the working directory. The settings `systemPrompt` and
+  `appendSystemPrompt` do the same, and a flag beats its setting. A flag's
+  `@file` is read relative to the working directory; a setting's relative to
+  its settings file's folder (`~/.axio/agent`, or a trusted project's root),
+  so a checkout never supplies the prompt for your own settings.
 
 ## In scripts
 
@@ -348,6 +423,13 @@ that runs other commands (`bash -c`, `eval`, `xargs`, `find -exec`, `trap`).
 Deny rules cannot see what a script or another program runs, so treat them as
 a guard against mistakes, and use the `sandbox` module or a container for a
 hard boundary.
+
+For the dispatch store, Axio's Bash check covers recognized literal words
+and redirect operands, including supported home prefixes. Variables other
+than HOME, command substitutions, globs, and computed paths need the full
+profile's OS sandbox. This includes changing into the dispatch directory
+and then referring to its contents by a relative path.
+
 Web search (the `websearch` module) is the one thing nothing asks about:
 Anthropic runs each search inside a reply, so there is no call for axio to
 hold, and hooks do not see it. The deny rule `WebSearch` turns it off, in
@@ -355,6 +437,20 @@ every mode.
 Sub-agents follow the same mode and rules, and their questions come to your
 terminal. Without a terminal (`-p`), a call that would ask is refused with a
 note on how to allow it. PreToolUse hooks can still allow, deny or ask.
+
+
+### Durable dispatch
+
+The optional dispatch piece treats Axio's agent tools as the adversary.
+Arbitrary code running as the same user is out of scope. The protected
+dispatch path blocks Write and Edit. The Bash check covers recognized
+literal words and redirect operands, including supported home prefixes.
+Variables other than HOME, command substitutions, globs, relative paths
+after changing into the dispatch directory, and other computed paths
+need the full profile's OS sandbox. Dispatch binds approvals to a CLI
+generation and the jobs file's identity and modification time. A detected
+rewrite pauses jobs before they can fire. Real unattended firing stays
+gated off until the owner approves it. See the [dispatch crate](crates/axio-dispatch/README.md).
 
 ## Sub-agents
 
@@ -447,7 +543,8 @@ HTML, SVG, scripts and installers are excluded.
 
 `~/.axio/agent/settings.json` holds `model`, `effort` and `profile`, and
 `compactModel` (`fast`, `inherit` or a model) for the model that writes
-compaction summaries; it defaults to the main model.
+compaction summaries; it defaults to the main model. `systemPrompt` and
+`appendSystemPrompt` replace or add to the system prompt, as the flags do.
 
 Fast mode runs the same model up to 2.5x faster at a higher price, on the
 models that have it: Claude Opus 5.5 ($8 / $40 per million tokens), Fable 5.2
@@ -466,6 +563,103 @@ project's `.axio/settings.json` overrides them, but project configuration
 trust the project: axio asks once, remembers the answer in
 `~/.axio/agent/trust.json`, and `--trust` or `--no-project-config` decide it for
 one run. Flags beat environment variables, which beat settings.
+
+`axio settings` reads and changes these files without starting a session,
+signing in or touching the network, so it works on a fresh machine or
+offline. With no arguments at a terminal it opens the list `/settings` shows.
+Like `/settings`, it saves each change as it is made rather than on Esc, so
+a closed terminal or Ctrl-C never loses a change; Esc leaves. For scripts:
+
+```sh
+axio settings get effort
+axio settings set statusLine.afterTurn '["context","speed"]'
+axio settings set fastMode true      # the value is JSON when it parses, else text
+axio settings set compactModel null  # null removes the key
+axio settings set compactModel -- --project  # after --, a value can start with -
+axio settings list --json            # every setting that is set
+axio settings path                   # the files in effect, in the order they apply
+```
+
+`get` and `list` show the values in effect, merged as a session merges them:
+the project file over yours, a `null` leaving your value, and hooks from both
+files. Keys are dotted; an unknown one is refused with the closest known key
+named (hook events too). A value a session would refuse at start, such as an
+unknown `permissions.defaultMode` or a rule that does not parse, is refused,
+and so is a value of the wrong kind. Writes keep the file's other keys and
+nesting, hold a lock beside the file (`.settings.json.lock`) so two writers
+never lose each other's change, and replace the file whole through a
+temporary file at `0600`, as `auth.json` is written. A file that does not
+parse, is not a JSON object or is not a regular file is never written over.
+
+`--project` reads and writes this project's `.axio/settings.json` instead.
+It says whether the project is trusted before writing, writes an untrusted
+project only with `--force` (its settings apply once you trust it), and
+refuses a `.axio` folder or settings file that is a link, or a settings file
+that is not a regular file, so a project cannot point the write elsewhere.
+Options come before the command; the list itself always changes your own
+settings, so `--project` works with `get`, `set` and `list`.
+
+`"gitContext": true`, or `--git-context` for one run, adds a short git
+summary after the working directory in the system prompt. Axio collects it
+when you send the first prompt. It reads the branch or detached commit ID
+directly from Git metadata, including linked worktrees. In a trusted
+project, it also runs bounded Git commands for the number of modified and
+untracked files and the last three commit subjects. For an untrusted
+project, it includes recent commit subjects when available in the local
+reflog. The section is at most 300 bytes and stays off by default.
+
+## First run and `axio setup`
+
+The first time axio starts at a terminal and the model it would use has no
+sign-in, it asks a few questions before the session opens, so the answers
+(model, profile, imports) build the first session. They come in this order,
+each with a default and skippable with Esc:
+
+1. **Sign in to**: Anthropic, a ChatGPT subscription, OpenAI, OpenRouter,
+   Ollama Cloud, OpenCode Go or another OpenAI-compatible endpoint. The
+   default is the first provider with a key already in the environment.
+2. **Default model**: that provider's models, on axio's default where the
+   list has it. With no list, nothing is typed in (it would be saved and
+   sent as the model): `axio settings set model <provider>/<model>` sets it.
+3. **Import from other tools?**: only when `axio import` would find
+   something. Default: no. Yes takes skills and roles only: hooks, plugins
+   and MCP servers start programs, so they wait for `axio import`, which
+   lists each with what it runs.
+4. **Profile**: minimal, standard or full (see "Profiles and modules").
+   Default: standard. The installer's `preset` in `pieces.json` does not
+   answer it; only a profile in settings does.
+5. **Theme**: dark, light or none (no colour). Default: dark, or none when
+   `NO_COLOR` is set. Dark and light look the same today: both use the
+   terminal's own palette, and `light` is kept for when they differ.
+   `axio settings set theme` takes only these three.
+6. **Pieces to add**: the desktop app, dictation, both or none, noted in
+   `~/.axio/pieces.json` for when pieces can be installed. Default: none.
+
+Each answer is saved as it is given (`pieces.json` and `imports.json`
+under the same lock and whole-file replace as settings, created at 0600), and a question whose answer is already on
+disk (in settings, or in `~/.axio/pieces.json` from the installer) is not
+asked. The sign-in check is for the model axio would use: an `auth.json`
+with only MCP sign-ins, or another provider's key or `<NAME>_BASE_URL`, is
+not one. Setup is marked begun (`~/.axio/agent/setup.started`) before its
+first question and finished (`setup.done`) after its last, so a run cut
+short, even right after signing in, picks up at the next question. Once
+`setup.done` is there, a start looks at that one file and nothing more; an
+older install whose model already works gets it on its first start.
+`axio setup` asks every question again with the current answers as
+defaults, and `axio setup <step>` (`sign-in`, `model`, `import`, `profile`,
+`theme` or `pieces`) asks one.
+
+Only a terminal a person can answer asks: stdin and stdout both terminals,
+and `CI` unset. Anything else never asks about signing in, `axio -p -r`
+included, which stops before it lists sessions. `-p`, a piped prompt, a
+redirected stdout, `axio work` and `CI` print one line naming what to run,
+such as `axio: not signed in; run ax setup or set ANTHROPIC_API_KEY`, and
+exit non-zero; with `--output-format json` or `stream-json` that line is
+the `message` of the format's closing `error` object on stdout. `axio acp`
+is the exception: its handshake, `session/new`, `session/list` and
+`session/load` need no sign-in, so a client can show sessions, and a
+`session/prompt` that needs one is answered with ACP's "authentication
+required" error (`-32000`) carrying the same line.
 
 ## Hooks and plugins
 
@@ -580,21 +774,24 @@ the `mcp` section of `~/.axio/agent/auth.json`.
 | Key | Does |
 |---|---|
 | Enter | send |
-| Alt-Enter, or `\` then Enter | new line |
+| Alt-Enter, Shift-Enter, or `\` then Enter | new line (Shift-Enter where the terminal tells it from Enter) |
 | Up / Down | move between lines, then through history |
 | Esc or Ctrl-C | stop the running turn (a running command is killed) |
 | Enter while a turn runs | send what you typed to the model at its next step, or as the next prompt if the turn ends first |
+| Alt-Enter while a turn runs | queue what you typed as a follow-up: it starts as a turn of its own when this one ends (Shift-Enter still adds a line) |
+| Up while a turn runs, nothing typed | take the last follow-up back to edit |
 | Ctrl-C twice, or Ctrl-D, on an empty line | exit |
 | Ctrl-A / Ctrl-E, Alt-B / Alt-F, Ctrl-W, Ctrl-U, Ctrl-K | usual line editing |
 | `/` | open the command menu: type to filter, Up/Down to move, Enter runs, Tab completes, Esc closes |
 | `!` at the start of a line | shell mode: Enter runs the rest in your shell without the model, Esc stops it (see the commands below) |
 | Tab | complete a `/command`, or a path after `@` |
 | Ctrl-R | search prompt history (Enter takes the match, Esc cancels) |
+| Ctrl-V | paste an image from the clipboard as an `@` mention (`/paste` does the same) |
 
 `@path` in a prompt attaches that file (up to 256 KB), an image (PNG, JPEG,
 GIF or WebP, up to 3.7 MB) or a directory listing, so the model does not have
 to read it first. Dropping an image file on the terminal pastes its path as an
-`@` mention.
+`@` mention. `/paste`, or Ctrl-V, does the same with an image on the clipboard.
 
 Commands:
 
@@ -623,6 +820,7 @@ Commands:
   session; choosing one cuts the conversation back to just before it and
   puts it in the prompt to edit and send again. When files were written or
   edited since, it offers to put them back too (commands are not undone).
+  A file that changed since its turn is named and nothing is rewound.
   Resuming the session keeps the rewind.
 - `/history` picks any prompt you typed before, in any session, into the
   prompt to edit.
@@ -647,6 +845,13 @@ Commands:
   applies at once), or in settings.json, where an empty list hides the line:
   `"statusLine": {"underPrompt": ["model", "context", "cost"], "afterTurn":
   ["context", "output", "cache", "time", "speed", "first", "files", "stopped"]}`.
+- Code blocks in Rust, Python, JavaScript or TypeScript, Go, shell, JSON,
+  TOML, YAML and C show keywords, strings, comments and numbers in your
+  terminal's own 16 colours, so its palette decides the look. `"theme"` in
+  settings.json, or `/settings` → "Theme", picks `dark` (the
+  default), `light` or `none` (code in one colour). `NO_COLOR`,
+  `TERM=dumb` (or no `TERM`, outside Windows), or output that is not a
+  terminal prints everything without colour, and the markdown as written.
 - `/context` shows what fills the context window: a bar, then the system
   prompt, AGENTS.md, skills list, MCP guidance, built-in tools, the Agent
   tool, each MCP server's tools and the messages, with the free space and
@@ -674,8 +879,11 @@ Commands:
   roles and shows one in full. `/hooks` lists hooks by event with their
   source, `/plugins` what each plugin provides, and `/status` the model,
   profile, project, session, context and servers at a glance.
-- `/new`, `/undo` (put back the files the last turn wrote or edited),
-  `/output` (the last tool call's full result), `/compact`, `/name`,
+- `/new`, `/undo [path]` (put back the files the last turn wrote or edited,
+  or one of them; a file changed or replaced since the turn is refused and
+  named; a file put back keeps its permissions but not its owner or
+  group),
+  `/output` (the last tool call's full result), `/compact [focus]`, `/name`,
   `/sessions`, `/fork`, `/profile`, `/session`, `/help`, `/quit`, plus plugin
   commands and skills.
 
@@ -684,6 +892,18 @@ In both, Enter makes the choice the default for new sessions (saved as
 for this session only (`s` in the effort slider; in the browser Tab switches
 sides and typing filters).
 Keys typed while a turn runs are kept for the next prompt.
+
+Follow-ups queued with Alt-Enter run one by one, in order, each as its own
+turn, once the running turn ends (a line sent with Enter instead joins the
+running turn at its next step). Esc stops only the running turn: the queue
+stays, listed under the prompt with its count and the first line of each,
+and nothing in it starts until you press Enter, on an empty prompt to run
+it as it is or after a prompt of your own, which runs first (a `/` or `!`
+command leaves it waiting). A turn that fails holds the queue the same
+way, and so does Esc after Up took a follow-up back to edit: the text goes
+back in the queue. While the queue is shown, Up on an empty prompt takes
+the last follow-up back to edit, `/queue` lists it and `/queue clear`
+empties it; Esc twice still opens `/rewind`.
 
 ## Editors and Axio Atrium (ACP)
 
@@ -695,7 +915,10 @@ Each session is set up as `axio -p` would be in its folder: your settings,
 profile, plugins, hooks, skills and MCP servers, plus any MCP servers the
 client passes. A project's own configuration loads only if you trusted it
 before, in a terminal, or when the client starts `axio acp --trust`;
-`--profile <name>` picks a profile.
+`--profile <name>` picks a profile. Unlike `axio -p`, it starts with no
+sign-in: the handshake and sessions work, and a prompt whose model has no
+sign-in gets the "authentication required" error (`-32000`) with the line
+naming `ax setup`.
 
 - Changes and commands ask through the client, with the same choices the
   terminal offers. The call a question is about is announced first, with

@@ -24,7 +24,7 @@ fn display_name(provider: &str) -> String {
     }
 }
 
-fn note(term: &ui::Term, s: &str) {
+pub(crate) fn note(term: &ui::Term, s: &str) {
     eprintln!("{}", term.dim(&crate::term::clean(s)));
 }
 
@@ -48,7 +48,12 @@ fn short_tokens(n: u64) -> String {
     }
 }
 
-fn model_detail(spec: &str, provider: &str, current: &str, default: Option<&str>) -> String {
+pub(crate) fn model_detail(
+    spec: &str,
+    provider: &str,
+    current: &str,
+    default: Option<&str>,
+) -> String {
     let info = provider::info(spec);
     let model = Model::parse(spec);
     // Size and marks first: a long description is what gets cut short.
@@ -138,7 +143,7 @@ fn model_groups(
 }
 
 /// Fetches the model lists of `providers` at once, reusing earlier lists.
-fn load_models(providers: &[String], cache: &mut ModelCache, term: &ui::Term) {
+pub(crate) fn load_models(providers: &[String], cache: &mut ModelCache, term: &ui::Term) {
     let missing: Vec<String> = providers
         .iter()
         .filter(|p| !cache.contains_key(*p))
@@ -291,7 +296,7 @@ fn report_choice(term: &ui::Term, agent: &Agent, saved: Result<&str, String>) {
     }
 }
 
-fn provider_choices(signed_in: &[String], current: &str) -> Vec<Choice> {
+pub(crate) fn provider_choices(signed_in: &[String], current: &str) -> Vec<Choice> {
     let mut names: Vec<String> = provider::KNOWN.iter().map(|p| p.to_string()).collect();
     for p in signed_in {
         if !names.contains(p) {
@@ -321,7 +326,7 @@ fn provider_choices(signed_in: &[String], current: &str) -> Vec<Choice> {
 
 /// The environment variables that hold `provider`'s key after its saved
 /// one is removed, so it stays signed in.
-fn keys_in_environment(provider: &str) -> Vec<String> {
+pub(crate) fn keys_in_environment(provider: &str) -> Vec<String> {
     auth::key_names(provider)
         .into_iter()
         .filter(|env| provider::env(env).is_some())
@@ -330,7 +335,7 @@ fn keys_in_environment(provider: &str) -> Vec<String> {
 
 /// Asks for what `provider` needs and saves it; `other` also asks for a name
 /// and a base URL. Returns the provider's name once saved.
-fn login_to(term: &mut ui::Term, provider: &str) -> Option<String> {
+pub(crate) fn login_to(term: &mut ui::Term, provider: &str) -> Option<String> {
     if provider == crate::chatgpt::PROVIDER {
         return chatgpt_sign_in(term).then(|| provider.to_string());
     }
@@ -622,11 +627,8 @@ pub fn resume(agent: &mut Agent, term: &mut ui::Term, dir: &Path) {
         return;
     };
     let path = recent[i].path.clone();
-    let loaded = session::load(&path).and_then(|m| Ok((m, session::Session::open(path)?)));
-    match loaded {
-        Ok((messages, s)) => {
-            agent.messages = messages;
-            agent.session = Some(s);
+    match agent.resume(path) {
+        Ok(()) => {
             agent.context = agent.estimated_context();
             note(term, &format!("resumed {} messages", agent.messages.len()));
             for line in ui::recap(&agent.messages) {
@@ -942,12 +944,22 @@ pub fn skills(term: &mut ui::Term, lib: &crate::skills::Library) -> Option<Strin
     None
 }
 
-/// `/settings`: every setting with its value; Enter changes one in
-/// `~/.axio/agent/settings.json`.
-pub fn settings(agent: &mut Agent, term: &mut ui::Term, home: &Path, models: &mut ModelCache) {
+/// `/settings`, and `axio settings` at a terminal: every setting with its
+/// value; Enter changes one in `~/.axio/agent/settings.json`. With no
+/// session (`agent` is `None`) the model is typed rather than listed, so
+/// nothing touches the network. Returns false when the list was left.
+pub fn settings(
+    agent: Option<&mut Agent>,
+    term: &mut ui::Term,
+    home: &Path,
+    models: &mut ModelCache,
+) -> bool {
     let current = match crate::settings::Settings::load(home, None) {
         Ok(s) => s,
-        Err(e) => return note(term, &format!("axio: {e}")),
+        Err(e) => {
+            note(term, &format!("axio: {e}"));
+            return false;
+        }
     };
     let rows = crate::panels::settings_rows(&current);
     let choices: Vec<Choice> = rows
@@ -956,9 +968,20 @@ pub fn settings(agent: &mut Agent, term: &mut ui::Term, home: &Path, models: &mu
         .collect();
     let keys = term.keys.as_mut().expect("keys");
     let Some(i) = menu::pick(keys, Picker::new("Settings", choices, None), term.color) else {
-        return;
+        return false;
     };
-    let row = &rows[i];
+    change_setting(agent, term, home, models, &current, &rows[i]);
+    true
+}
+
+fn change_setting(
+    agent: Option<&mut Agent>,
+    term: &mut ui::Term,
+    home: &Path,
+    models: &mut ModelCache,
+    current: &crate::settings::Settings,
+    row: &crate::panels::Setting,
+) {
     let pick_one = |term: &mut ui::Term, title: &str, options: &[&str]| -> Option<String> {
         let choices = options.iter().map(|o| Choice::new(*o, "")).collect();
         let keys = term.keys.as_mut().expect("keys");
@@ -1026,8 +1049,33 @@ pub fn settings(agent: &mut Agent, term: &mut ui::Term, home: &Path, models: &mu
             Some(v) => serde_json::json!(v),
             None => return,
         },
-        ["model"] => return pick_model(agent, term, models, None),
-        ["effort"] => return pick_effort(agent, term),
+        ["theme"] => match pick_one(term, "Theme", &crate::highlight::THEMES) {
+            Some(v) => serde_json::json!(v),
+            None => return,
+        },
+        ["model"] => match agent {
+            Some(agent) => return pick_model(agent, term, models, None),
+            None => match ask(term, "Model for new sessions (provider/model): ") {
+                Some(m) => serde_json::json!(m.trim()),
+                None => return,
+            },
+        },
+        ["effort"] => match agent {
+            Some(agent) => return pick_effort(agent, term),
+            None => {
+                let model =
+                    Model::parse(current.model.as_deref().unwrap_or(provider::DEFAULT_MODEL));
+                let levels = model.efforts();
+                if levels.is_empty() {
+                    return note(term, &format!("{} has no effort setting", model.id));
+                }
+                let options: Vec<&str> = levels.iter().map(String::as_str).collect();
+                match pick_one(term, &format!("Effort · {}", model.id), &options) {
+                    Some(v) => serde_json::json!(v),
+                    None => return,
+                }
+            }
+        },
         ["profile"] => {
             let mut names: Vec<String> = ["minimal", "standard", "full"].map(String::from).to_vec();
             for e in std::fs::read_dir(home.join("profiles"))
@@ -1113,7 +1161,7 @@ pub fn settings(agent: &mut Agent, term: &mut ui::Term, home: &Path, models: &mu
         v => v.to_string(),
     };
     let when = match row.path {
-        ["statusLine", _] => " (now and for new sessions)",
+        ["statusLine", _] | ["theme"] => " (now and for new sessions)",
         ["fastMode"] => " for new sessions; /fast changes this session",
         _ => " for new sessions",
     };
