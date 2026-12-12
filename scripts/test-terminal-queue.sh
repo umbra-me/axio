@@ -2,6 +2,21 @@
 # Run the real scheduler with a single worker and no terminal or compiler.
 set -eu
 root=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
+# The Windows host repaints the first word, scrolls and moves back to append.
+python3 -B - "$root/e2e" <<'PYTHON'
+import sys
+sys.path.insert(0, sys.argv[1])
+from terminal import conpty_rows
+
+first = '\x1b[12;1H› slow reply\r\nthinking'.encode() + b'\r\n' * 17
+reply = b'thinking about it'
+assert reply in conpty_rows(first + b'\x1b[13;9H about it\r\n')
+assert reply in conpty_rows(first + b'\x1b[13;9H about\r\n\x1b[13;15H it\r\n')
+for pos in (b'14;9', b'13;8', b'13;10'):
+    assert reply not in conpty_rows(first + b'\x1b[' + pos + b'H about it\r\n')
+assert reply not in conpty_rows(first + b'\x1b[13;9H about\r\n')
+PYTHON
+
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/bin"

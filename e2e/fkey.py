@@ -1,6 +1,6 @@
 """Enter during a turn: at a tool boundary the model gets it; otherwise it is the next prompt."""
 import http.server, json, os, sys, threading, time
-from terminal import displayed, launch
+from terminal import conpty_rows, displayed, launch
 import loopback  # noqa: F401  (skips a 35 s reverse lookup on macOS)
 BIN, HOME = sys.argv[1], os.path.abspath(sys.argv[2])
 seen, n = [], [0]
@@ -57,7 +57,10 @@ term.send(b'\x1b[15~\x1b[Z')
 sent_keys.set()
 pump(2.5)
 reply = displayed(out[mark:]).decode(errors='replace')
-finished = started and 'thinking about it' in reply and 'stopped' not in out.decode(errors='replace')
+complete = 'thinking about it' in reply
+if os.name == 'nt' and not complete:
+    complete = b'thinking about it' in conpty_rows(displayed(out[mark:]))
+finished = started and complete and 'stopped' not in out.decode(errors='replace')
 ok('F5 and Shift-Tab do not stop a turn', finished)
 if not finished:
     print('F5 stream started:', started, 'reply:', repr(reply[-550:]))

@@ -69,6 +69,25 @@ def conpty_text(data):
     return re.sub(rb'\x1b\[(?:K|\?(?:25|2026)[hl])', b'', data)
 
 
+def conpty_rows(data):
+    """Read the ASCII reply across ConPTY absolute cursor moves and blank lines."""
+    rows = {}
+    row, col = 1, 1
+    for match in re.finditer(rb'\x1b\[(\d+);(\d+)H|(\r\n|\r|\n)|([ -~]+)', data):
+        if match[1]:
+            row, col = int(match[1]), int(match[2])
+        elif match[3]:
+            row += int(b'\n' in match[3])
+            col = 1
+        else:
+            cells = rows.setdefault(row, bytearray(b' ' * 100))
+            for char in match[4]:
+                if 1 <= col <= len(cells):
+                    cells[col - 1] = char
+                col += 1
+    return [bytes(cells).rstrip() for cells in rows.values()]
+
+
 def displayed(data):
     return conpty_text(data) if os.name == 'nt' else data
 
