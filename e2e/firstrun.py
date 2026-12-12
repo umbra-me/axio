@@ -78,7 +78,7 @@ term.send(b'\x04'); until('zzz', 1); term.close()
 # Leaving the list without signing in.
 term, state, until, seen, skip_rest = run(HOME + '-esc')
 ok('the list opens again in a new home', until('Sign in to'))
-term.send(b'\x1b'); time.sleep(0.3)
+term.send(b'\x1b')
 ok('says how to sign in later', until('/login'))
 ok('the other questions can be skipped', skip_rest()); time.sleep(0.3)
 ok('still gets a prompt', seen('\xe2\x80\xba '.encode('latin1').decode('utf8')))
