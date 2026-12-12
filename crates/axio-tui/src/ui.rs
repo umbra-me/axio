@@ -173,6 +173,11 @@ impl Term {
         }
     }
 
+    /// Colours code blocks as the `theme` setting names.
+    pub fn set_theme(&mut self, name: Option<&str>) {
+        self.md.theme = crate::highlight::theme(name);
+    }
+
     pub fn paint(&self, code: &str, s: &str) -> String {
         paint(self.color, code, s)
     }
@@ -822,6 +827,11 @@ impl FrontEnd for Term {
             Event::ToolStart { name, input } => self.tool_start(name, input),
             Event::ToolEnd(result) => self.tool_end(result),
             Event::Stopped(stop) => self.stopped(stop),
+            // Before the error prints, so it does not take a colour the
+            // half-written line left on. Plain output opened none and keeps
+            // its partial line as it was.
+            Event::TurnError(_) if self.md.color => self.settle(),
+            Event::TurnError(_) => self.unspin(),
             Event::Usage(usage) => self.usage(usage),
             Event::CommandLine(Some(line)) => self.thought = line.into(),
             Event::Notice(text) => self.notice(text),
@@ -1000,6 +1010,18 @@ mod tests {
         assert!(t.interrupted());
         t.follow_ups.release();
         assert_eq!(t.follow_ups.next().as_deref(), Some("later"));
+    }
+
+    /// A turn that fails mid-line, as in a string in a code block, closes
+    /// the colours it opened before the error prints, so neither the error
+    /// nor the shell after it comes out green.
+    #[test]
+    fn a_failed_turn_settles_the_markdown_before_the_error() {
+        let mut term = Term::new(&std::env::temp_dir(), false, true);
+        term.set_theme(None);
+        term.event(Event::Text("```rust\nlet s = \"open"));
+        term.event(Event::TurnError("provider error"));
+        assert_eq!(term.md.flush(), "", "settled when the turn failed");
     }
 
     fn tool_lines(

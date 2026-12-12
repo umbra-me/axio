@@ -1187,6 +1187,7 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                 if let Ok(c) = settings::Settings::load(&home, project.as_deref()) {
                     status_line = c.status_line;
                     term.live_speed = status_line.after_turn.is_none();
+                    term.set_theme(c.theme.as_deref());
                 }
             }
             ("/rewind", _) => {
