@@ -991,7 +991,7 @@ fn gui_command(args: &[String]) -> Result<ExitCode, String> {
     {
         let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
         axio_gui::main(args, &context::home(), &cwd)?;
-        return Ok(ExitCode::SUCCESS);
+        Ok(ExitCode::SUCCESS)
     }
     #[cfg(not(feature = "gui"))]
     {
