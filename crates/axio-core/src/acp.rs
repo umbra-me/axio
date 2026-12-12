@@ -19,7 +19,6 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const PROTOCOL_VERSION: u64 = 1;
 /// Characters of a tool's output shown to the client; the model gets it all.
 const OUTPUT_LIMIT: usize = 20_000;
 /// Files larger than this are shown as the edit alone, not the whole file.
@@ -260,18 +259,7 @@ impl Server {
                     read: fs["readTextFile"] == true,
                     write: fs["writeTextFile"] == true,
                 };
-                Ok(json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "agentCapabilities": {
-                    "loadSession": true,
-                    "promptCapabilities": {"image": true, "audio": false, "embeddedContext": true},
-                    "mcpCapabilities": {"http": true, "sse": true},
-                    "sessionCapabilities": {"list": {}, "fork": {}},
-                    "_meta": {"axio": {"options": self.preview.is_some(), "rewind": true, "steer": true}},
-                },
-                "authMethods": [],
-                "agentInfo": {"name": "axio", "title": "Axio", "version": env!("CARGO_PKG_VERSION")},
-                }))
+                Ok(capabilities(self.preview.is_some()))
             }
             "session/list" => Ok(list(&self.home, params)),
             "authenticate" => Ok(json!({})),
@@ -600,6 +588,27 @@ fn valid_id(id: &str) -> bool {
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn capabilities(preview: bool) -> Value {
+    let mut result: Value = serde_json::from_str(
+        r#"{
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "loadSession": true,
+                "promptCapabilities": {"image": true, "audio": false, "embeddedContext": true},
+                "mcpCapabilities": {"http": true, "sse": true},
+                "sessionCapabilities": {"list": {}, "fork": {}},
+                "_meta": {"axio": {"options": false, "rewind": true, "steer": true}}
+            },
+            "authMethods": [],
+            "agentInfo": {"name": "axio", "title": "Axio", "version": ""}
+        }"#,
+    )
+    .expect("valid ACP capabilities");
+    result["agentCapabilities"]["_meta"]["axio"]["options"] = Value::Bool(preview);
+    result["agentInfo"]["version"] = Value::from(env!("CARGO_PKG_VERSION"));
+    result
 }
 
 fn session_id(path: &Path) -> String {
@@ -935,7 +944,7 @@ fn preview(
     };
     let s = |k: &str| input[k].as_str().unwrap_or("");
     let diff = match tool {
-        "Write" => json!({"type": "diff", "path": shown, "oldText": old, "newText": s("content")}),
+        "Write" => diff_content(&shown, old.as_deref(), s("content")),
         "Edit" => {
             match old.filter(|o| o.contains(s("old_string")) && !s("old_string").is_empty()) {
                 Some(o) => {
@@ -944,15 +953,19 @@ fn preview(
                     } else {
                         o.replacen(s("old_string"), s("new_string"), 1)
                     };
-                    json!({"type": "diff", "path": shown, "oldText": o, "newText": new})
+                    diff_content(&shown, Some(&o), &new)
                 }
-                None => json!({"type": "diff", "path": shown,
-                           "oldText": s("old_string"), "newText": s("new_string")}),
+                None => diff_content(&shown, Some(s("old_string")), s("new_string")),
             }
         }
         _ => return (locations, json!([])),
     };
     (locations, json!([diff]))
+}
+
+#[inline(never)]
+fn diff_content(path: &str, old: Option<&str>, new: &str) -> Value {
+    json!({"type": "diff", "path": path, "oldText": old, "newText": new})
 }
 
 /// A file's text for a diff, unless it is too large to show whole.
@@ -973,6 +986,31 @@ fn text_content(text: &str) -> Value {
     json!([{"type": "content", "content": {"type": "text", "text": clip(text)}}])
 }
 
+#[inline(never)]
+fn text_chunk(kind: &str, text: &str) -> Value {
+    json!({"sessionUpdate": kind, "content": {"type": "text", "text": text}})
+}
+
+#[inline(never)]
+fn tool_call_update(
+    id: &str,
+    status: Option<&str>,
+    content: Option<Value>,
+    meta: Option<Value>,
+) -> Value {
+    let mut update = json!({"sessionUpdate": "tool_call_update", "toolCallId": id});
+    if let Some(status) = status {
+        update["status"] = Value::from(status);
+    }
+    if let Some(content) = content {
+        update["content"] = content;
+    }
+    if let Some(meta) = meta {
+        update["_meta"] = meta;
+    }
+    update
+}
+
 /// Replays a loaded session as updates, so the client can show it.
 fn replay(peer: &Peer, sid: &str, messages: &[Message], cwd: &Path) {
     for m in messages {
@@ -980,9 +1018,9 @@ fn replay(peer: &Peer, sid: &str, messages: &[Message], cwd: &Path) {
             Message::User { content } => {
                 for b in content {
                     let update = match b {
-                        Block::Text { text } if !text.starts_with("[axio]") => json!({
-                            "sessionUpdate": "user_message_chunk",
-                            "content": {"type": "text", "text": text}}),
+                        Block::Text { text } if !text.starts_with("[axio]") => {
+                            text_chunk("user_message_chunk", text)
+                        }
                         Block::Image { media_type, data } => json!({
                             "sessionUpdate": "user_message_chunk",
                             "content": {"type": "image", "mimeType": media_type, "data": data}}),
@@ -990,10 +1028,12 @@ fn replay(peer: &Peer, sid: &str, messages: &[Message], cwd: &Path) {
                             id,
                             output,
                             is_error,
-                        } => json!({
-                            "sessionUpdate": "tool_call_update", "toolCallId": id,
-                            "status": if *is_error { "failed" } else { "completed" },
-                            "content": text_content(output)}),
+                        } => tool_call_update(
+                            id,
+                            Some(if *is_error { "failed" } else { "completed" }),
+                            Some(text_content(output)),
+                            None,
+                        ),
                         _ => continue,
                     };
                     peer.update(sid, update);
@@ -1002,9 +1042,7 @@ fn replay(peer: &Peer, sid: &str, messages: &[Message], cwd: &Path) {
             Message::Assistant { content } => {
                 for b in content {
                     let update = match b {
-                        Block::Text { text } => json!({
-                            "sessionUpdate": "agent_message_chunk",
-                            "content": {"type": "text", "text": text}}),
+                        Block::Text { text } => text_chunk("agent_message_chunk", text),
                         Block::ToolCall { id, name, input } => {
                             let (locations, _) = preview(name, input, cwd, &mut |_| None);
                             json!({"sessionUpdate": "tool_call", "toolCallId": id,
@@ -1160,21 +1198,12 @@ impl Turn<'_> {
         let Some((id, kind)) = self.current.take() else {
             return;
         };
-        let mut v = json!({"sessionUpdate": "tool_call_update", "toolCallId": id});
-        match result {
-            Ok(out) => {
-                v["status"] = json!("completed");
-                // A Write or Edit keeps its diff; the rest show their output.
-                if kind != "edit" {
-                    v["content"] = text_content(out);
-                }
-            }
-            Err(e) => {
-                v["status"] = json!("failed");
-                v["content"] = text_content(e);
-            }
-        }
-        self.update(v);
+        let (status, content) = match result {
+            // A Write or Edit keeps its diff; the rest show their output.
+            Ok(out) => ("completed", (kind != "edit").then(|| text_content(out))),
+            Err(e) => ("failed", Some(text_content(e))),
+        };
+        self.update(tool_call_update(&id, Some(status), content, None));
     }
 
     fn stopped(&mut self, stop: &Stop) {
@@ -1191,9 +1220,12 @@ impl Turn<'_> {
                 steps: Vec::new(),
                 tools: 0,
             };
-            let v = json!({"sessionUpdate": "tool_call_update", "toolCallId": sub.id,
-                           "_meta": sub.meta("running", None)});
-            self.update(v);
+            self.update(tool_call_update(
+                &sub.id,
+                None,
+                None,
+                Some(sub.meta("running", None)),
+            ));
             self.agents.insert(call.to_string(), sub);
         }
     }
@@ -1207,8 +1239,12 @@ impl Turn<'_> {
         if sub.steps.len() > SUB_STEPS {
             sub.steps.remove(0);
         }
-        let v = json!({"sessionUpdate": "tool_call_update", "toolCallId": sub.id,
-                       "status": "in_progress", "_meta": sub.meta("running", None)});
+        let v = tool_call_update(
+            &sub.id,
+            Some("in_progress"),
+            None,
+            Some(sub.meta("running", None)),
+        );
         self.update(v);
     }
 
@@ -1220,10 +1256,12 @@ impl Turn<'_> {
             Ok(t) => ("completed", t),
             Err(e) => ("failed", e),
         };
-        let v = json!({"sessionUpdate": "tool_call_update", "toolCallId": sub.id,
-                       "status": status, "content": text_content(text),
-                       "_meta": sub.meta(status, Some(summary))});
-        self.update(v);
+        self.update(tool_call_update(
+            &sub.id,
+            Some(status),
+            Some(text_content(text)),
+            Some(sub.meta(status, Some(summary))),
+        ));
     }
 
     /// After each request: how full the context is, and what the turn used.
@@ -1242,8 +1280,10 @@ impl Turn<'_> {
     }
 
     fn notice(&mut self, text: &str) {
-        self.update(json!({"sessionUpdate": "agent_thought_chunk",
-                           "content": {"type": "text", "text": format!("[axio] {text}\n")}}));
+        self.update(text_chunk(
+            "agent_thought_chunk",
+            &format!("[axio] {text}\n"),
+        ));
     }
 }
 
@@ -1263,8 +1303,7 @@ impl FrontEnd for Turn<'_> {
         let (kind, text) = match event {
             Event::Text(t) => {
                 if self.gap && self.spoke {
-                    self.update(json!({"sessionUpdate": "agent_message_chunk",
-                                       "content": {"type": "text", "text": "\n\n"}}));
+                    self.update(text_chunk("agent_message_chunk", "\n\n"));
                 }
                 self.gap = false;
                 self.spoke = true;
@@ -1289,7 +1328,7 @@ impl FrontEnd for Turn<'_> {
             }
             _ => return,
         };
-        self.update(json!({"sessionUpdate": kind, "content": {"type": "text", "text": text}}));
+        self.update(text_chunk(kind, text));
     }
 
     fn interrupted(&mut self) -> bool {
@@ -1478,6 +1517,41 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn replay_emits_stable_text_and_tool_update_bytes() {
+        let out = Buf(Arc::new(Mutex::new(Vec::new())));
+        let peer = Peer::new(Box::new(out.clone()));
+        let messages = [
+            Message::User {
+                content: vec![text("look\nhere")],
+            },
+            Message::Assistant {
+                content: vec![text("found")],
+            },
+            Message::User {
+                content: vec![Block::ToolResult {
+                    id: "call-1".into(),
+                    output: "missing".into(),
+                    is_error: true,
+                }],
+            },
+        ];
+        replay(&peer, "sid", &messages, Path::new("."));
+        let expected = [
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"look\nhere"}}}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"found"}}}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"failed","content":[{"type":"content","content":{"type":"text","text":"missing"}}]}}}"#,
+        ]
+        .map(|line| {
+            let mut update: Value = serde_json::from_str(line).unwrap();
+            update.sort_all_objects();
+            update.to_string()
+        })
+        .join("\n")
+            + "\n";
+        assert_eq!(out.0.lock().unwrap().as_slice(), expected.as_bytes());
     }
 
     type Script = fn(&Request) -> Reply;

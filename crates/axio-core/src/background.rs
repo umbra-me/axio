@@ -18,16 +18,16 @@ struct Task {
 static TASKS: Mutex<Vec<Task>> = Mutex::new(Vec::new());
 
 pub fn stop_spec() -> crate::tool_types::ToolSpec {
-    crate::tool_types::ToolSpec {
-        name: "TaskStop".into(),
-        description: "Stop a background Bash task.".into(),
-        schema: json!({
+    crate::tool_types::ToolSpec::with_schema(
+        "TaskStop",
+        "Stop a background Bash task.",
+        r#"{
             "type": "object",
             "properties": {"task_id": {"type": "string"}},
             "required": ["task_id"],
             "additionalProperties": false
-        }),
-    }
+        }"#,
+    )
 }
 
 /// Adds `run_in_background` to the Bash tool.

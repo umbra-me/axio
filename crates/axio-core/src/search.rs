@@ -2,7 +2,7 @@
 //! Both use ripgrep when it is installed, so `.gitignore` is respected, and
 //! fall back to a built-in walk (Glob) or the system grep (Grep).
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -12,13 +12,13 @@ const SKIP: &[&str] = &[".git", "node_modules", "target", ".venv", "__pycache__"
 
 pub fn specs() -> Vec<crate::tool_types::ToolSpec> {
     vec![
-        crate::tool_types::ToolSpec {
-            name: "Grep".into(),
-            description: "Ripgrep regex on file contents. Prefer over Bash grep/rg. path: file/dir (cwd default). glob \
+        crate::tool_types::ToolSpec::with_schema(
+            "Grep",
+            "Ripgrep regex on file contents. Prefer over Bash grep/rg. path: file/dir (cwd default). glob \
                  filters files (*.rs, src/**/*.ts). Default output_mode: files_with_matches. -i: ignore case. In \
                  content mode, -n: line numbers (default true), -C: context lines. head_limit: first N output \
-                 lines.".into(),
-            schema: json!({
+                 lines.",
+            r#"{
                 "type": "object",
                 "properties": {
                     "pattern": {"type": "string"},
@@ -32,12 +32,12 @@ pub fn specs() -> Vec<crate::tool_types::ToolSpec> {
                 },
                 "required": ["pattern"],
                 "additionalProperties": false
-            }),
-        },
-        crate::tool_types::ToolSpec {
-            name: "Glob".into(),
-            description: "Paths by filename glob (e.g. **/*.rs or src/**/test_*.py), newest first. path: dir (default cwd).".into(),
-            schema: json!({
+            }"#,
+        ),
+        crate::tool_types::ToolSpec::with_schema(
+            "Glob",
+            "Paths by filename glob (e.g. **/*.rs or src/**/test_*.py), newest first. path: dir (default cwd).",
+            r#"{
                 "type": "object",
                 "properties": {
                     "pattern": {"type": "string"},
@@ -45,8 +45,8 @@ pub fn specs() -> Vec<crate::tool_types::ToolSpec> {
                 },
                 "required": ["pattern"],
                 "additionalProperties": false
-            }),
-        },
+            }"#,
+        ),
     ]
 }
 
@@ -276,6 +276,7 @@ pub fn grep(cwd: &Path, input: &Value, use_rg: bool) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn globs_match_like_ripgrep() {

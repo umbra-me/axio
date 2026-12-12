@@ -3,10 +3,12 @@
 //! model keeps its reasoning across tool calls without OpenAI storing it.
 
 use super::anthropic::parse_input;
-use super::{Delta, ErrorDetails, Reply, Request, Stop, Usage, post_stream};
+use super::{
+    Delta, ErrorDetails, Reply, Request, Stop, Usage, post_stream, request_object, tool_arguments,
+};
 use crate::message::{Block, Message};
 use crate::sse;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::io::BufRead;
 
 pub fn complete(req: &Request, on: &mut dyn FnMut(Delta)) -> Result<Reply, String> {
@@ -40,17 +42,21 @@ fn body(req: &Request) -> Value {
         .tools
         .iter()
         .map(|t| {
-            json!({"type": "function", "name": t.name, "description": t.description,
-                   "parameters": t.schema})
+            request_object! {
+                "type": "function",
+                "name": t.name.as_str(),
+                "description": t.description.as_str(),
+                "parameters": t.schema.clone(),
+            }
         })
         .collect();
-    let mut reasoning = json!({"summary": "auto"});
+    let mut reasoning = request_object! { "summary": "auto" };
     if let Some(effort) = req.effort {
         // `max` is axio's top level; the Responses API calls it `xhigh`.
-        reasoning["effort"] = json!(if effort == "max" { "xhigh" } else { effort });
+        reasoning["effort"] = Value::from(if effort == "max" { "xhigh" } else { effort });
     }
-    json!({
-        "model": req.model.id,
+    request_object! {
+        "model": req.model.id.as_str(),
         "instructions": req.system,
         "input": input,
         "tools": tools,
@@ -59,7 +65,7 @@ fn body(req: &Request) -> Value {
         "store": false,
         "include": ["reasoning.encrypted_content"],
         "reasoning": reasoning,
-    })
+    }
 }
 
 fn push_input(out: &mut Vec<Value>, m: &Message, provider: &str) {
@@ -68,38 +74,34 @@ fn push_input(out: &mut Vec<Value>, m: &Message, provider: &str) {
             let mut parts = Vec::new();
             for b in content {
                 match b {
-                    Block::ToolResult { id, output, .. } => out.push(json!({
-                        "type": "function_call_output", "call_id": id, "output": output,
-                    })),
-                    Block::Text { text } => parts.push(json!({"type": "input_text", "text": text})),
-                    Block::Image { media_type, data } => parts.push(json!({
+                    Block::ToolResult { id, output, .. } => out.push(request_object! {
+                        "type": "function_call_output", "call_id": id.as_str(), "output": output.as_str(),
+                    }),
+                    Block::Text { text } => {
+                        parts.push(request_object! { "type": "input_text", "text": text.as_str() })
+                    }
+                    Block::Image { media_type, data } => parts.push(request_object! {
                         "type": "input_image",
                         "image_url": format!("data:{media_type};base64,{data}"),
-                    })),
+                    }),
                     Block::ToolCall { .. } | Block::Opaque { .. } => {}
                 }
             }
             if !parts.is_empty() {
-                out.push(json!({"role": "user", "content": parts}));
+                out.push(request_object! { "role": "user", "content": parts });
             }
         }
         Message::Assistant { content } => {
             for b in content {
                 match b {
-                    Block::Text { text } if !text.is_empty() => out.push(json!({
+                    Block::Text { text } if !text.is_empty() => out.push(request_object! {
                         "role": "assistant",
-                        "content": [{"type": "output_text", "text": text}],
-                    })),
-                    Block::ToolCall { id, name, input } => out.push(json!({
-                        "type": "function_call", "call_id": id, "name": name,
-                        "arguments": match input {
-                            Value::String(raw) => raw.clone(),
-                            #[cfg(feature = "ordered-json")]
-                            other => crate::sorted_json(other).to_string(),
-                            #[cfg(not(feature = "ordered-json"))]
-                            other => other.to_string(),
-                        },
-                    })),
+                        "content": [request_object! { "type": "output_text", "text": text.as_str() }],
+                    }),
+                    Block::ToolCall { id, name, input } => out.push(request_object! {
+                        "type": "function_call", "call_id": id.as_str(), "name": name.as_str(),
+                        "arguments": tool_arguments(input),
+                    }),
                     Block::Opaque { provider: p, value } if p == provider => {
                         out.push(value.clone())
                     }
@@ -224,6 +226,17 @@ fn parse_stream<R: BufRead>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn minimal_request_wire_bytes() {
+        let body = super::super::with_model("chatgpt/fixture", body);
+        let expected: Value = serde_json::from_str(
+            r#"{"model":"fixture","instructions":"","input":[],"tools":[],"tool_choice":"auto","stream":true,"store":false,"include":["reasoning.encrypted_content"],"reasoning":{"summary":"auto"}}"#,
+        )
+        .unwrap();
+        assert_eq!(body.to_string(), expected.to_string());
+    }
 
     #[test]
     fn reads_reasoning_text_and_tool_calls_in_order() {

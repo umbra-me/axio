@@ -5,7 +5,7 @@ pub use crate::process::kill;
 pub use crate::text::strip_ansi;
 use crate::tool_status::tool_status_text;
 pub use crate::tool_types::{Modules, STOPPED, ToolSpec, WEB_SEARCH};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::io::Read;
 use std::path::Path;
 use std::process::Stdio;
@@ -59,11 +59,11 @@ pub fn run_with(
 
 pub fn specs() -> Vec<ToolSpec> {
     vec![
-        ToolSpec {
-            name: "Read".into(),
-            description: "Read text or PNG/JPEG/GIF/WebP images. Text cap: 2000 lines or 50KB. Page with offset (1-based \
-                 start line) and limit (max lines). file_path: absolute or cwd-relative.".into(),
-            schema: json!({
+        ToolSpec::with_schema(
+            "Read",
+            "Read text or PNG/JPEG/GIF/WebP images. Text cap: 2000 lines or 50KB. Page with offset (1-based \
+                 start line) and limit (max lines). file_path: absolute or cwd-relative.",
+            r#"{
                 "type": "object",
                 "properties": {
                     "file_path": {"type": "string"},
@@ -72,12 +72,12 @@ pub fn specs() -> Vec<ToolSpec> {
                 },
                 "required": ["file_path"],
                 "additionalProperties": false
-            }),
-        },
-        ToolSpec {
-            name: "Write".into(),
-            description: "Create or overwrite a file. Make needed parent dirs.".into(),
-            schema: json!({
+            }"#,
+        ),
+        ToolSpec::with_schema(
+            "Write",
+            "Create or overwrite a file. Make needed parent dirs.",
+            r#"{
                 "type": "object",
                 "properties": {
                     "file_path": {"type": "string"},
@@ -85,14 +85,14 @@ pub fn specs() -> Vec<ToolSpec> {
                 },
                 "required": ["file_path", "content"],
                 "additionalProperties": false
-            }),
-        },
-        ToolSpec {
-            name: "Edit".into(),
-            description: "Replace old_string with new_string. Exact match once, whitespace included. Add surrounding lines \
+            }"#,
+        ),
+        ToolSpec::with_schema(
+            "Edit",
+            "Replace old_string with new_string. Exact match once, whitespace included. Add surrounding lines \
                  to make it unique, or set replace_all (default false) for all matches, e.g. renames. Empty \
-                 old_string creates the file with new_string.".into(),
-            schema: json!({
+                 old_string creates the file with new_string.",
+            r#"{
                 "type": "object",
                 "properties": {
                     "file_path": {"type": "string"},
@@ -102,13 +102,13 @@ pub fn specs() -> Vec<ToolSpec> {
                 },
                 "required": ["file_path", "old_string", "new_string"],
                 "additionalProperties": false
-            }),
-        },
-        ToolSpec {
-            name: "Bash".into(),
-            description: "Run Bash in cwd. Combined stdout/stderr. Long output: head and tail plus full log to read or \
-                 search. timeout kills after N ms (default 120000, max 600000).".into(),
-            schema: json!({
+            }"#,
+        ),
+        ToolSpec::with_schema(
+            "Bash",
+            "Run Bash in cwd. Combined stdout/stderr. Long output: head and tail plus full log to read or \
+                 search. timeout kills after N ms (default 120000, max 600000).",
+            r#"{
                 "type": "object",
                 "properties": {
                     "command": {"type": "string"},
@@ -116,8 +116,8 @@ pub fn specs() -> Vec<ToolSpec> {
                 },
                 "required": ["command"],
                 "additionalProperties": false
-            }),
-        },
+            }"#,
+        ),
     ]
 }
 
@@ -334,6 +334,7 @@ fn bash(
         timeout,
         poll,
         &mut |_| {},
+        None,
     )
 }
 
@@ -348,7 +349,7 @@ pub fn shell(
     let mut cmd = std::process::Command::new(crate::sandbox::bash_program());
     cmd.args(["-c", command]);
     let timeout = Duration::from_millis(MAX_TIMEOUT_MS);
-    run_command(cmd, cwd, timeout, &mut |_| stop(), output)
+    run_command(cmd, cwd, timeout, &mut |_| stop(), output, None)
 }
 
 /// What the model is told about a command the user ran in the shell
@@ -365,17 +366,22 @@ pub fn shell_note(command: &str, result: &Result<String, String>) -> String {
 
 /// Runs `cmd`, calling `poll` with the newest line of its output until it
 /// ends or `poll` says stop. The line belongs to this command alone.
-fn run_command(
+pub(crate) fn run_command(
     mut cmd: std::process::Command,
     cwd: &Path,
     timeout: Duration,
     poll: &mut dyn FnMut(Option<&str>) -> bool,
     output: &mut dyn FnMut(&[u8]),
+    stdout_limit: Option<usize>,
 ) -> Result<String, String> {
     cmd.current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(if stdout_limit.is_some() {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        });
     #[cfg(unix)]
     {
         // Own process group, so a timeout kills the whole pipeline.
@@ -387,10 +393,12 @@ fn run_command(
         .map_err(|e| format!("could not start bash: {e}"))?;
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
     let mut readers = Vec::new();
-    for mut pipe in [
-        Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>,
-        Box::new(child.stderr.take().unwrap()),
-    ] {
+    let stdout = Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>;
+    let stderr = child
+        .stderr
+        .take()
+        .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>);
+    for mut pipe in [Some(stdout), stderr].into_iter().flatten() {
         let tx = tx.clone();
         readers.push(std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
@@ -413,6 +421,11 @@ fn run_command(
         while let Ok(chunk) = rx.try_recv() {
             output(&chunk);
             out.extend_from_slice(&chunk);
+            if stdout_limit.is_some_and(|limit| out.len() > limit) {
+                kill(&mut child);
+                let _ = child.wait();
+                return Err("command output exceeded the limit".into());
+            }
         }
         if out.len() != before {
             line = newest_line(&out);
@@ -430,12 +443,28 @@ fn run_command(
     };
     // Background jobs can hold the pipes open; stop waiting once the shell is gone.
     let deadline = Instant::now() + Duration::from_millis(200);
-    while let Ok(chunk) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        output(&chunk);
-        out.extend_from_slice(&chunk);
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(chunk) => {
+                output(&chunk);
+                out.extend_from_slice(&chunk);
+                if stdout_limit.is_some_and(|limit| out.len() > limit) {
+                    return Err("command output exceeded the limit".into());
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if stdout_limit.is_some() => {
+                return Err("command did not close stdout".into());
+            }
+            Err(_) => break,
+        }
     }
 
-    let mut text = shorten(&String::from_utf8_lossy(&out));
+    let text = String::from_utf8_lossy(&out);
+    let mut text = if stdout_limit.is_some() {
+        text.into_owned()
+    } else {
+        shorten(&text)
+    };
     if stopped {
         return Err(format!("{text}\n{STOPPED}"));
     }
@@ -456,6 +485,7 @@ fn run_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::path::PathBuf;
 
     fn tmp() -> PathBuf {
@@ -711,6 +741,34 @@ mod tests {
                 "TaskStop"
             ]
         );
+    }
+
+    #[test]
+    fn optional_tools_keep_their_wire_schemas() {
+        let tools = specs_for(Modules {
+            plan: true,
+            web: true,
+            background: true,
+            ..Modules::default()
+        });
+        for (name, expected) in [
+            (
+                "TodoWrite",
+                r#"{"type":"object","properties":{"todos":{"type":"array","items":{"type":"object","properties":{"content":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","completed"]},"activeForm":{"type":"string"}},"required":["content","status"]}}},"required":["todos"],"additionalProperties":false}"#,
+            ),
+            (
+                "WebFetch",
+                r#"{"type":"object","properties":{"url":{"type":"string","description":"An http or https URL"},"prompt":{"type":"string","description":"What to find on the page; leave out for the whole text"}},"required":["url"],"additionalProperties":false}"#,
+            ),
+            (
+                "TaskStop",
+                r#"{"type":"object","properties":{"task_id":{"type":"string"}},"required":["task_id"],"additionalProperties":false}"#,
+            ),
+        ] {
+            let tool = tools.iter().find(|tool| tool.name == name).unwrap();
+            let expected: Value = serde_json::from_str(expected).unwrap();
+            assert_eq!(tool.schema.to_string(), expected.to_string(), "{name}");
+        }
     }
 
     #[test]

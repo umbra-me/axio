@@ -121,7 +121,7 @@ start or respond, or heavier in memory than `main` past `bench/budgets.json`;
 - `crates/axio-core/src/tools.rs`, `permissions.rs`: read, write, edit, bash; permission modes and rules
 - `crates/axio-core/src/session.rs`: append-only JSONL transcripts
 - `crates/axio-core/src/export.rs`, with `crates/axio/src/export.rs` parsing `axio export`'s arguments: a saved session as Markdown
-- `crates/axio-core/src/context.rs`: system prompt, AGENTS.md discovery and what fills the context window
+- `crates/axio-core/src/context.rs`: system prompt, git summary, AGENTS.md discovery and what fills the context window
 
 ## Docs
 
