@@ -41,6 +41,49 @@ pub fn reply_speed(replies: &[(u64, f64)]) -> Option<String> {
     let secs = replies.iter().map(|(_, s)| *s).sum();
     live_speed_mark(tokens, secs)
 }
+
+/// Summary of a run of read-only tools. A single call is not summarised:
+/// it keeps the header it has today.
+pub fn read_group_line(files: usize, searches: usize) -> String {
+    if files + searches < 2 {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    if files > 0 {
+        let s = if files == 1 { "" } else { "s" };
+        parts.push(format!("read {files} file{s}"));
+    }
+    if searches > 0 {
+        let s = if searches == 1 { "" } else { "s" };
+        parts.push(format!("searched {searches} time{s}"));
+    }
+    parts.join(", ")
+}
+
+/// A successful Read, Grep or Glob joins a group. A failure or a refusal
+/// is its own line.
+pub fn joins_read_group(name: &str, ok: bool) -> bool {
+    ok && note_read(name, 0, 0).is_some()
+}
+
+/// `Some((files, searches))` after counting `name`, when it is read-only.
+fn note_read(name: &str, files: usize, searches: usize) -> Option<(usize, usize)> {
+    match name {
+        "Read" => Some((files + 1, searches)),
+        "Grep" | "Glob" => Some((files, searches + 1)),
+        _ => None,
+    }
+}
+
+/// Headers and results held back while Read, Grep and Glob run in a row.
+struct ReadRun {
+    files: usize,
+    searches: usize,
+    shown: Vec<String>,
+    detail: String,
+    last_title: String,
+    last_text: String,
+}
 const BOLD: &str = "\x1b[1m";
 const RESET: &str = "\x1b[0m";
 
@@ -84,6 +127,8 @@ pub struct Term {
     writing: Option<Writing>,
     /// What the turn printed last, to put a blank line between text and tools.
     last: Shown,
+    /// Consecutive Read, Grep and Glob calls, drawn as one line when the run ends.
+    reads: Option<ReadRun>,
 }
 
 impl Term {
@@ -121,6 +166,7 @@ impl Term {
             writing: None,
             thought: String::new(),
             last: Shown::Nothing,
+            reads: None,
         }
     }
 
@@ -148,6 +194,37 @@ impl Term {
         self.reply_tokens = 0;
         self.reply_secs = 0.0;
         self.live_rate = None;
+        self.flush_reads();
+    }
+
+    /// Draw a finished run of reads. One call is printed as it always was.
+    /// A longer run is one line; Ctrl-O shows each header and result.
+    pub fn flush_reads(&mut self) {
+        let Some(run) = self.reads.take() else {
+            return;
+        };
+        // The next spinner may already be on this row. Clear it first so the
+        // held lines are not written onto it.
+        self.unspin();
+        // A blank line when the previous thing was the model's text.
+        self.shown(Shown::Tool);
+        let summary = read_group_line(run.files, run.searches);
+        if summary.is_empty() {
+            for line in run.shown {
+                eprintln!("{line}");
+            }
+            self.last_output = Some((run.last_title, run.last_text));
+            for line in std::mem::take(&mut self.held_notes) {
+                eprintln!("{}", self.dim(&line));
+            }
+            return;
+        }
+        eprintln!("  {}", self.dim(&summary));
+        self.last_output = Some((summary, run.detail));
+        self.last = Shown::Tool;
+        for line in std::mem::take(&mut self.held_notes) {
+            eprintln!("{}", self.dim(&line));
+        }
     }
 
     /// A tool call's header line: its name and what it works on.
@@ -517,6 +594,7 @@ fn preview(name: &str, input: &Value, cwd: &Path, color: bool) -> Option<Vec<Str
 
 impl Term {
     fn asking(&mut self, name: &str, input: &Value) {
+        self.flush_reads();
         let (name, input) = (&term::clean(name), &term::clean_value(input));
         let Some(lines) = preview(name, input, &self.cwd, self.color) else {
             return;
@@ -533,17 +611,23 @@ impl Term {
 
     fn tool_start(&mut self, name: &str, input: &Value) {
         let (name, input) = (term::clean(name), term::clean_value(input));
+        let readonly = note_read(&name, 0, 0).is_some();
+        if !readonly {
+            self.flush_reads();
+        }
         self.writing = None;
         self.settle();
-        self.shown(Shown::Tool);
         let (title, detail) = tool_title(&name, &input, &self.cwd);
-        // Asked about and shown already: its header is above the question.
-        if self.previewed.as_ref() != Some(&input) {
-            self.previewed = None;
-            eprintln!(
-                "{}",
-                turn::tool_header(&name, &title, &detail, turn_paint(self.color))
-            );
+        if !readonly {
+            self.shown(Shown::Tool);
+            // Asked about and shown already: its header is above the question.
+            if self.previewed.as_ref() != Some(&input) {
+                self.previewed = None;
+                eprintln!(
+                    "{}",
+                    turn::tool_header(&name, &title, &detail, turn_paint(self.color))
+                );
+            }
         }
         self.tool = Some(ToolCall::new(name, input, &self.cwd));
         let label = if detail.is_empty() {
@@ -559,6 +643,55 @@ impl Term {
         self.unspin();
         let call = self.tool.take().unwrap_or_default();
         let (name, input) = call.parts();
+        if joins_read_group(name, result.is_ok()) {
+            let Some((files, searches)) = note_read(name, 0, 0) else {
+                return;
+            };
+            let (title, detail) = tool_title(name, input, &self.cwd);
+            let header = turn::tool_header(name, &title, &detail, turn_paint(self.color));
+            let body = call.result_lines(&result, &self.cwd, turn_paint(self.color));
+            let mut shown = vec![header];
+            for line in &body {
+                shown.push(format!("  {line}"));
+            }
+            let (Ok(text) | Err(text)) = &result;
+            let run = self.reads.get_or_insert(ReadRun {
+                files: 0,
+                searches: 0,
+                shown: Vec::new(),
+                detail: String::new(),
+                last_title: String::new(),
+                last_text: String::new(),
+            });
+            run.files += files;
+            run.searches += searches;
+            if !run.detail.is_empty() {
+                run.detail.push('\n');
+            }
+            run.detail.push_str(&shown.join("\n"));
+            run.shown.extend(shown);
+            run.last_title = format!("{title} {detail}").trim_end().to_string();
+            run.last_text = text.clone();
+            return;
+        }
+        if note_read(name, 0, 0).is_some() {
+            self.flush_reads();
+            self.shown(Shown::Tool);
+            let (title, detail) = tool_title(name, input, &self.cwd);
+            eprintln!(
+                "{}",
+                turn::tool_header(name, &title, &detail, turn_paint(self.color))
+            );
+            for line in call.result_lines(&result, &self.cwd, turn_paint(self.color)) {
+                eprintln!("  {line}");
+            }
+            let (Ok(text) | Err(text)) = result;
+            self.last_output = Some((format!("{title} {detail}").trim_end().to_string(), text));
+            for line in std::mem::take(&mut self.held_notes) {
+                eprintln!("{}", self.dim(&line));
+            }
+            return;
+        }
         let (title, detail) = tool_title(name, input, &self.cwd);
         // An edit shown above its question is not printed a second time.
         let shown = self.previewed.take().is_some() && name == "Edit" && result.is_ok();
@@ -581,6 +714,7 @@ impl Term {
     }
 
     fn stopped(&mut self, stop: &Stop) {
+        self.flush_reads();
         self.settle();
         if let Some(note) = turn::stop_line(stop) {
             eprintln!("{}", self.paint(YELLOW, &note));
@@ -601,6 +735,7 @@ impl Term {
     }
 
     fn notice(&mut self, text: &str) {
+        self.flush_reads();
         self.settle();
         eprintln!("{}", self.dim(&term::clean(text)));
     }
@@ -631,6 +766,7 @@ impl FrontEnd for Term {
                 if self.reply_open.is_none() {
                     self.reply_open = Some(Instant::now());
                 }
+                self.flush_reads();
                 self.unspin();
                 self.md.width = term_width();
                 let out = self.md.push(&term::clean(t));
@@ -641,6 +777,7 @@ impl FrontEnd for Term {
                 }
             }
             Event::Thinking => {
+                self.flush_reads();
                 self.spin("thinking");
                 self.thought.clear();
             }
@@ -649,8 +786,12 @@ impl FrontEnd for Term {
                 self.tick(false);
             }
             Event::ToolCallDelta(name) => {
+                let name = term::clean(name);
+                if note_read(&name, 0, 0).is_none() {
+                    self.flush_reads();
+                }
                 self.settle();
-                let w = Writing::new(&term::clean(name));
+                let w = Writing::new(&name);
                 self.spin(&w.label(&self.cwd));
                 self.writing = Some(w);
             }
@@ -810,6 +951,29 @@ mod tests {
             Some("100 tok/s"),
             "a tool between replies is not part of the speed"
         );
+    }
+
+    #[test]
+    fn a_run_of_reads_is_one_line_and_one_read_is_not() {
+        assert_eq!(read_group_line(4, 2), "read 4 files, searched 2 times");
+        assert_eq!(read_group_line(1, 1), "read 1 file, searched 1 time");
+        assert_eq!(read_group_line(1, 0), "", "one Read stays its own line");
+        assert_eq!(read_group_line(0, 1), "", "one search stays its own line");
+        assert_eq!(note_read("Read", 3, 1), Some((4, 1)));
+        assert_eq!(note_read("Grep", 4, 1), Some((4, 2)));
+        assert_eq!(note_read("Glob", 4, 2), Some((4, 3)));
+        assert_eq!(note_read("Bash", 0, 0), None);
+        assert_eq!(note_read("Edit", 0, 0), None);
+        assert!(joins_read_group("Read", true));
+        assert!(joins_read_group("Grep", true));
+        assert!(joins_read_group("Glob", true));
+        assert!(
+            !joins_read_group("Read", false),
+            "a failed or refused Read stays visible"
+        );
+        assert!(!joins_read_group("Grep", false));
+        assert!(!joins_read_group("Glob", false));
+        assert!(!joins_read_group("Bash", true));
     }
 
     #[test]

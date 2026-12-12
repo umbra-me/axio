@@ -60,6 +60,10 @@ pub struct Options {
     /// MCP servers a client adds, in `mcp.json` form.
     pub client_mcp: Option<Value>,
     pub inspect: Option<Inspect>,
+    /// Nothing can sign in later in this run (`-p`, a pipe, `CI`): stop
+    /// with [`Opened::NotSignedIn`] once the model is known, before a
+    /// session is picked, created or started.
+    pub require_key: bool,
 }
 
 /// Something startup could not use, or chose not to.
@@ -402,6 +406,8 @@ pub struct Prepared {
     pub project: Option<PathBuf>,
     pub profile: profile::Profile,
     pub status_line: settings::StatusLine,
+    /// `dark`, `light` or `none`, from settings.
+    pub theme: Option<String>,
     pub servers: mcp::Config,
     pub mcp_failed: Vec<String>,
     pub role_list: Vec<roles::Role>,
@@ -421,6 +427,39 @@ pub enum Opened {
     /// The configured MCP servers, none started.
     Mcp(mcp::Config),
     Roles(Vec<roles::Role>),
+    /// [`Options::require_key`] and the model's provider has no key: the
+    /// model and the line naming what to run.
+    NotSignedIn {
+        model: String,
+        hint: String,
+    },
+}
+
+/// The model a session takes: the option, `AXIO_MODEL`, settings, the
+/// profile, then axio's default.
+fn model_spec(options: &Options, configured: Option<String>, profile: Option<String>) -> String {
+    options
+        .model
+        .clone()
+        .or_else(|| std::env::var("AXIO_MODEL").ok())
+        .or(configured)
+        .or(profile)
+        .unwrap_or_else(|| provider::DEFAULT_MODEL.into())
+}
+
+/// The model a new session here would take, from the user's settings alone
+/// (no project, which needs trust first). For deciding on setup before the
+/// workspace opens.
+pub fn configured_model(home: &Path, options: &Options) -> Model {
+    let config = settings::Settings::load(home, None).unwrap_or_default();
+    let name = options
+        .profile
+        .clone()
+        .or_else(|| std::env::var("AXIO_PROFILE").ok())
+        .or(config.profile.clone())
+        .unwrap_or_else(|| profile::DEFAULT.into());
+    let profile = profile::load(home, &name).ok().and_then(|p| p.model);
+    Model::parse(&model_spec(options, config.model, profile))
 }
 
 /// Builds the agent for `cwd`.
@@ -429,6 +468,20 @@ pub fn prepare(
     cwd: &Path,
     options: &Options,
     host: &mut dyn SetupHost,
+) -> Result<Opened, String> {
+    prepare_with_session(home, cwd, options, host, None)
+}
+
+pub(crate) fn prepare_with_session(
+    home: &Path,
+    cwd: &Path,
+    options: &Options,
+    host: &mut dyn SetupHost,
+    saved: Option<(
+        session::Session,
+        Vec<crate::message::Message>,
+        crate::changes::Log,
+    )>,
 ) -> Result<Opened, String> {
     let project = trusted_project(home, cwd, options, host)?;
     let config = settings::Settings::load(home, project.as_deref())?;
@@ -452,13 +505,13 @@ pub fn prepare(
         allowed: profile.plugins.clone(),
         imported,
     };
-    let spec = options
-        .model
-        .clone()
-        .or_else(|| std::env::var("AXIO_MODEL").ok())
-        .or(config.model)
-        .or(profile.model.clone())
-        .unwrap_or_else(|| provider::DEFAULT_MODEL.into());
+    let spec = model_spec(options, config.model.clone(), profile.model.clone());
+    if options.require_key
+        && options.inspect.is_none()
+        && let Some(hint) = crate::first_run::hint(&Model::parse(&spec).provider)
+    {
+        return Ok(Opened::NotSignedIn { model: spec, hint });
+    }
     let defer = options.interactive && options.inspect.is_none();
     let (library, system) = if defer {
         (skills::Library::default(), String::new())
@@ -514,6 +567,7 @@ pub fn prepare(
     });
     agent.rules_home = Some((home.to_path_buf(), root));
     let status_line = config.status_line.clone();
+    let theme = config.theme.clone();
     agent.fast_model = config.subagents.fast_model.clone();
 
     let sessions = session::dir_for(home, cwd);
@@ -523,16 +577,20 @@ pub fn prepare(
         Resume::Pick => Some(pick_session(&sessions, host)?),
         Resume::New => None,
     };
-    let source = if resume.is_some() {
+    let source = if resume.is_some() || saved.is_some() {
         "resume"
     } else {
         "startup"
     };
     let mut resumed = 0;
-    if let Some(path) = resume {
-        agent.messages = session::load(&path)?;
+    if let Some((file, messages, log)) = saved {
+        resumed = messages.len();
+        agent.messages = messages;
+        agent.changes = std::sync::Mutex::new(log);
+        agent.session = Some(file);
+    } else if let Some(path) = resume {
+        agent.resume(path)?;
         resumed = agent.messages.len();
-        agent.session = Some(session::Session::open(path)?);
     } else if !options.no_session {
         agent.session = Some(session::Session::create(&sessions, cwd)?);
     }
@@ -556,6 +614,7 @@ pub fn prepare(
         project,
         profile,
         status_line,
+        theme,
         servers: mcp::Config::default(),
         mcp_failed: Vec::new(),
         role_list: Vec::new(),

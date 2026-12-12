@@ -84,6 +84,7 @@ pub struct TextField {
     committed: Option<[Subscription; 3]>,
     label: SharedString,
     placeholder: SharedString,
+    search_shortcut: Option<&'static str>,
     max_chars: usize,
     scroll_x: Pixels,
     last: Option<Layout>,
@@ -120,11 +121,17 @@ impl TextField {
             committed: None,
             label: label.into(),
             placeholder: placeholder.into(),
+            search_shortcut: None,
             max_chars: MAX_CHARS,
             scroll_x: px(0.),
             last: None,
             _keys: keys,
         }
+    }
+
+    pub(crate) fn with_search_shortcut(mut self, shortcut: &'static str) -> Self {
+        self.search_shortcut = Some(shortcut);
+        self
     }
 
     /// Caps the length; typing and pasting past it is cut off.
@@ -568,8 +575,18 @@ impl EntityInputHandler for TextField {
     }
 }
 
+/// The search field's placeholder: muted at rest, and the body colour on
+/// the focused field's layer, where muted is too faint in the light theme.
+pub(crate) fn placeholder_color(theme: &Theme, focused: bool) -> Hsla {
+    if focused {
+        theme.colors.text
+    } else {
+        theme.colors.muted
+    }
+}
+
 impl Render for TextField {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Theme::get(cx).colors;
         let mut context = keys::key_context(Some("TextField"), cx);
         if self.marked.is_some() || self.just_committed() {
@@ -579,7 +596,12 @@ impl Render for TextField {
             .id(("text-field", cx.entity_id().as_u64() as usize))
             .key_context(context)
             .track_focus(&self.focus)
-            .role(Role::TextInput)
+            .role(if self.search_shortcut.is_some() {
+                Role::SearchInput
+            } else {
+                Role::TextInput
+            })
+            .when_some(self.search_shortcut, |el, keys| el.aria_keyshortcuts(keys))
             .aria_label(self.label.clone())
             .aria_value(self.text.clone())
             .aria_placeholder(self.placeholder.clone())
@@ -634,7 +656,10 @@ impl Render for TextField {
             .child(TextLine {
                 field: cx.entity(),
                 text: colors.text,
-                muted: colors.muted,
+                muted: placeholder_color(
+                    Theme::get(cx),
+                    self.search_shortcut.is_some() && self.focus.is_focused(window),
+                ),
                 accent: colors.accent,
             })
     }
