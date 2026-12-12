@@ -1,9 +1,12 @@
 mod auth;
 mod child;
 mod cli;
+mod doctor;
 mod export;
+mod handoff;
 mod oauth;
 mod plugin_cli;
+mod settings_cli;
 mod setup;
 mod stdin;
 #[cfg(not(feature = "tui"))]
@@ -12,9 +15,9 @@ mod update;
 
 // The core crate holds the harness; the binary keeps its old paths.
 pub use axio_core::{
-    acp, agent, authlog, background, chatgpt, compact, context, cost, crypto, hooks, import, mcp,
-    message, permissions, plan, plugins, print, private, profile, provider, roles, sandbox, search,
-    session, settings, skills, sse, subagent, toml_lite, tools, web, workspace,
+    acp, agent, authlog, background, chatgpt, compact, context, cost, crypto, first_run, hooks,
+    import, mcp, message, permissions, plan, plugins, print, private, profile, provider, roles,
+    sandbox, search, session, settings, skills, sse, subagent, toml_lite, tools, web, workspace,
 };
 
 use std::io::{self, BufRead, IsTerminal, Read};
@@ -30,11 +33,14 @@ Usage: axio [options] [prompt...]
        axio mcp add|remove|list|enable|disable|login|logout
        axio auth list | set <provider> [field] | remove <provider>
        axio profile [name]   (show or set the default profile)
+       axio settings [get <key> | set <key> <value> | list | path]
+       axio setup [step]   (the first-run questions again, or one of them)
        axio update [--check]   (install the latest release)
        axio completions <bash|zsh|fish|powershell>   (print shell completions)
+       axio doctor   (check this installation and its configuration)
        axio export [-s <session>] [-o <file>] [--full]   (a session as Markdown)
        axio sessions [--search <text>]   (this directory's saved sessions)
-       axio app   (open the desktop app; macOS, in development)
+       axio gui   (the desktop app; axio app is the same command)
        axio acp [--profile <name>] [--trust]   (serve the Agent Client Protocol)
        axio work [options] <task>   (one task with the smallest axio; see --help)
 
@@ -470,7 +476,7 @@ fn acp_main(flags: &[String]) -> Result<(), String> {
             preview: true,
             ..workspace::Options::default()
         };
-        match workspace::prepare(&preview_home, cwd, &options, &mut setup::Console)? {
+        match workspace::prepare(&preview_home, cwd, &options, &mut setup::Console::default())? {
             workspace::Opened::Ready(p) => Ok(p.agent),
             _ => Err("nothing to run".into()),
         }
@@ -494,7 +500,7 @@ fn acp_main(flags: &[String]) -> Result<(), String> {
             ..workspace::Options::default()
         };
         let workspace::Opened::Ready(p) =
-            workspace::prepare(&home, cwd, &options, &mut setup::Console)?
+            workspace::prepare(&home, cwd, &options, &mut setup::Console::default())?
         else {
             return Err("nothing to run".into());
         };
@@ -574,10 +580,15 @@ fn command_help(command: &str) -> Option<&'static str> {
         "completions" => {
             "Usage: axio completions <bash|zsh|fish|powershell>\n\nPrints a completion script generated from axio's command and flag table."
         }
-        "app" => "Usage: axio app\n\nOpens the desktop app (macOS, in development).",
+        "doctor" => doctor::USAGE,
+        "app" => "Usage: axio app\n\nOpens the desktop app. Same as `axio gui`.",
         #[cfg(feature = "gui")]
         "gui" => axio_gui::USAGE,
+        #[cfg(not(feature = "gui"))]
+        "gui" => "Usage: axio gui\n\nOpens the desktop app. Same as `axio app`.",
         "export" => export::USAGE,
+        "settings" => settings_cli::USAGE,
+        "setup" => SETUP_USAGE,
         "profile" => {
             "Usage: axio profile [name]\n\nShows the default profile, or sets it to <name>: minimal (min), standard,\nfull, or one in ~/.axio/agent/profiles/<name>.json."
         }
@@ -620,9 +631,22 @@ fn run() -> Result<ExitCode, String> {
         print!("{}", cli::completion(shell)?);
         return Ok(ExitCode::SUCCESS);
     }
+    if all.first().is_some_and(|a| a == "doctor") {
+        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+        return doctor::main(&all[1..], &context::home(), &cwd);
+    }
+    if all.first().is_some_and(|a| a == "setup") {
+        setup_main(&all[1..])?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    // Settings need no session, sign-in or network.
+    if all.first().is_some_and(|a| a == "settings") {
+        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+        return settings_cli::main(&all[1..], &context::home(), &cwd);
+    }
     if all.first().is_some_and(|a| a == "import") {
         let home = context::home();
-        let accepted = workspace::imports(&home, true, true, &mut setup::Console)?;
+        let accepted = workspace::imports(&home, true, true, &mut setup::Console::default())?;
         // Scanning is off until the user opts in; accepting something
         // turns it on so those items load and new ones are offered.
         if !accepted.is_empty() {
@@ -657,22 +681,10 @@ fn run() -> Result<ExitCode, String> {
     if all.first().is_some_and(|a| a == "update") {
         return update::main(&all[1..]);
     }
-    if all.first().is_some_and(|a| a == "app") {
-        open_app(std::env::consts::OS, |program, args| {
-            std::process::Command::new(program)
-                .args(args)
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-        })?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    // The GPUI app, in a build with the `gui` feature.
-    #[cfg(feature = "gui")]
-    if all.first().is_some_and(|a| a == "gui") {
-        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-        axio_gui::main(&all[1..], &context::home(), &cwd)?;
-        return Ok(ExitCode::SUCCESS);
+    // `ax app` is `ax gui`. With the gui feature the app runs in this
+    // process; without it, both hand off to axio-gui.
+    if all.first().is_some_and(|a| a == "app" || a == "gui") {
+        return gui_command(&all[1..]);
     }
     if all.first().is_some_and(|a| a == "export") {
         let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
@@ -710,7 +722,7 @@ fn run() -> Result<ExitCode, String> {
             .import_from_other_harnesses
             .is_some_and(|v| v == "ask");
         let imported = if importing {
-            workspace::imports(&home, false, false, &mut setup::Console)?
+            workspace::imports(&home, false, false, &mut setup::Console::default())?
         } else {
             Vec::new()
         };
@@ -728,6 +740,26 @@ fn run() -> Result<ExitCode, String> {
             || (action == "list" && rest == ["--project"]))
     {
         return mcp_config(action, rest);
+    }
+    // A word this binary does not know may be a piece's command. Flags and
+    // a bare start never get here, so the normal path does not open
+    // pieces.json. No file, or a file that is not the manifest, leaves the
+    // word as a prompt: the error below is the one axio already returns.
+    if let Some(command) = all.first().filter(|a| !a.starts_with('-'))
+        && command != "agents"
+        && command != "mcp"
+        && let Some(piece) = handoff::piece_for(command)
+    {
+        // Dispatch distinguishes run history from scheduling by the first word.
+        let args = if piece.name == "dispatch" && command == "runs" {
+            all.as_slice()
+        } else {
+            &all[1..]
+        };
+        return match piece.path {
+            Some(path) => handoff::run_at(&piece.name, &path, args),
+            None => handoff::run(&piece.name, args),
+        };
     }
     let mut args = if all.first().is_some_and(|a| a == "agents") {
         Args {
@@ -779,7 +811,36 @@ fn run() -> Result<ExitCode, String> {
         let parent = session::named(&home, Path::new(&id))?;
         args.session = Some(session::fork(&home, &parent, &cwd)?);
     }
-    let opened = workspace::prepare(&home, &cwd, &args.options(interactive), &mut setup::Console)?;
+    // Only a terminal that a person can answer asks anything about signing
+    // in; anything else stops with one line naming `ax setup`, before a
+    // session is picked or started.
+    let can_ask =
+        io::stdin().is_terminal() && io::stdout().is_terminal() && std::env::var_os("CI").is_none();
+    let mut options = args.options(interactive);
+    options.require_key = !(interactive && can_ask);
+    // Setup runs before the workspace opens, so its answers build the
+    // session. Once it has finished this costs one stat.
+    #[cfg(feature = "tui")]
+    let mut terminal = None;
+    #[cfg(feature = "tui")]
+    if interactive && can_ask {
+        let usable = || {
+            !axio_core::auth::missing_key(&workspace::configured_model(&home, &options).provider)
+        };
+        if first_run::needed(&home, usable) {
+            terminal = Some(axio_tui::first_run(&home, &cwd, usable())?);
+        }
+    }
+    #[cfg(feature = "tui")]
+    let mut keys = terminal
+        .as_mut()
+        .map(|t: &mut axio_tui::Terminal| move |q: &str| t.ask(q));
+    let mut console = setup::Console::default();
+    #[cfg(feature = "tui")]
+    if let Some(keys) = keys.as_mut() {
+        console.keys = Some(keys);
+    }
+    let opened = workspace::prepare(&home, &cwd, &options, &mut console)?;
     let mut prepared = match opened {
         workspace::Opened::Ready(p) => *p,
         workspace::Opened::Mcp(servers) => {
@@ -789,6 +850,13 @@ fn run() -> Result<ExitCode, String> {
         workspace::Opened::Roles(roles) => {
             list_roles(&roles);
             return Ok(ExitCode::SUCCESS);
+        }
+        workspace::Opened::NotSignedIn { model, hint } => {
+            if args.format == print::Format::Text {
+                return Err(hint);
+            }
+            print::stopped(&model, &hint, &mut io::stdout().lock());
+            return Ok(ExitCode::FAILURE);
         }
     };
 
@@ -800,6 +868,7 @@ fn run() -> Result<ExitCode, String> {
             cwd,
             prompt,
             prepared,
+            terminal,
         })?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -846,14 +915,55 @@ fn run() -> Result<ExitCode, String> {
         });
     }
     #[cfg(feature = "tui")]
-    axio_tui::text(agent, prepared.source, &cwd, expand)?;
+    axio_tui::text(
+        agent,
+        prepared.source,
+        &cwd,
+        prepared.theme.as_deref(),
+        expand,
+    )?;
     #[cfg(not(feature = "tui"))]
     text_print::run(agent, prepared.source, &cwd, expand)?;
     Ok(ExitCode::SUCCESS)
 }
 
-/// `axio app`: opens the desktop app, which is a Mac app so far. `run`
-/// starts a program and says whether it succeeded.
+const SETUP_USAGE: &str = "Usage: axio setup [step]
+
+Asks the first-run questions again, with the current answers as defaults:
+sign-in, model, import, profile, theme and pieces. Each is skippable with
+Esc and saved as it is answered. With a step, asks only that one.
+It needs a terminal; `axio settings set` and `axio auth set` script the
+same answers.";
+
+/// `axio setup [step]`: the first-run questions at a terminal.
+fn setup_main(args: &[String]) -> Result<(), String> {
+    let steps = match args {
+        [] => first_run::Step::ALL.to_vec(),
+        [step] => vec![first_run::Step::parse(step)?],
+        _ => return Err(SETUP_USAGE.into()),
+    };
+    if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+        return Err(
+            "ax setup asks at a terminal; `axio settings set` and `axio auth set` script it".into(),
+        );
+    }
+    let home = context::home();
+    oauth::set_home(&home);
+    let _ = private::dir(&home);
+    private::set_logs(home.join("logs"));
+    authlog::set_launch("tui");
+    #[cfg(feature = "tui")]
+    {
+        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+        axio_tui::setup(&home, &cwd, &steps)
+    }
+    #[cfg(not(feature = "tui"))]
+    {
+        let _ = steps;
+        Err(MISSING_TUI.into())
+    }
+}
+
 /// `axio work`: one task, then its result on stdout (`--json`: one JSON
 /// object) and how it ended on stderr.
 fn work_main(args: &[String]) -> Result<ExitCode, String> {
@@ -874,14 +984,19 @@ fn work_main(args: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::from(code))
 }
 
-fn open_app(os: &str, run: impl FnOnce(&str, &[&str]) -> bool) -> Result<(), String> {
-    if os != "macos" {
-        return Err("the desktop app is in development and runs on macOS only so far".into());
+/// `ax gui` and `ax app`. In a `gui` build this is the GPUI app in this
+/// process. Otherwise it is the `axio-gui` piece.
+fn gui_command(args: &[String]) -> Result<ExitCode, String> {
+    #[cfg(feature = "gui")]
+    {
+        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+        axio_gui::main(args, &context::home(), &cwd)?;
+        Ok(ExitCode::SUCCESS)
     }
-    if run("open", &["-b", "me.umbra.axio"]) {
-        return Ok(());
+    #[cfg(not(feature = "gui"))]
+    {
+        handoff::run("gui", args)
     }
-    Err("the desktop app is not installed. It is in development and has no download yet: https://axio.sh/products/agent#app".into())
 }
 
 #[cfg(test)]
@@ -910,31 +1025,6 @@ mod tests {
             version_line("0.13.1", Some(("0.13.1-pr.175+ff5c632", "#175", built))),
             "axio 0.13.1-pr.175+ff5c632 (#175, built 2026-12-11T04:05:06Z)"
         );
-    }
-
-    #[test]
-    fn app_opens_the_desktop_app_by_its_identifier() {
-        let mut seen = Vec::new();
-        let opened = open_app("macos", |program, args| {
-            seen.push((program.to_string(), args.join(" ")));
-            true
-        });
-        assert_eq!(opened, Ok(()));
-        assert_eq!(seen, [("open".to_string(), "-b me.umbra.axio".to_string())]);
-        // Not installed: `open` fails, and the message says where it stands.
-        let missing = open_app("macos", |_, _| false).unwrap_err();
-        assert!(
-            missing.contains("not installed") && missing.contains("https://axio.sh"),
-            "{missing}"
-        );
-        // Anywhere else nothing is run.
-        let mut ran = false;
-        let other = open_app("linux", |_, _| {
-            ran = true;
-            true
-        })
-        .unwrap_err();
-        assert!(!ran && other.contains("macOS"), "{other}");
     }
 
     #[test]
