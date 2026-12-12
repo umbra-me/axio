@@ -154,6 +154,58 @@ impl Settings {
     }
 }
 
+/// What `axio doctor` says about one settings file: `ok`, `warn` or `fail`,
+/// and why. Whatever [`Settings::load`] refuses fails; keys it ignores warn.
+pub fn examine(path: &Path) -> (&'static str, String) {
+    if let Err(e) = Settings::read(path) {
+        return ("fail", e);
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return ("ok", "not present; defaults apply".into());
+    };
+    let Ok(serde_json::Value::Object(doc)) = serde_json::from_str(&text) else {
+        return ("fail", "must be a JSON object".into());
+    };
+    // `hooks` belongs to hooks.rs; `permissions` alone has no
+    // deny_unknown_fields, so its extra keys are ignored rather than refused.
+    let mut unknown: Vec<String> = doc
+        .keys()
+        .filter(|k| {
+            ![
+                "model",
+                "effort",
+                "profile",
+                "importFromOtherHarnesses",
+                "sandboxNetwork",
+                "compactModel",
+                "fastMode",
+                "statusLine",
+                "permissions",
+                "subagents",
+                "hooks",
+            ]
+            .contains(&k.as_str())
+        })
+        .cloned()
+        .collect();
+    if let Some(permissions) = doc.get("permissions").and_then(|p| p.as_object()) {
+        unknown.extend(
+            permissions
+                .keys()
+                .filter(|k| !["defaultMode", "allow", "deny"].contains(&k.as_str()))
+                .map(|k| format!("permissions.{k}")),
+        );
+    }
+    if unknown.is_empty() {
+        ("ok", "parses; no unknown keys".into())
+    } else {
+        (
+            "warn",
+            format!("ignores {}; check the spelling", unknown.join(", ")),
+        )
+    }
+}
+
 /// Sets one key in `home/settings.json`, keeping the others.
 pub fn set(home: &Path, key: &str, value: serde_json::Value) -> Result<(), String> {
     let path = home.join("settings.json");

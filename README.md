@@ -39,6 +39,7 @@ axio --name "parser bug"  # name the session you are starting
 axio sessions --search parser
 axio export -o session.md # the last session here as Markdown, to read or pass on
 axio update               # install the latest release (--check only looks)
+axio doctor               # check the install and local configuration
 axio gui                  # the desktop app; axio app is the same command (see Pieces)
 ```
 
