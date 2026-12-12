@@ -18,8 +18,17 @@ pump(1)
 send(b'/ef'); menu = out.decode(errors='replace')
 send(b'\r'); picker = out.decode(errors='replace')
 send(b'\x1b[D\t'); effort = out.decode(errors='replace')
-send(b'/model\r', 2.5); listing = out.decode(errors='replace')
-send(b'y\r'); model = out.decode(errors='replace')
+
+def send_until(keys, marker):
+    start = len(out)
+    send(keys, 0)
+    end = time.monotonic() + 5
+    while marker not in out[start:] and time.monotonic() < end:
+        pump(0.05)
+    return out[start:].decode(errors='replace')
+
+listing = send_until(b'/model\r', b'Tab providers')
+model = send_until(b'y\r', b'model: stub/y')
 send(b'\x04', 0.5)
 checks = [
     ('slash menu lists /effort as you type', '/effort' in menu and 'pick or set reasoning effort' in menu),

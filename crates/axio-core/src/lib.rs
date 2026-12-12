@@ -22,6 +22,9 @@ pub mod auth;
 pub mod authlog;
 /// Background commands that outlive the call that started them.
 pub mod background;
+/// Per-call records of the files Write and Edit changed, the session lines
+/// that keep them, and the one checked write that puts a file back.
+pub mod changes;
 /// Sign in with ChatGPT: the token, its refresh and the model list.
 pub mod chatgpt;
 /// A sub-agent's process: the task spec it reads, the agent it runs and the
@@ -39,8 +42,13 @@ pub mod crypto;
 /// A saved session as Markdown. The `axio export` command — argument parsing
 /// and where the text goes — is the binary's.
 pub mod export;
+/// First run: whether anything is signed in, the setup questions and which
+/// are answered on disk.
+pub mod first_run;
 /// Blocking adapter callbacks for turn events and questions.
 pub mod front_end;
+/// Branch, recent commits and a dirty count for the system prompt.
+pub(crate) mod git;
 /// Hooks: commands run at fixed points, in the wire format other harnesses share.
 pub mod hooks;
 /// Offers from other harnesses: hooks, plugins, MCP servers and skills.
@@ -48,6 +56,9 @@ pub mod import;
 /// The MCP stdio client: `mcp__<server>__<tool>` tools from configured
 /// servers, over a process's stdin and stdout.
 pub mod mcp;
+/// Private, reviewable local memory for suite pieces that opt in.
+#[cfg(feature = "memory")]
+pub mod memory;
 /// The messages of a conversation, and the blocks they are made of.
 pub mod message;
 /// OAuth sign-in for remote MCP servers, and opening the user's browser for

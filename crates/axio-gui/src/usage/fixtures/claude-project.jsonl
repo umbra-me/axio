@@ -1,0 +1,6 @@
+{"type":"assistant","timestamp":"2026-11-01T05:30:00.125Z","cwd":"/fixture/library","message":{"id":"msg_fixture_shared","model":"claude-fixture","usage":{"input_tokens":13,"output_tokens":2,"cache_read_input_tokens":80,"cache_creation_input_tokens":30}}}
+{"type":"user","message":{"role":"user","content":"Synthetic prompt"}}
+{"type":"assistant","timestamp":"2026-11-01T05:30:00.250Z","cwd":"/fixture/library","message":{"id":"msg_fixture_shared","model":"claude-fixture","usage":{"input_tokens":13,"output_tokens":7,"cache_read_input_tokens":80,"cache_creation_input_tokens":30}},"costUSD":0.025}
+{"type":"assistant","timestamp":"2026-11-01T06:30:00.125Z","cwd":"/fixture/library","message":{"id":"msg_fixture_other","model":"claude-fixture","usage":{"input_tokens":3,"output_tokens":1}}}
+{"type":"assistant","timestamp":"not-a-date","message":{"id":"msg_fixture_bad","model":"claude-fixture","usage":{"input_tokens":1,"output_tokens":2}}}
+{"type":"assistant","message":

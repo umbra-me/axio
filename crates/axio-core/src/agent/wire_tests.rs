@@ -150,7 +150,7 @@ fn fixture(model: &str) -> Agent {
 /// A turn, the compaction and the turn after it.
 fn run(a: &mut Agent) {
     a.prompt("next", &mut Quiet).unwrap();
-    assert!(a.compact("manual", &mut Quiet).unwrap());
+    assert!(a.compact("manual", "", &mut Quiet).unwrap());
     a.prompt("after", &mut Quiet).unwrap();
 }
 

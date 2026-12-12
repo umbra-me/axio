@@ -12,6 +12,7 @@ publish = false
 # GPUI unifies this serde_json feature into the core. Keep the established
 # order at wire and file boundaries when serde's maps preserve insertion order.
 ordered-json = ["serde_json/preserve_order"]
+memory = []
 
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }

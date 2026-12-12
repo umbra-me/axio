@@ -44,13 +44,21 @@ pub struct Options {
     pub trust: bool,
     pub no_project_config: bool,
     pub no_import: bool,
+    /// Add git state to the system prompt for this run (`--git-context`).
+    pub git_context: bool,
     /// Before `AXIO_PROFILE`; the host puts a program-name profile here.
     pub profile: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub ultra: bool,
     pub permission_mode: Option<String>,
+    /// Replaces the base system prompt: text, or `@file`.
+    pub system_prompt: Option<String>,
+    /// Added to the system prompt: text, or `@file`.
+    pub append_system_prompt: Option<String>,
     pub resume: Resume,
+    /// A display name for the session this run opens.
+    pub name: Option<String>,
     pub no_session: bool,
     /// Only what a new session would offer: no session file, MCP servers
     /// or sandbox.
@@ -58,6 +66,10 @@ pub struct Options {
     /// MCP servers a client adds, in `mcp.json` form.
     pub client_mcp: Option<Value>,
     pub inspect: Option<Inspect>,
+    /// Nothing can sign in later in this run (`-p`, a pipe, `CI`): stop
+    /// with [`Opened::NotSignedIn`] once the model is known, before a
+    /// session is picked, created or started.
+    pub require_key: bool,
 }
 
 /// Something startup could not use, or chose not to.
@@ -146,6 +158,16 @@ fn trusted_project(
         host.notice(Notice::Untrusted);
     }
     Ok(trusted.then_some(root))
+}
+
+/// `git status` runs only for a project the user has trusted, or with
+/// `--trust` for this run. Reading `.git` does not.
+fn git_status_allowed(home: &Path, cwd: &Path, options: &Options) -> bool {
+    if options.trust {
+        return true;
+    }
+    let root = settings::project_root(cwd);
+    settings::Trust::load(home).decision(&root) == settings::Decision::Trusted
 }
 
 /// Where configuration comes from: `~/.axio/agent`, then a trusted project,
@@ -382,6 +404,9 @@ pub struct Prepared {
     pub project: Option<PathBuf>,
     pub profile: profile::Profile,
     pub status_line: settings::StatusLine,
+    /// The `theme` setting, for the terminal's code blocks.
+    pub theme: Option<String>,
+    pub notify: settings::Notify,
     pub servers: mcp::Config,
     pub mcp_failed: Vec<String>,
     pub role_list: Vec<roles::Role>,
@@ -398,6 +423,39 @@ pub enum Opened {
     /// The configured MCP servers, none started.
     Mcp(mcp::Config),
     Roles(Vec<roles::Role>),
+    /// [`Options::require_key`] and the model's provider has no key: the
+    /// model and the line naming what to run.
+    NotSignedIn {
+        model: String,
+        hint: String,
+    },
+}
+
+/// The model a session takes: the option, `AXIO_MODEL`, settings, the
+/// profile, then axio's default.
+fn model_spec(options: &Options, configured: Option<String>, profile: Option<String>) -> String {
+    options
+        .model
+        .clone()
+        .or_else(|| std::env::var("AXIO_MODEL").ok())
+        .or(configured)
+        .or(profile)
+        .unwrap_or_else(|| provider::DEFAULT_MODEL.into())
+}
+
+/// The model a new session here would take, from the user's settings alone
+/// (no project, which needs trust first). For deciding on setup before the
+/// workspace opens.
+pub fn configured_model(home: &Path, options: &Options) -> Model {
+    let config = settings::Settings::load(home, None).unwrap_or_default();
+    let name = options
+        .profile
+        .clone()
+        .or_else(|| std::env::var("AXIO_PROFILE").ok())
+        .or(config.profile.clone())
+        .unwrap_or_else(|| profile::DEFAULT.into());
+    let profile = profile::load(home, &name).ok().and_then(|p| p.model);
+    Model::parse(&model_spec(options, config.model, profile))
 }
 
 /// Builds the agent for `cwd`.
@@ -406,6 +464,20 @@ pub fn prepare(
     cwd: &Path,
     options: &Options,
     host: &mut dyn SetupHost,
+) -> Result<Opened, String> {
+    prepare_with_session(home, cwd, options, host, None)
+}
+
+pub(crate) fn prepare_with_session(
+    home: &Path,
+    cwd: &Path,
+    options: &Options,
+    host: &mut dyn SetupHost,
+    saved: Option<(
+        session::Session,
+        Vec<crate::message::Message>,
+        crate::changes::Log,
+    )>,
 ) -> Result<Opened, String> {
     let project = trusted_project(home, cwd, options, host)?;
     let config = settings::Settings::load(home, project.as_deref())?;
@@ -433,18 +505,36 @@ pub fn prepare(
     for shadowed in &library.shadowed {
         host.notice(Notice::Duplicate(shadowed));
     }
-    let spec = options
-        .model
-        .clone()
-        .or_else(|| std::env::var("AXIO_MODEL").ok())
-        .or(config.model)
-        .or(profile.model.clone())
-        .unwrap_or_else(|| provider::DEFAULT_MODEL.into());
+    let spec = model_spec(options, config.model.clone(), profile.model.clone());
+    if options.require_key
+        && options.inspect.is_none()
+        && let Some(hint) = crate::first_run::hint(&Model::parse(&spec).provider)
+    {
+        return Ok(Opened::NotSignedIn { model: spec, hint });
+    }
+    // A listing builds no prompt, so it needs no prompt file.
+    let text = |flag: &Option<String>, setting: Option<String>| {
+        flag.clone()
+            .or(setting)
+            .filter(|_| options.inspect.is_none())
+            .map(|v| context::prompt_text(&v, cwd))
+            .transpose()
+    };
+    let base = text(&options.system_prompt, config.system_prompt)?;
+    let append = text(&options.append_system_prompt, config.append_system_prompt)?;
     let mut agent = Agent::new(
         Model::parse(&spec),
         cwd.to_path_buf(),
-        context::system_prompt(cwd, library.prompt_section().as_deref()),
+        context::system_prompt(
+            cwd,
+            library.prompt_section().as_deref(),
+            base.as_deref(),
+            append.as_deref(),
+        ),
     );
+    if options.git_context || config.git_context == Some(true) {
+        agent.git_context = Some((git_status_allowed(home, cwd, options), agent.system.len()));
+    }
     agent.effort = options
         .effort
         .clone()
@@ -493,6 +583,7 @@ pub fn prepare(
     });
     agent.rules_home = Some((home.to_path_buf(), root));
     let status_line = config.status_line.clone();
+    let theme = config.theme.clone();
     agent.fast_model = config.subagents.fast_model.clone();
 
     let sessions = session::dir_for(home, cwd);
@@ -502,18 +593,28 @@ pub fn prepare(
         Resume::Pick => Some(pick_session(&sessions, host)?),
         Resume::New => None,
     };
-    let source = if resume.is_some() {
+    let source = if resume.is_some() || saved.is_some() {
         "resume"
     } else {
         "startup"
     };
     let mut resumed = 0;
-    if let Some(path) = resume {
-        agent.messages = session::load(&path)?;
+    if let Some((file, messages, log)) = saved {
+        resumed = messages.len();
+        agent.messages = messages;
+        agent.changes = std::sync::Mutex::new(log);
+        agent.session = Some(file);
+    } else if let Some(path) = resume {
+        agent.resume(path)?;
         resumed = agent.messages.len();
-        agent.session = Some(session::Session::open(path)?);
     } else if !options.no_session {
         agent.session = Some(session::Session::create(&sessions, cwd)?);
+    }
+    if let Some(name) = &options.name {
+        let Some(session) = agent.session.as_mut() else {
+            return Err("--name needs a saved session; leave off --no-session".into());
+        };
+        session.set_title(name)?;
     }
     agent.hooks = sources.hooks(cwd)?;
     for skipped in &agent.hooks.skipped {
@@ -599,6 +700,8 @@ pub fn prepare(
         project,
         profile,
         status_line,
+        theme,
+        notify: config.notify.unwrap_or_default(),
         servers,
         mcp_failed,
         role_list,
@@ -609,7 +712,7 @@ pub fn prepare(
 
 /// This directory's recent sessions, and the one the host picks.
 fn pick_session(dir: &Path, host: &mut dyn SetupHost) -> Result<PathBuf, String> {
-    let recent = session::recent(dir, 10);
+    let recent = session::list_recent(dir, 10, true);
     if recent.is_empty() {
         return Err("no saved sessions in this directory".into());
     }
@@ -777,6 +880,77 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_trusted_workspace_does_not_spawn_git() {
+        let d = Dir::new("git-startup");
+        d.write("project/.git/HEAD", "ref: refs/heads/main\n");
+        std::fs::create_dir_all(d.0.join("home")).unwrap();
+        context::reset_git_spawns();
+        let Opened::Ready(mut ready) = prepare(
+            &d.0.join("home"),
+            &d.0.join("project"),
+            &Options {
+                trust: true,
+                git_context: true,
+                no_session: true,
+                model: Some("stub/test".into()),
+                ..Options::default()
+            },
+            &mut Script::default(),
+        )
+        .unwrap() else {
+            panic!("expected an agent");
+        };
+        assert_eq!(
+            context::git_spawns(),
+            0,
+            "git must wait for the first prompt"
+        );
+
+        struct Quiet;
+        impl crate::front_end::FrontEnd for Quiet {
+            fn event(&mut self, _: crate::front_end::Event<'_>) {}
+        }
+        ready.agent.set_complete(|request, _| {
+            assert_eq!(request.system.matches("\n\nGit: main").count(), 1);
+            Ok(provider::Reply {
+                content: Vec::new(),
+                stop: provider::Stop::EndTurn,
+                usage: provider::Usage::default(),
+            })
+        });
+        ready.agent.prompt("first", &mut Quiet).unwrap();
+        ready.agent.prompt("second", &mut Quiet).unwrap();
+        assert_eq!(context::git_spawns(), 1, "snapshot Git once per agent");
+    }
+
+    #[test]
+    fn git_status_runs_only_when_the_project_is_trusted() {
+        let root = std::env::temp_dir().join(format!("axio-git-trust-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (home, project) = (root.join("home"), root.join("project"));
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        assert!(
+            !git_status_allowed(&home, &project, &Options::default()),
+            "an untrusted project does not run git"
+        );
+        assert!(git_status_allowed(
+            &home,
+            &project,
+            &Options {
+                trust: true,
+                ..Options::default()
+            }
+        ));
+        let mut trust = settings::Trust::load(&home);
+        trust
+            .record(&home, &settings::project_root(&project), true)
+            .unwrap();
+        assert!(git_status_allowed(&home, &project, &Options::default()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn only_an_interactive_host_is_asked_to_trust_and_its_answer_is_kept() {
         let d = Dir::new("trust-ask");
         let (home, project) = (d.0.join("home"), d.0.join("project"));
@@ -846,6 +1020,90 @@ mod tests {
         );
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(!mark.exists(), "no MCP server started");
+    }
+
+    fn system_of(home: &Path, cwd: &Path, options: &Options) -> Result<String, String> {
+        match prepare(home, cwd, options, &mut Script::default())? {
+            Opened::Ready(p) => Ok(p.agent.system),
+            _ => Err("no agent".into()),
+        }
+    }
+
+    #[test]
+    fn a_settings_prompt_file_is_read_beside_its_settings() {
+        let d = Dir::new("prompt-files");
+        let (home, work) = (d.0.join("home"), d.0.join("work"));
+        std::fs::create_dir_all(work.join(".git")).unwrap();
+        std::fs::create_dir_all(work.join("sub")).unwrap();
+        d.write(
+            "home/settings.json",
+            r#"{"appendSystemPrompt": "@extra.md"}"#,
+        );
+        d.write("home/extra.md", "From the user's settings.");
+        d.write("work/extra.md", "From the checkout.");
+        d.write("work/sub/extra.md", "From the folder.");
+        d.write("work/sub/role.md", "From the folder.");
+        d.write(
+            "work/.axio/settings.json",
+            r#"{"systemPrompt": "@role.md"}"#,
+        );
+        d.write("work/role.md", "From the project.");
+        let options = Options {
+            no_session: true,
+            profile: Some("minimal".into()),
+            ..Options::default()
+        };
+        let sub = work.join("sub");
+        // Untrusted: the project's setting is left out, and the user's
+        // relative file is read from the settings folder, not the checkout.
+        let untrusted = system_of(&home, &sub, &options).unwrap();
+        assert!(
+            untrusted.contains("From the user's settings."),
+            "{untrusted}"
+        );
+        assert!(!untrusted.contains("From the checkout."), "{untrusted}");
+        assert!(!untrusted.contains("From the folder."), "{untrusted}");
+        assert!(
+            untrusted.starts_with("You are a coding agent"),
+            "{untrusted}"
+        );
+        let ignored = Options {
+            no_project_config: true,
+            ..options.clone()
+        };
+        assert_eq!(system_of(&home, &sub, &ignored).unwrap(), untrusted);
+        // Trusted: the project's file is read from the project root.
+        let trusted = Options {
+            trust: true,
+            ..options.clone()
+        };
+        let system = system_of(&home, &sub, &trusted).unwrap();
+        assert!(system.starts_with("From the project."), "{system}");
+        assert!(system.contains("From the user's settings."), "{system}");
+        // A flag stays relative to the working directory.
+        let flag = Options {
+            system_prompt: Some("@role.md".into()),
+            ..options
+        };
+        let system = system_of(&home, &sub, &flag).unwrap();
+        assert!(system.starts_with("From the folder."), "{system}");
+    }
+
+    #[test]
+    fn a_listing_needs_no_prompt_file() {
+        let d = Dir::new("listing-prompt");
+        let (home, work) = (d.0.join("home"), d.0.join("work"));
+        std::fs::create_dir_all(work.join(".git")).unwrap();
+        d.write("home/settings.json", r#"{"systemPrompt": "@missing.md"}"#);
+        for inspect in [Inspect::Mcp, Inspect::Roles] {
+            let options = Options {
+                no_session: true,
+                append_system_prompt: Some("@gone.md".into()),
+                inspect: Some(inspect),
+                ..Options::default()
+            };
+            assert!(prepare(&home, &work, &options, &mut Script::default()).is_ok());
+        }
     }
 
     #[test]

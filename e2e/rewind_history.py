@@ -76,7 +76,10 @@ pump(2)
 line(b'make a file\r', 2)
 wrote = os.path.exists(note)
 line(b'second message\r', 3)
-picker = step([b'\x1b', b'\x1b'], 1, gap=0.1, until='Rewind to before')
+# Adjacent raw Esc bytes can be consumed as one key. Wait for the
+# first key's editor redraw before sending the second.
+step([b'\x1b'], 3, gap=0, until='› ')
+picker = step([b'\x1b'], 3, gap=0, until='Rewind to before')
 actions = step([b'\x1b[B', b'\r'], 1)
 rewound = step([b'\x1b[B', b'\r'], 1)
 removed = not os.path.exists(note)

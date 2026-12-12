@@ -1,0 +1,2 @@
+{"timestamp":"2026-11-01T00:00:01Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"limit_id":"codex","primary":{"used_percent":35,"window_minutes":300,"resets_at":1793509200},"secondary":null}}}
+{"timestamp":"2026-11-01T00:00:03Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"limit_id":"fixture-other-bucket","primary":{"used_percent":95,"window_minutes":60,"resets_at":1793509200}}}}

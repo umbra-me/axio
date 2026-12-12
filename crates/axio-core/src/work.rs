@@ -368,11 +368,21 @@ pub fn run(o: &Options, home: &Path, cwd: PathBuf) -> (Value, u8) {
         return refused_before_start(e, &tools, started);
     }
     let settings = crate::settings::Settings::load(home, None).unwrap_or_default();
+    let chosen = model(o.model.as_deref(), &settings);
+    // A worker never asks: one line naming what to run instead.
+    if let Some(hint) = crate::first_run::hint(&Model::parse(&chosen).provider) {
+        let report = json!({
+            "answer": "", "stopped": "error", "error": hint, "turns": 0,
+            "model": chosen, "tools": tools,
+            "seconds": started.elapsed().as_secs_f64(),
+        });
+        return (report, 1);
+    }
     let spec = Spec {
         task: o.task.clone(),
         tools,
         cwd: Some(cwd.clone()),
-        model: Some(model(o.model.as_deref(), &settings)),
+        model: Some(chosen),
         effort: o.effort.clone(),
         context: if o.rules { Sees::Rules } else { Sees::Brief },
         max_turns: Some(o.max_turns),

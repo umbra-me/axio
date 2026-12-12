@@ -26,6 +26,8 @@
     ],
     [
       {"choices": [{"index": 0, "delta": {"content": "**Field notes updated.**\n"}}]},
+      {"choices": [{"index": 0, "delta": {"content": "```rust\nlet code = 7; // fr"}}]},
+      {"choices": [{"index": 0, "delta": {"content": "om \"check\"\n```\n"}}]},
       {"choices": [{"index": 0, "delta": {"content": "The check exited with code 7.\n"}}]},
       {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 260, "completion_tokens": 12}}
     ]

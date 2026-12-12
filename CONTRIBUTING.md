@@ -42,8 +42,13 @@ cargo build --release --locked && sh e2e/all.sh target/release/axio
 [`e2e/README.md`](e2e/README.md) says what each check covers, and
 `sh e2e/linux.sh` repeats everything on Linux in a disposable container.
 
-On a pull request, CI runs Linux and Windows for every change to code, and
-macOS unless every changed file is one that cannot behave differently
+For code changes on a draft, CI runs the Linux check and dependency audit
+on the same runner. Marking the PR ready runs the full checks. The
+`full-ci` and `ci:macos` labels also request the full matrix on each
+push while present.
+
+Full checks run the audit separately, Linux and Windows for every code
+change, and macOS unless every changed file is one that cannot behave differently
 there (text, docs, the other workflows, the consistency checks, the
 Linux-only benchmark): [`scripts/ci-scope.sh`](scripts/ci-scope.sh) holds
 the list, and CI runs the base branch's copy of it. Add the `ci:macos` label
