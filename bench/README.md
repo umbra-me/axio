@@ -278,16 +278,17 @@ down:
 
 ### In CI
 
-`.github/workflows/bench.yml` runs on pull requests (except docs-only
-changes), on main, nightly, and by hand. On Ubuntu it compares the checked-out
-commit with its first parent. A manual run can choose an origin branch and
-a round count. The default is ten runtime rounds and four warm release
+`.github/workflows/bench.yml` runs on pull requests and main pushes
+except for docs-only changes. It also runs nightly and by hand. On Ubuntu
+it compares the checked-out commit with its first parent. A manual run
+can choose an origin branch and a round count. The default is ten runtime rounds and four warm release
 rebuilds per tree. The initial clean release build is reported on main and
 nightly, and when a change touches a Cargo manifest, lockfile or Rust
 toolchain file. A normal PR job is estimated at **11–14 minutes**, with a
 20-minute timeout for runner variation. Each tree starts with its own
 empty target and reuses it for the warm edits. A newer push cancels the
-older PR run.
+older PR run. On main the running comparison finishes and only the latest
+pending push waits for a runner. Manual and nightly runs stay independent.
 
 It runs on Linux only. Windows has no pty for the terminal and memory
 measures, and Linux runs every measure; a macOS job would repeat the same

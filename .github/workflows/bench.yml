@@ -20,6 +20,14 @@ on:
       - ".github/pull_request_template.md"
   push:
     branches: [main]
+    paths-ignore:
+      - "*.md"
+      - "docs/**"
+      - "cliff.toml"
+      - "LICENSE*"
+      - "NOTICE*"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".github/pull_request_template.md"
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
@@ -35,7 +43,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: bench-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  # Finish a running main comparison and keep just the newest pending push.
+  # Scheduled and manual samples each need their own run.
+  group: bench-${{ (github.event_name == 'pull_request' || github.event_name == 'push') && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
