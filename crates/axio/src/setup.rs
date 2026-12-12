@@ -34,25 +34,7 @@ impl Console<'_> {
 
 impl SetupHost for Console<'_> {
     fn notice(&mut self, notice: Notice<'_>) {
-        match notice {
-            Notice::Untrusted => eprintln!(
-                "axio: ignoring this project's configuration (not trusted; run with --trust to allow it)"
-            ),
-            Notice::Duplicate(what) => eprintln!("axio: ignored duplicate {what}"),
-            Notice::InvalidRule(rule) => eprintln!("axio: ignored the permission rule {rule:?}"),
-            Notice::DeprecatedSetting(key) => eprintln!("axio: {key} is deprecated and ignored"),
-            Notice::SkippedHook(why) => eprintln!("axio: skipped hook: {why}"),
-            Notice::SkippedMcp(why) => eprintln!("axio: skipped MCP server: {why}"),
-            Notice::McpFailed(why) => eprintln!(
-                "axio: MCP server failed to start: {}",
-                axio_core::text::clean(why)
-            ),
-            Notice::McpPending(line) => eprintln!("axio: {line}"),
-            Notice::SkippedRole(why) => eprintln!("axio: skipped role file {why}"),
-            Notice::ImportLater => {
-                eprintln!("asking again next time; `axio import` reviews this any time")
-            }
-        }
+        eprintln!("{}", axio_core::workspace::notice_line(notice));
     }
 
     fn trust_project(&mut self, root: &Path, files: &[PathBuf]) -> Result<bool, String> {
