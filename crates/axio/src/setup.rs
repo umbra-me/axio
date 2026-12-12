@@ -9,20 +9,30 @@ use std::path::{Path, PathBuf};
 
 /// The terminal's stderr and stdin. Commands that cannot ask (`-p`, `axio
 /// acp`) use it too; startup then asks only for `-r`'s pick.
-pub struct Console;
-
-/// Shows `question` and reads one answer line.
-fn ask(question: &str) -> Result<String, String> {
-    eprint!("{question}");
-    let _ = io::stderr().flush();
-    let mut answer = String::new();
-    io::stdin()
-        .read_line(&mut answer)
-        .map_err(|e| e.to_string())?;
-    Ok(answer)
+#[derive(Default)]
+pub struct Console<'a> {
+    /// Reads answers instead of stdin: after setup at the terminal, its key
+    /// reader owns stdin.
+    pub keys: Option<&'a mut dyn FnMut(&str) -> String>,
 }
 
-impl SetupHost for Console {
+impl Console<'_> {
+    /// Shows `question` and reads one answer line.
+    fn ask(&mut self, question: &str) -> Result<String, String> {
+        if let Some(keys) = self.keys.as_mut() {
+            return Ok(keys(question));
+        }
+        eprint!("{question}");
+        let _ = io::stderr().flush();
+        let mut answer = String::new();
+        io::stdin()
+            .read_line(&mut answer)
+            .map_err(|e| e.to_string())?;
+        Ok(answer)
+    }
+}
+
+impl SetupHost for Console<'_> {
     fn notice(&mut self, notice: Notice<'_>) {
         match notice {
             Notice::Untrusted => eprintln!(
@@ -49,7 +59,7 @@ impl SetupHost for Console {
         for f in files {
             eprintln!("  {}", f.display());
         }
-        let answer = ask(&format!("Trust {}? [y/N] ", root.display()))?;
+        let answer = self.ask(&format!("Trust {}? [y/N] ", root.display()))?;
         Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
     }
 
@@ -76,7 +86,7 @@ impl SetupHost for Console {
             }
             eprintln!();
         }
-        let line = ask("Continue which? [1] ")?;
+        let line = self.ask("Continue which? [1] ")?;
         let n = match line.trim() {
             "" => 1,
             t => t
@@ -101,7 +111,7 @@ impl SetupHost for Console {
             "Turn this off any time: \"importFromOtherHarnesses\": \"off\" in {}",
             review.settings.display()
         );
-        Ok(match ask("> ")?.trim().to_lowercase().as_str() {
+        Ok(match self.ask("> ")?.trim().to_lowercase().as_str() {
             "a" => ImportDecision::All,
             "c" => ImportDecision::Choose,
             "n" => ImportDecision::Never,
@@ -110,7 +120,7 @@ impl SetupHost for Console {
     }
 
     fn choose_import(&mut self, i: &import::Item) -> Result<bool, String> {
-        let answer = ask(&format!("Use {} {} {}? [y/N] ", i.harness, i.label, i.name))?;
+        let answer = self.ask(&format!("Use {} {} {}? [y/N] ", i.harness, i.label, i.name))?;
         Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
     }
 

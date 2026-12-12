@@ -509,6 +509,14 @@ fn run_shell(command: &str, cwd: &std::path::Path, term: &mut ui::Term) -> Resul
     result
 }
 
+/// Slash commands the terminal understands, including aliases.
+pub fn builtin_slash_commands() -> Vec<String> {
+    BUILTINS
+        .iter()
+        .map(|(name, ..)| format!("/{name}"))
+        .collect()
+}
+
 /// Built-in commands: name, arguments, what each does and its section in
 /// /help.
 const BUILTINS: [(&str, &str, &str, &str); 33] = [
@@ -530,8 +538,8 @@ const BUILTINS: [(&str, &str, &str, &str); 33] = [
     ("compact", "", "summarize the conversation now", "Session"),
     (
         "undo",
-        "",
-        "put back the files the last turn wrote or edited",
+        "[path]",
+        "put back the files the last turn wrote or edited, or one",
         "Session",
     ),
     (
@@ -708,6 +716,7 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
         cwd,
         mut prompt,
         prepared,
+        terminal,
         resume_token,
         resume_flags,
     } = launch;
@@ -718,6 +727,7 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
         project,
         profile,
         mut status_line,
+        theme,
         mut servers,
         mcp_failed: _,
         role_list,
@@ -725,12 +735,20 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
         source,
     } = prepared;
     let sessions = session::dir_for(&home, &cwd);
-    let mut term = crate::term_for(&cwd);
-    // Live speed is part of the default status line only. A settings file
-    // that sets statusLine keeps the spinner it has today.
+    // After setup, its terminal and key reader carry on, and its sign-in
+    // was the offer: Esc there is not asked again here.
+    let after_setup = terminal.is_some();
+    let (mut term, raw, mut models) = match terminal {
+        Some(t) => (t.term, t.raw, t.models),
+        None => {
+            let mut term = crate::term_for(&cwd, theme.as_deref());
+            let raw =
+                term::RawMode::enter(resume_token).ok_or("could not configure the terminal")?;
+            term.keys = Some(term::Keys::spawn());
+            (term, raw, interactive::ModelCache::new())
+        }
+    };
     term.live_speed = status_line.after_turn.is_none();
-
-    let raw = term::RawMode::enter(resume_token).ok_or("could not configure the terminal")?;
     term.reports = raw.reports;
     term.report(ProgramStatus::Idle);
     let report_resume = |agent: &Agent| {
@@ -742,7 +760,6 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
         );
     };
     report_resume(&agent);
-    term.keys = Some(term::Keys::spawn());
     agent.start(source, &mut term)?;
     eprintln!(
         "{} {}",
@@ -781,12 +798,11 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
     editor.history = load_history();
     editor.cwd = Some(cwd.clone());
     editor.commands = command_list(&library);
-    let mut models = interactive::ModelCache::new();
     editor.color = term.color;
     // With no credential for the model's provider there is nothing to talk
     // to yet: offer every way to sign in, a subscription included, before
     // the first prompt. Leaving the list still gets a prompt.
-    if auth::missing_key(&agent.model.provider) {
+    if !after_setup && auth::missing_key(&agent.model.provider) {
         eprintln!(
             "{}",
             term.dim(&format!("not signed in to {} yet", agent.model.provider))
@@ -875,16 +891,11 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                 }
                 None => eprintln!("{}", term.dim("no tool has run yet")),
             },
-            ("/undo", _) => match agent.undo() {
-                Ok(done) => {
-                    for (path, restored) in done {
-                        let what = if restored { "restored" } else { "removed" };
-                        let path = ui::short_path(&path.display().to_string(), &cwd);
-                        eprintln!("{}", term.dim(&format!("{what} {path}")));
-                    }
+            ("/undo", path) => {
+                for line in undo(&mut agent, path, &cwd) {
+                    eprintln!("{}", term.dim(&line));
                 }
-                Err(e) => eprintln!("{}", term.dim(&e)),
-            },
+            }
             ("/fast", _) => eprintln!("{}", term.dim(&toggle_fast(&mut agent))),
             ("/ultra", _) => eprintln!("{}", term.dim(&toggle_ultra(&mut agent))),
             ("/mcp", args) => {
@@ -956,7 +967,7 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                 );
             }
             ("/settings", _) => {
-                interactive::settings(&mut agent, &mut term, &home, &mut models);
+                interactive::settings(Some(&mut agent), &mut term, &home, &mut models);
                 // Status line changes apply at once.
                 if let Ok(c) = settings::Settings::load(&home, project.as_deref()) {
                     status_line = c.status_line;
@@ -1074,9 +1085,50 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
     Ok(())
 }
 
+/// `/undo [path]`: what was put back, or why not.
+fn undo(agent: &mut Agent, path: &str, cwd: &std::path::Path) -> Vec<String> {
+    let only = (!path.is_empty()).then(|| tools::resolve(cwd, path));
+    match agent.undo(only.as_deref()) {
+        Ok(done) => done
+            .into_iter()
+            .map(|(path, restored)| {
+                let what = if restored { "restored" } else { "removed" };
+                format!(
+                    "{what} {}",
+                    ui::short_path(&path.display().to_string(), cwd)
+                )
+            })
+            .collect(),
+        Err(e) => vec![e],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `/undo src/a.rs` asks for that file, found from the working folder.
+    /// e2e/undo.py runs it after a turn: that file alone is put back, and
+    /// refused once the user has changed it.
+    #[test]
+    fn undo_with_a_path_asks_for_that_file() {
+        let dir = std::env::temp_dir();
+        let mut agent = Agent::new(Model::parse("claude-test"), dir.clone(), String::new());
+        assert_eq!(
+            undo(&mut agent, "", &dir),
+            ["nothing to undo: the last turn wrote or edited no files"]
+        );
+        let asked = undo(&mut agent, "src/a.rs", &dir);
+        let want = tools::resolve(&dir, "src/a.rs");
+        assert_eq!(
+            asked,
+            [format!(
+                "nothing to undo: the last turn did not write or edit {}",
+                want.display()
+            )]
+        );
+        assert!(want.starts_with(&dir));
+    }
 
     #[test]
     fn dev_builds_tag_the_header() {

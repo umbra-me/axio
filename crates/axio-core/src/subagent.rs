@@ -262,22 +262,31 @@ impl Host {
                             }
                             Some("result" | "error") => r.end = Some(v),
                             Some("ask") => {
-                                let options: Vec<String> = v["options"]
+                                let mut options: Vec<String> = v["options"]
                                     .as_array()
                                     .into_iter()
                                     .flatten()
                                     .filter_map(|o| o.as_str().map(String::from))
                                     .collect();
-                                let question = format!(
+                                let mut question = format!(
                                     "{}: {}",
                                     r.label,
                                     v["question"].as_str().unwrap_or("allow this?")
                                 );
-                                let choice = ui.permission(Permission {
-                                    prompt: &question,
-                                    options: &options,
-                                    tool: None,
-                                });
+                                let relayed = &v["tool"];
+                                let tool = relayed["name"].as_str().zip(relayed.get("input"));
+                                let truncated = relayed["truncated"] == true;
+                                if truncated {
+                                    question.push_str(" The full input exceeds the relay limit. Only denial is available.");
+                                    options = vec!["No".into()];
+                                }
+                                let choice = ui
+                                    .permission(Permission {
+                                        prompt: &question,
+                                        options: &options,
+                                        tool,
+                                    })
+                                    .filter(|_| !truncated);
                                 if let Some(stdin) = &mut r.stdin {
                                     let line =
                                         json!({"type": "answer", "id": v["id"], "choice": choice});
