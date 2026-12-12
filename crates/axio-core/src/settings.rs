@@ -208,6 +208,7 @@ pub const KEYS: &[&str] = &[
     "model",
     "effort",
     "profile",
+    "hyperlinks",
     "fastMode",
     "compactModel",
     "sandboxNetwork",
@@ -822,6 +823,20 @@ mod tests {
         write(&user, "effort", serde_json::Value::Null).unwrap();
         assert_eq!(get(&files, "effort").unwrap(), None);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn settings_and_doctor_recognize_terminal_links() {
+        let home = tmp("links");
+        let file = home.join("settings.json");
+        write(&file, "hyperlinks", serde_json::json!(false)).unwrap();
+        assert_eq!(Settings::load(&home, None).unwrap().hyperlinks, Some(false));
+        assert_eq!(examine(&file).0, "ok");
+        assert_eq!(
+            get(&[file], "hyperlinks").unwrap(),
+            Some(Value::Bool(false))
+        );
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
