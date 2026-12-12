@@ -79,7 +79,7 @@ pub fn complete(req: &Request, on: &mut dyn FnMut(Delta)) -> Result<Reply, Strin
     let reader = post_stream(
         &format!("{base}/v1/messages"),
         &headers,
-        &body(req),
+        &wire_body(req),
         super::ErrorDetails::Provider,
     )?;
     parse_stream(reader, req, on)
@@ -105,6 +105,18 @@ pub fn models() -> Result<Vec<String>, String> {
         }
     }
     super::model_ids(&list)
+}
+
+/// The request body, its messages written one at a time.
+pub(crate) fn wire_body(req: &Request) -> Vec<u8> {
+    let each = |m: &Message, out: &mut Vec<Value>| out.push(message(m));
+    super::Lazy {
+        head: body(req),
+        key: "messages",
+        messages: req.messages,
+        each: &each,
+    }
+    .into_bytes()
 }
 
 fn body(req: &Request) -> Value {
@@ -134,7 +146,8 @@ fn body(req: &Request) -> Value {
         "cache_control": request_object! { "type": "ephemeral" },
         "system": req.system,
         "tools": tools,
-        "messages": req.messages.iter().map(message).collect::<Vec<_>>(),
+        // Its place; `wire_body` writes the messages there.
+        "messages": Value::Null,
     };
     if let Some(effort) = supported_effort(&req.model.id, req.effort) {
         body["output_config"] = request_object! { "effort": effort };
@@ -514,12 +527,12 @@ mod tests {
 
     #[test]
     fn minimal_request_wire_bytes() {
-        let body = super::super::with_model("anthropic/claude-3", body);
+        let body = super::super::with_model("anthropic/claude-3", wire_body);
         let expected: Value = serde_json::from_str(
             r#"{"model":"claude-3","max_tokens":64000,"stream":true,"cache_control":{"type":"ephemeral"},"system":"","tools":[],"messages":[]}"#,
         )
         .unwrap();
-        assert_eq!(body.to_string(), expected.to_string());
+        assert_eq!(body, serde_json::to_vec_pretty(&expected).unwrap());
     }
 
     const STREAM: &str = r#"event: message_start

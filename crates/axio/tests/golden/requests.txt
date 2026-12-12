@@ -2,7 +2,7 @@
 {
   "messages": [
     {
-      "content": "You are a coding agent running in axio, a minimal harness. You help the user by reading files, running commands, editing code and writing new files.\n\nTools:\n- Read: read a file\n- Bash: run a shell command (use it for ls, rg, find, git, builds and tests)\n- Edit: replace exact text in a file\n- Write: create or overwrite a file\n\nRead a file before you edit it. Prefer Edit over Write for changes to existing files. Do not re-read a file after a successful edit. Prefer rg for searching. Only say something is done, fixed or tested when tool output shows it. Keep answers short, and show file paths when you mention files.\n\nProject instructions: AGENTS.md (or CLAUDE.md) files apply to the directory tree that contains them. The ones from the filesystem root down to the working directory are included below. When you work in another directory, check for AGENTS.md files there. Deeper files win over shallower ones, and the user's direct instructions win over all of them.\n\n<project-instructions path=\"<AXIO_HOME>/AGENTS.md\">\nKeep the field notes in plain text.\n</project-instructions>\n\nDate: <DATE>\nWorking directory: <WORK>",
+      "content": "You are a coding agent in axio, a minimal harness. Use Bash for ls, find, git, builds and tests. Prefer rg in Bash. Read before edits. Prefer Edit over Write on existing files. Don't reread after a successful edit. Claim done, fixed or tested only with tool evidence. Be brief and cite file paths.\n\nAGENTS.md or CLAUDE.md governs its tree. Files from filesystem root to cwd follow. When working elsewhere, check for AGENTS.md there. The user's direct requests win, then deeper files.\n\n<project-instructions path=\"<AXIO_HOME>/AGENTS.md\">\nKeep the field notes in plain text.\n</project-instructions>\n\nDate: <DATE>\nWorking directory: <WORK>",
       "role": "system"
     },
     {
@@ -18,21 +18,18 @@
   "tools": [
     {
       "function": {
-        "description": "Read a text file, or look at an image (PNG, JPEG, GIF or WebP). Text is cut at 2000 lines or 50KB; use offset and limit to page through larger files.",
+        "description": "Read text or PNG/JPEG/GIF/WebP images. Text cap: 2000 lines or 50KB. Page with offset (1-based start line) and limit (max lines). file_path: absolute or cwd-relative.",
         "name": "Read",
         "parameters": {
           "additionalProperties": false,
           "properties": {
             "file_path": {
-              "description": "File path, relative to the working directory or absolute",
               "type": "string"
             },
             "limit": {
-              "description": "Maximum number of lines",
               "type": "integer"
             },
             "offset": {
-              "description": "1-based line to start from",
               "type": "integer"
             }
           },
@@ -46,7 +43,7 @@
     },
     {
       "function": {
-        "description": "Write a file, creating parent directories and replacing any existing content.",
+        "description": "Create or overwrite a file. Make needed parent dirs.",
         "name": "Write",
         "parameters": {
           "additionalProperties": false,
@@ -69,7 +66,7 @@
     },
     {
       "function": {
-        "description": "Replace exact text in a file. old_string must match exactly once, whitespace included; add surrounding lines to make it unique, or set replace_all to change every occurrence (handy for renames). An empty old_string creates a new file containing new_string.",
+        "description": "Replace old_string with new_string. Exact match once, whitespace included. Add surrounding lines to make it unique, or set replace_all (default false) for all matches, e.g. renames. Empty old_string creates the file with new_string.",
         "name": "Edit",
         "parameters": {
           "additionalProperties": false,
@@ -84,7 +81,6 @@
               "type": "string"
             },
             "replace_all": {
-              "description": "Replace every occurrence (default false)",
               "type": "boolean"
             }
           },
@@ -100,7 +96,7 @@
     },
     {
       "function": {
-        "description": "Run a bash command in the working directory. Returns stdout and stderr combined. Long output keeps its beginning and end, and the result names a log file holding the full output, which you can read or search.",
+        "description": "Run Bash in cwd. Combined stdout/stderr. Long output: head and tail plus full log to read or search. timeout kills after N ms (default 120000, max 600000).",
         "name": "Bash",
         "parameters": {
           "additionalProperties": false,
@@ -109,7 +105,6 @@
               "type": "string"
             },
             "timeout": {
-              "description": "Milliseconds before the command is killed (default 120000, at most 600000)",
               "type": "integer"
             }
           },
@@ -123,29 +118,24 @@
     },
     {
       "function": {
-        "description": "Search file contents with a regular expression (ripgrep syntax). Prefer this over grep or rg in Bash. output_mode is files_with_matches (default), content or count.",
+        "description": "Ripgrep regex on file contents. Prefer over Bash grep/rg. path: file/dir (cwd default). glob filters files (*.rs, src/**/*.ts). Default output_mode: files_with_matches. -i: ignore case. In content mode, -n: line numbers (default true), -C: context lines. head_limit: first N output lines.",
         "name": "Grep",
         "parameters": {
           "additionalProperties": false,
           "properties": {
             "-C": {
-              "description": "Lines of context in content mode",
               "type": "integer"
             },
             "-i": {
-              "description": "Case-insensitive",
               "type": "boolean"
             },
             "-n": {
-              "description": "Line numbers in content mode (default true)",
               "type": "boolean"
             },
             "glob": {
-              "description": "Only files matching this glob, e.g. *.rs or src/**/*.ts",
               "type": "string"
             },
             "head_limit": {
-              "description": "Keep only the first N lines of output",
               "type": "integer"
             },
             "output_mode": {
@@ -157,7 +147,6 @@
               "type": "string"
             },
             "path": {
-              "description": "File or directory to search (default: working directory)",
               "type": "string"
             },
             "pattern": {
@@ -174,13 +163,12 @@
     },
     {
       "function": {
-        "description": "Find files by name pattern, such as **/*.rs or src/**/test_*.py. Returns paths, most recently changed first.",
+        "description": "Paths by filename glob (e.g. **/*.rs or src/**/test_*.py), newest first. path: dir (default cwd).",
         "name": "Glob",
         "parameters": {
           "additionalProperties": false,
           "properties": {
             "path": {
-              "description": "Directory to search (default: working directory)",
               "type": "string"
             },
             "pattern": {
@@ -201,7 +189,7 @@
 {
   "messages": [
     {
-      "content": "You are a coding agent running in axio, a minimal harness. You help the user by reading files, running commands, editing code and writing new files.\n\nTools:\n- Read: read a file\n- Bash: run a shell command (use it for ls, rg, find, git, builds and tests)\n- Edit: replace exact text in a file\n- Write: create or overwrite a file\n\nRead a file before you edit it. Prefer Edit over Write for changes to existing files. Do not re-read a file after a successful edit. Prefer rg for searching. Only say something is done, fixed or tested when tool output shows it. Keep answers short, and show file paths when you mention files.\n\nProject instructions: AGENTS.md (or CLAUDE.md) files apply to the directory tree that contains them. The ones from the filesystem root down to the working directory are included below. When you work in another directory, check for AGENTS.md files there. Deeper files win over shallower ones, and the user's direct instructions win over all of them.\n\n<project-instructions path=\"<AXIO_HOME>/AGENTS.md\">\nKeep the field notes in plain text.\n</project-instructions>\n\nDate: <DATE>\nWorking directory: <WORK>",
+      "content": "You are a coding agent in axio, a minimal harness. Use Bash for ls, find, git, builds and tests. Prefer rg in Bash. Read before edits. Prefer Edit over Write on existing files. Don't reread after a successful edit. Claim done, fixed or tested only with tool evidence. Be brief and cite file paths.\n\nAGENTS.md or CLAUDE.md governs its tree. Files from filesystem root to cwd follow. When working elsewhere, check for AGENTS.md there. The user's direct requests win, then deeper files.\n\n<project-instructions path=\"<AXIO_HOME>/AGENTS.md\">\nKeep the field notes in plain text.\n</project-instructions>\n\nDate: <DATE>\nWorking directory: <WORK>",
       "role": "system"
     },
     {
@@ -236,21 +224,18 @@
   "tools": [
     {
       "function": {
-        "description": "Read a text file, or look at an image (PNG, JPEG, GIF or WebP). Text is cut at 2000 lines or 50KB; use offset and limit to page through larger files.",
+        "description": "Read text or PNG/JPEG/GIF/WebP images. Text cap: 2000 lines or 50KB. Page with offset (1-based start line) and limit (max lines). file_path: absolute or cwd-relative.",
         "name": "Read",
         "parameters": {
           "additionalProperties": false,
           "properties": {
             "file_path": {
-              "description": "File path, relative to the working directory or absolute",
               "type": "string"
             },
             "limit": {
-              "description": "Maximum number of lines",
               "type": "integer"
             },
             "offset": {
-              "description": "1-based line to start from",
               "type": "integer"
             }
           },
@@ -264,7 +249,7 @@
     },
     {
       "function": {
-        "description": "Write a file, creating parent directories and replacing any existing content.",
+        "description": "Create or overwrite a file. Make needed parent dirs.",
         "name": "Write",
         "parameters": {
           "additionalProperties": false,
@@ -287,7 +272,7 @@
     },
     {
       "function": {
-        "description": "Replace exact text in a file. old_string must match exactly once, whitespace included; add surrounding lines to make it unique, or set replace_all to change every occurrence (handy for renames). An empty old_string creates a new file containing new_string.",
+        "description": "Replace old_string with new_string. Exact match once, whitespace included. Add surrounding lines to make it unique, or set replace_all (default false) for all matches, e.g. renames. Empty old_string creates the file with new_string.",
         "name": "Edit",
         "parameters": {
           "additionalProperties": false,
@@ -302,7 +287,6 @@
               "type": "string"
             },
             "replace_all": {
-              "description": "Replace every occurrence (default false)",
               "type": "boolean"
             }
           },
@@ -318,7 +302,7 @@
     },
     {
       "function": {
-        "description": "Run a bash command in the working directory. Returns stdout and stderr combined. Long output keeps its beginning and end, and the result names a log file holding the full output, which you can read or search.",
+        "description": "Run Bash in cwd. Combined stdout/stderr. Long output: head and tail plus full log to read or search. timeout kills after N ms (default 120000, max 600000).",
         "name": "Bash",
         "parameters": {
           "additionalProperties": false,
@@ -327,7 +311,6 @@
               "type": "string"
             },
             "timeout": {
-              "description": "Milliseconds before the command is killed (default 120000, at most 600000)",
               "type": "integer"
             }
           },
@@ -341,29 +324,24 @@
     },
     {
       "function": {
-        "description": "Search file contents with a regular expression (ripgrep syntax). Prefer this over grep or rg in Bash. output_mode is files_with_matches (default), content or count.",
+        "description": "Ripgrep regex on file contents. Prefer over Bash grep/rg. path: file/dir (cwd default). glob filters files (*.rs, src/**/*.ts). Default output_mode: files_with_matches. -i: ignore case. In content mode, -n: line numbers (default true), -C: context lines. head_limit: first N output lines.",
         "name": "Grep",
         "parameters": {
           "additionalProperties": false,
           "properties": {
             "-C": {
-              "description": "Lines of context in content mode",
               "type": "integer"
             },
             "-i": {
-              "description": "Case-insensitive",
               "type": "boolean"
             },
             "-n": {
-              "description": "Line numbers in content mode (default true)",
               "type": "boolean"
             },
             "glob": {
-              "description": "Only files matching this glob, e.g. *.rs or src/**/*.ts",
               "type": "string"
             },
             "head_limit": {
-              "description": "Keep only the first N lines of output",
               "type": "integer"
             },
             "output_mode": {
@@ -375,7 +353,6 @@
               "type": "string"
             },
             "path": {
-              "description": "File or directory to search (default: working directory)",
               "type": "string"
             },
             "pattern": {
@@ -392,13 +369,12 @@
     },
     {
       "function": {
-        "description": "Find files by name pattern, such as **/*.rs or src/**/test_*.py. Returns paths, most recently changed first.",
+        "description": "Paths by filename glob (e.g. **/*.rs or src/**/test_*.py), newest first. path: dir (default cwd).",
         "name": "Glob",
         "parameters": {
           "additionalProperties": false,
           "properties": {
             "path": {
-              "description": "Directory to search (default: working directory)",
               "type": "string"
             },
             "pattern": {
@@ -419,7 +395,7 @@
 {
   "messages": [
     {
-      "content": "You are a coding agent running in axio, a minimal harness. You help the user by reading files, running commands, editing code and writing new files.\n\nTools:\n- Read: read a file\n- Bash: run a shell command (use it for ls, rg, find, git, builds and tests)\n- Edit: replace exact text in a file\n- Write: create or overwrite a file\n\nRead a file before you edit it. Prefer Edit over Write for changes to existing files. Do not re-read a file after a successful edit. Prefer rg for searching. Only say something is done, fixed or tested when tool output shows it. Keep answers short, and show file paths when you mention files.\n\nProject instructions: AGENTS.md (or CLAUDE.md) files apply to the directory tree that contains them. The ones from the filesystem root down to the working directory are included below. When you work in another directory, check for AGENTS.md files there. Deeper files win over shallower ones, and the user's direct instructions win over all of them.\n\n<project-instructions path=\"<AXIO_HOME>/AGENTS.md\">\nKeep the field notes in plain text.\n</project-instructions>\n\nDate: <DATE>\nWorking directory: <WORK>",
+      "content": "You are a coding agent in axio, a minimal harness. Use Bash for ls, find, git, builds and tests. Prefer rg in Bash. Read before edits. Prefer Edit over Write on existing files. Don't reread after a successful edit. Claim done, fixed or tested only with tool evidence. Be brief and cite file paths.\n\nAGENTS.md or CLAUDE.md governs its tree. Files from filesystem root to cwd follow. When working elsewhere, check for AGENTS.md there. The user's direct requests win, then deeper files.\n\n<project-instructions path=\"<AXIO_HOME>/AGENTS.md\">\nKeep the field notes in plain text.\n</project-instructions>\n\nDate: <DATE>\nWorking directory: <WORK>",
       "role": "system"
     },
     {
@@ -486,21 +462,18 @@
   "tools": [
     {
       "function": {
-        "description": "Read a text file, or look at an image (PNG, JPEG, GIF or WebP). Text is cut at 2000 lines or 50KB; use offset and limit to page through larger files.",
+        "description": "Read text or PNG/JPEG/GIF/WebP images. Text cap: 2000 lines or 50KB. Page with offset (1-based start line) and limit (max lines). file_path: absolute or cwd-relative.",
         "name": "Read",
         "parameters": {
           "additionalProperties": false,
           "properties": {
             "file_path": {
-              "description": "File path, relative to the working directory or absolute",
               "type": "string"
             },
             "limit": {
-              "description": "Maximum number of lines",
               "type": "integer"
             },
             "offset": {
-              "description": "1-based line to start from",
               "type": "integer"
             }
           },
@@ -514,7 +487,7 @@
     },
     {
       "function": {
-        "description": "Write a file, creating parent directories and replacing any existing content.",
+        "description": "Create or overwrite a file. Make needed parent dirs.",
         "name": "Write",
         "parameters": {
           "additionalProperties": false,
@@ -537,7 +510,7 @@
     },
     {
       "function": {
-        "description": "Replace exact text in a file. old_string must match exactly once, whitespace included; add surrounding lines to make it unique, or set replace_all to change every occurrence (handy for renames). An empty old_string creates a new file containing new_string.",
+        "description": "Replace old_string with new_string. Exact match once, whitespace included. Add surrounding lines to make it unique, or set replace_all (default false) for all matches, e.g. renames. Empty old_string creates the file with new_string.",
         "name": "Edit",
         "parameters": {
           "additionalProperties": false,
@@ -552,7 +525,6 @@
               "type": "string"
             },
             "replace_all": {
-              "description": "Replace every occurrence (default false)",
               "type": "boolean"
             }
           },
@@ -568,7 +540,7 @@
     },
     {
       "function": {
-        "description": "Run a bash command in the working directory. Returns stdout and stderr combined. Long output keeps its beginning and end, and the result names a log file holding the full output, which you can read or search.",
+        "description": "Run Bash in cwd. Combined stdout/stderr. Long output: head and tail plus full log to read or search. timeout kills after N ms (default 120000, max 600000).",
         "name": "Bash",
         "parameters": {
           "additionalProperties": false,
@@ -577,7 +549,6 @@
               "type": "string"
             },
             "timeout": {
-              "description": "Milliseconds before the command is killed (default 120000, at most 600000)",
               "type": "integer"
             }
           },
@@ -591,29 +562,24 @@
     },
     {
       "function": {
-        "description": "Search file contents with a regular expression (ripgrep syntax). Prefer this over grep or rg in Bash. output_mode is files_with_matches (default), content or count.",
+        "description": "Ripgrep regex on file contents. Prefer over Bash grep/rg. path: file/dir (cwd default). glob filters files (*.rs, src/**/*.ts). Default output_mode: files_with_matches. -i: ignore case. In content mode, -n: line numbers (default true), -C: context lines. head_limit: first N output lines.",
         "name": "Grep",
         "parameters": {
           "additionalProperties": false,
           "properties": {
             "-C": {
-              "description": "Lines of context in content mode",
               "type": "integer"
             },
             "-i": {
-              "description": "Case-insensitive",
               "type": "boolean"
             },
             "-n": {
-              "description": "Line numbers in content mode (default true)",
               "type": "boolean"
             },
             "glob": {
-              "description": "Only files matching this glob, e.g. *.rs or src/**/*.ts",
               "type": "string"
             },
             "head_limit": {
-              "description": "Keep only the first N lines of output",
               "type": "integer"
             },
             "output_mode": {
@@ -625,7 +591,6 @@
               "type": "string"
             },
             "path": {
-              "description": "File or directory to search (default: working directory)",
               "type": "string"
             },
             "pattern": {
@@ -642,13 +607,12 @@
     },
     {
       "function": {
-        "description": "Find files by name pattern, such as **/*.rs or src/**/test_*.py. Returns paths, most recently changed first.",
+        "description": "Paths by filename glob (e.g. **/*.rs or src/**/test_*.py), newest first. path: dir (default cwd).",
         "name": "Glob",
         "parameters": {
           "additionalProperties": false,
           "properties": {
             "path": {
-              "description": "Directory to search (default: working directory)",
               "type": "string"
             },
             "pattern": {
@@ -669,7 +633,7 @@
 {
   "messages": [
     {
-      "content": "You are a coding agent running in axio, a minimal harness. You help the user by reading files, running commands, editing code and writing new files.\n\nTools:\n- Read: read a file\n- Bash: run a shell command (use it for ls, rg, find, git, builds and tests)\n- Edit: replace exact text in a file\n- Write: create or overwrite a file\n\nRead a file before you edit it. Prefer Edit over Write for changes to existing files. Do not re-read a file after a successful edit. Prefer rg for searching. Only say something is done, fixed or tested when tool output shows it. Keep answers short, and show file paths when you mention files.\n\nProject instructions: AGENTS.md (or CLAUDE.md) files apply to the directory tree that contains them. The ones from the filesystem root down to the working directory are included below. When you work in another directory, check for AGENTS.md files there. Deeper files win over shallower ones, and the user's direct instructions win over all of them.\n\n<project-instructions path=\"<AXIO_HOME>/AGENTS.md\">\nKeep the field notes in plain text.\n</project-instructions>\n\nDate: <DATE>\nWorking directory: <WORK>",
+      "content": "You are a coding agent in axio, a minimal harness. Use Bash for ls, find, git, builds and tests. Prefer rg in Bash. Read before edits. Prefer Edit over Write on existing files. Don't reread after a successful edit. Claim done, fixed or tested only with tool evidence. Be brief and cite file paths.\n\nAGENTS.md or CLAUDE.md governs its tree. Files from filesystem root to cwd follow. When working elsewhere, check for AGENTS.md there. The user's direct requests win, then deeper files.\n\n<project-instructions path=\"<AXIO_HOME>/AGENTS.md\">\nKeep the field notes in plain text.\n</project-instructions>\n\nDate: <DATE>\nWorking directory: <WORK>",
       "role": "system"
     },
     {
@@ -755,21 +719,18 @@
   "tools": [
     {
       "function": {
-        "description": "Read a text file, or look at an image (PNG, JPEG, GIF or WebP). Text is cut at 2000 lines or 50KB; use offset and limit to page through larger files.",
+        "description": "Read text or PNG/JPEG/GIF/WebP images. Text cap: 2000 lines or 50KB. Page with offset (1-based start line) and limit (max lines). file_path: absolute or cwd-relative.",
         "name": "Read",
         "parameters": {
           "additionalProperties": false,
           "properties": {
             "file_path": {
-              "description": "File path, relative to the working directory or absolute",
               "type": "string"
             },
             "limit": {
-              "description": "Maximum number of lines",
               "type": "integer"
             },
             "offset": {
-              "description": "1-based line to start from",
               "type": "integer"
             }
           },
@@ -783,7 +744,7 @@
     },
     {
       "function": {
-        "description": "Write a file, creating parent directories and replacing any existing content.",
+        "description": "Create or overwrite a file. Make needed parent dirs.",
         "name": "Write",
         "parameters": {
           "additionalProperties": false,
@@ -806,7 +767,7 @@
     },
     {
       "function": {
-        "description": "Replace exact text in a file. old_string must match exactly once, whitespace included; add surrounding lines to make it unique, or set replace_all to change every occurrence (handy for renames). An empty old_string creates a new file containing new_string.",
+        "description": "Replace old_string with new_string. Exact match once, whitespace included. Add surrounding lines to make it unique, or set replace_all (default false) for all matches, e.g. renames. Empty old_string creates the file with new_string.",
         "name": "Edit",
         "parameters": {
           "additionalProperties": false,
@@ -821,7 +782,6 @@
               "type": "string"
             },
             "replace_all": {
-              "description": "Replace every occurrence (default false)",
               "type": "boolean"
             }
           },
@@ -837,7 +797,7 @@
     },
     {
       "function": {
-        "description": "Run a bash command in the working directory. Returns stdout and stderr combined. Long output keeps its beginning and end, and the result names a log file holding the full output, which you can read or search.",
+        "description": "Run Bash in cwd. Combined stdout/stderr. Long output: head and tail plus full log to read or search. timeout kills after N ms (default 120000, max 600000).",
         "name": "Bash",
         "parameters": {
           "additionalProperties": false,
@@ -846,7 +806,6 @@
               "type": "string"
             },
             "timeout": {
-              "description": "Milliseconds before the command is killed (default 120000, at most 600000)",
               "type": "integer"
             }
           },
@@ -860,29 +819,24 @@
     },
     {
       "function": {
-        "description": "Search file contents with a regular expression (ripgrep syntax). Prefer this over grep or rg in Bash. output_mode is files_with_matches (default), content or count.",
+        "description": "Ripgrep regex on file contents. Prefer over Bash grep/rg. path: file/dir (cwd default). glob filters files (*.rs, src/**/*.ts). Default output_mode: files_with_matches. -i: ignore case. In content mode, -n: line numbers (default true), -C: context lines. head_limit: first N output lines.",
         "name": "Grep",
         "parameters": {
           "additionalProperties": false,
           "properties": {
             "-C": {
-              "description": "Lines of context in content mode",
               "type": "integer"
             },
             "-i": {
-              "description": "Case-insensitive",
               "type": "boolean"
             },
             "-n": {
-              "description": "Line numbers in content mode (default true)",
               "type": "boolean"
             },
             "glob": {
-              "description": "Only files matching this glob, e.g. *.rs or src/**/*.ts",
               "type": "string"
             },
             "head_limit": {
-              "description": "Keep only the first N lines of output",
               "type": "integer"
             },
             "output_mode": {
@@ -894,7 +848,6 @@
               "type": "string"
             },
             "path": {
-              "description": "File or directory to search (default: working directory)",
               "type": "string"
             },
             "pattern": {
@@ -911,13 +864,12 @@
     },
     {
       "function": {
-        "description": "Find files by name pattern, such as **/*.rs or src/**/test_*.py. Returns paths, most recently changed first.",
+        "description": "Paths by filename glob (e.g. **/*.rs or src/**/test_*.py), newest first. path: dir (default cwd).",
         "name": "Glob",
         "parameters": {
           "additionalProperties": false,
           "properties": {
             "path": {
-              "description": "Directory to search (default: working directory)",
               "type": "string"
             },
             "pattern": {
@@ -938,7 +890,7 @@
 {
   "messages": [
     {
-      "content": "You are a coding agent running in axio, a minimal harness. You help the user by reading files, running commands, editing code and writing new files.\n\nTools:\n- Read: read a file\n- Bash: run a shell command (use it for ls, rg, find, git, builds and tests)\n- Edit: replace exact text in a file\n- Write: create or overwrite a file\n\nRead a file before you edit it. Prefer Edit over Write for changes to existing files. Do not re-read a file after a successful edit. Prefer rg for searching. Only say something is done, fixed or tested when tool output shows it. Keep answers short, and show file paths when you mention files.\n\nProject instructions: AGENTS.md (or CLAUDE.md) files apply to the directory tree that contains them. The ones from the filesystem root down to the working directory are included below. When you work in another directory, check for AGENTS.md files there. Deeper files win over shallower ones, and the user's direct instructions win over all of them.\n\n<project-instructions path=\"<AXIO_HOME>/AGENTS.md\">\nKeep the field notes in plain text.\n</project-instructions>\n\nDate: <DATE>\nWorking directory: <WORK>",
+      "content": "You are a coding agent in axio, a minimal harness. Use Bash for ls, find, git, builds and tests. Prefer rg in Bash. Read before edits. Prefer Edit over Write on existing files. Don't reread after a successful edit. Claim done, fixed or tested only with tool evidence. Be brief and cite file paths.\n\nAGENTS.md or CLAUDE.md governs its tree. Files from filesystem root to cwd follow. When working elsewhere, check for AGENTS.md there. The user's direct requests win, then deeper files.\n\n<project-instructions path=\"<AXIO_HOME>/AGENTS.md\">\nKeep the field notes in plain text.\n</project-instructions>\n\nDate: <DATE>\nWorking directory: <WORK>",
       "role": "system"
     },
     {
@@ -1043,21 +995,18 @@
   "tools": [
     {
       "function": {
-        "description": "Read a text file, or look at an image (PNG, JPEG, GIF or WebP). Text is cut at 2000 lines or 50KB; use offset and limit to page through larger files.",
+        "description": "Read text or PNG/JPEG/GIF/WebP images. Text cap: 2000 lines or 50KB. Page with offset (1-based start line) and limit (max lines). file_path: absolute or cwd-relative.",
         "name": "Read",
         "parameters": {
           "additionalProperties": false,
           "properties": {
             "file_path": {
-              "description": "File path, relative to the working directory or absolute",
               "type": "string"
             },
             "limit": {
-              "description": "Maximum number of lines",
               "type": "integer"
             },
             "offset": {
-              "description": "1-based line to start from",
               "type": "integer"
             }
           },
@@ -1071,7 +1020,7 @@
     },
     {
       "function": {
-        "description": "Write a file, creating parent directories and replacing any existing content.",
+        "description": "Create or overwrite a file. Make needed parent dirs.",
         "name": "Write",
         "parameters": {
           "additionalProperties": false,
@@ -1094,7 +1043,7 @@
     },
     {
       "function": {
-        "description": "Replace exact text in a file. old_string must match exactly once, whitespace included; add surrounding lines to make it unique, or set replace_all to change every occurrence (handy for renames). An empty old_string creates a new file containing new_string.",
+        "description": "Replace old_string with new_string. Exact match once, whitespace included. Add surrounding lines to make it unique, or set replace_all (default false) for all matches, e.g. renames. Empty old_string creates the file with new_string.",
         "name": "Edit",
         "parameters": {
           "additionalProperties": false,
@@ -1109,7 +1058,6 @@
               "type": "string"
             },
             "replace_all": {
-              "description": "Replace every occurrence (default false)",
               "type": "boolean"
             }
           },
@@ -1125,7 +1073,7 @@
     },
     {
       "function": {
-        "description": "Run a bash command in the working directory. Returns stdout and stderr combined. Long output keeps its beginning and end, and the result names a log file holding the full output, which you can read or search.",
+        "description": "Run Bash in cwd. Combined stdout/stderr. Long output: head and tail plus full log to read or search. timeout kills after N ms (default 120000, max 600000).",
         "name": "Bash",
         "parameters": {
           "additionalProperties": false,
@@ -1134,7 +1082,6 @@
               "type": "string"
             },
             "timeout": {
-              "description": "Milliseconds before the command is killed (default 120000, at most 600000)",
               "type": "integer"
             }
           },
@@ -1148,29 +1095,24 @@
     },
     {
       "function": {
-        "description": "Search file contents with a regular expression (ripgrep syntax). Prefer this over grep or rg in Bash. output_mode is files_with_matches (default), content or count.",
+        "description": "Ripgrep regex on file contents. Prefer over Bash grep/rg. path: file/dir (cwd default). glob filters files (*.rs, src/**/*.ts). Default output_mode: files_with_matches. -i: ignore case. In content mode, -n: line numbers (default true), -C: context lines. head_limit: first N output lines.",
         "name": "Grep",
         "parameters": {
           "additionalProperties": false,
           "properties": {
             "-C": {
-              "description": "Lines of context in content mode",
               "type": "integer"
             },
             "-i": {
-              "description": "Case-insensitive",
               "type": "boolean"
             },
             "-n": {
-              "description": "Line numbers in content mode (default true)",
               "type": "boolean"
             },
             "glob": {
-              "description": "Only files matching this glob, e.g. *.rs or src/**/*.ts",
               "type": "string"
             },
             "head_limit": {
-              "description": "Keep only the first N lines of output",
               "type": "integer"
             },
             "output_mode": {
@@ -1182,7 +1124,6 @@
               "type": "string"
             },
             "path": {
-              "description": "File or directory to search (default: working directory)",
               "type": "string"
             },
             "pattern": {
@@ -1199,13 +1140,12 @@
     },
     {
       "function": {
-        "description": "Find files by name pattern, such as **/*.rs or src/**/test_*.py. Returns paths, most recently changed first.",
+        "description": "Paths by filename glob (e.g. **/*.rs or src/**/test_*.py), newest first. path: dir (default cwd).",
         "name": "Glob",
         "parameters": {
           "additionalProperties": false,
           "properties": {
             "path": {
-              "description": "Directory to search (default: working directory)",
               "type": "string"
             },
             "pattern": {
@@ -1226,7 +1166,7 @@
 {
   "messages": [
     {
-      "content": "You are a coding agent running in axio, a minimal harness. You help the user by reading files, running commands, editing code and writing new files.\n\nTools:\n- Read: read a file\n- Bash: run a shell command (use it for ls, rg, find, git, builds and tests)\n- Edit: replace exact text in a file\n- Write: create or overwrite a file\n\nRead a file before you edit it. Prefer Edit over Write for changes to existing files. Do not re-read a file after a successful edit. Prefer rg for searching. Only say something is done, fixed or tested when tool output shows it. Keep answers short, and show file paths when you mention files.\n\nProject instructions: AGENTS.md (or CLAUDE.md) files apply to the directory tree that contains them. The ones from the filesystem root down to the working directory are included below. When you work in another directory, check for AGENTS.md files there. Deeper files win over shallower ones, and the user's direct instructions win over all of them.\n\n<project-instructions path=\"<AXIO_HOME>/AGENTS.md\">\nKeep the field notes in plain text.\n</project-instructions>\n\nDate: <DATE>\nWorking directory: <WORK>",
+      "content": "You are a coding agent in axio, a minimal harness. Use Bash for ls, find, git, builds and tests. Prefer rg in Bash. Read before edits. Prefer Edit over Write on existing files. Don't reread after a successful edit. Claim done, fixed or tested only with tool evidence. Be brief and cite file paths.\n\nAGENTS.md or CLAUDE.md governs its tree. Files from filesystem root to cwd follow. When working elsewhere, check for AGENTS.md there. The user's direct requests win, then deeper files.\n\n<project-instructions path=\"<AXIO_HOME>/AGENTS.md\">\nKeep the field notes in plain text.\n</project-instructions>\n\nDate: <DATE>\nWorking directory: <WORK>",
       "role": "system"
     },
     {
@@ -1350,21 +1290,18 @@
   "tools": [
     {
       "function": {
-        "description": "Read a text file, or look at an image (PNG, JPEG, GIF or WebP). Text is cut at 2000 lines or 50KB; use offset and limit to page through larger files.",
+        "description": "Read text or PNG/JPEG/GIF/WebP images. Text cap: 2000 lines or 50KB. Page with offset (1-based start line) and limit (max lines). file_path: absolute or cwd-relative.",
         "name": "Read",
         "parameters": {
           "additionalProperties": false,
           "properties": {
             "file_path": {
-              "description": "File path, relative to the working directory or absolute",
               "type": "string"
             },
             "limit": {
-              "description": "Maximum number of lines",
               "type": "integer"
             },
             "offset": {
-              "description": "1-based line to start from",
               "type": "integer"
             }
           },
@@ -1378,7 +1315,7 @@
     },
     {
       "function": {
-        "description": "Write a file, creating parent directories and replacing any existing content.",
+        "description": "Create or overwrite a file. Make needed parent dirs.",
         "name": "Write",
         "parameters": {
           "additionalProperties": false,
@@ -1401,7 +1338,7 @@
     },
     {
       "function": {
-        "description": "Replace exact text in a file. old_string must match exactly once, whitespace included; add surrounding lines to make it unique, or set replace_all to change every occurrence (handy for renames). An empty old_string creates a new file containing new_string.",
+        "description": "Replace old_string with new_string. Exact match once, whitespace included. Add surrounding lines to make it unique, or set replace_all (default false) for all matches, e.g. renames. Empty old_string creates the file with new_string.",
         "name": "Edit",
         "parameters": {
           "additionalProperties": false,
@@ -1416,7 +1353,6 @@
               "type": "string"
             },
             "replace_all": {
-              "description": "Replace every occurrence (default false)",
               "type": "boolean"
             }
           },
@@ -1432,7 +1368,7 @@
     },
     {
       "function": {
-        "description": "Run a bash command in the working directory. Returns stdout and stderr combined. Long output keeps its beginning and end, and the result names a log file holding the full output, which you can read or search.",
+        "description": "Run Bash in cwd. Combined stdout/stderr. Long output: head and tail plus full log to read or search. timeout kills after N ms (default 120000, max 600000).",
         "name": "Bash",
         "parameters": {
           "additionalProperties": false,
@@ -1441,7 +1377,6 @@
               "type": "string"
             },
             "timeout": {
-              "description": "Milliseconds before the command is killed (default 120000, at most 600000)",
               "type": "integer"
             }
           },
@@ -1455,29 +1390,24 @@
     },
     {
       "function": {
-        "description": "Search file contents with a regular expression (ripgrep syntax). Prefer this over grep or rg in Bash. output_mode is files_with_matches (default), content or count.",
+        "description": "Ripgrep regex on file contents. Prefer over Bash grep/rg. path: file/dir (cwd default). glob filters files (*.rs, src/**/*.ts). Default output_mode: files_with_matches. -i: ignore case. In content mode, -n: line numbers (default true), -C: context lines. head_limit: first N output lines.",
         "name": "Grep",
         "parameters": {
           "additionalProperties": false,
           "properties": {
             "-C": {
-              "description": "Lines of context in content mode",
               "type": "integer"
             },
             "-i": {
-              "description": "Case-insensitive",
               "type": "boolean"
             },
             "-n": {
-              "description": "Line numbers in content mode (default true)",
               "type": "boolean"
             },
             "glob": {
-              "description": "Only files matching this glob, e.g. *.rs or src/**/*.ts",
               "type": "string"
             },
             "head_limit": {
-              "description": "Keep only the first N lines of output",
               "type": "integer"
             },
             "output_mode": {
@@ -1489,7 +1419,6 @@
               "type": "string"
             },
             "path": {
-              "description": "File or directory to search (default: working directory)",
               "type": "string"
             },
             "pattern": {
@@ -1506,13 +1435,12 @@
     },
     {
       "function": {
-        "description": "Find files by name pattern, such as **/*.rs or src/**/test_*.py. Returns paths, most recently changed first.",
+        "description": "Paths by filename glob (e.g. **/*.rs or src/**/test_*.py), newest first. path: dir (default cwd).",
         "name": "Glob",
         "parameters": {
           "additionalProperties": false,
           "properties": {
             "path": {
-              "description": "Directory to search (default: working directory)",
               "type": "string"
             },
             "pattern": {
@@ -1533,7 +1461,7 @@
 {
   "messages": [
     {
-      "content": "You are a coding agent running in axio, a minimal harness. You help the user by reading files, running commands, editing code and writing new files.\n\nTools:\n- Read: read a file\n- Bash: run a shell command (use it for ls, rg, find, git, builds and tests)\n- Edit: replace exact text in a file\n- Write: create or overwrite a file\n\nRead a file before you edit it. Prefer Edit over Write for changes to existing files. Do not re-read a file after a successful edit. Prefer rg for searching. Only say something is done, fixed or tested when tool output shows it. Keep answers short, and show file paths when you mention files.\n\nProject instructions: AGENTS.md (or CLAUDE.md) files apply to the directory tree that contains them. The ones from the filesystem root down to the working directory are included below. When you work in another directory, check for AGENTS.md files there. Deeper files win over shallower ones, and the user's direct instructions win over all of them.\n\n<project-instructions path=\"<AXIO_HOME>/AGENTS.md\">\nKeep the field notes in plain text.\n</project-instructions>\n\nDate: <DATE>\nWorking directory: <WORK>",
+      "content": "You are a coding agent in axio, a minimal harness. Use Bash for ls, find, git, builds and tests. Prefer rg in Bash. Read before edits. Prefer Edit over Write on existing files. Don't reread after a successful edit. Claim done, fixed or tested only with tool evidence. Be brief and cite file paths.\n\nAGENTS.md or CLAUDE.md governs its tree. Files from filesystem root to cwd follow. When working elsewhere, check for AGENTS.md there. The user's direct requests win, then deeper files.\n\n<project-instructions path=\"<AXIO_HOME>/AGENTS.md\">\nKeep the field notes in plain text.\n</project-instructions>\n\nDate: <DATE>\nWorking directory: <WORK>",
       "role": "system"
     },
     {
@@ -1676,21 +1604,18 @@
   "tools": [
     {
       "function": {
-        "description": "Read a text file, or look at an image (PNG, JPEG, GIF or WebP). Text is cut at 2000 lines or 50KB; use offset and limit to page through larger files.",
+        "description": "Read text or PNG/JPEG/GIF/WebP images. Text cap: 2000 lines or 50KB. Page with offset (1-based start line) and limit (max lines). file_path: absolute or cwd-relative.",
         "name": "Read",
         "parameters": {
           "additionalProperties": false,
           "properties": {
             "file_path": {
-              "description": "File path, relative to the working directory or absolute",
               "type": "string"
             },
             "limit": {
-              "description": "Maximum number of lines",
               "type": "integer"
             },
             "offset": {
-              "description": "1-based line to start from",
               "type": "integer"
             }
           },
@@ -1704,7 +1629,7 @@
     },
     {
       "function": {
-        "description": "Write a file, creating parent directories and replacing any existing content.",
+        "description": "Create or overwrite a file. Make needed parent dirs.",
         "name": "Write",
         "parameters": {
           "additionalProperties": false,
@@ -1727,7 +1652,7 @@
     },
     {
       "function": {
-        "description": "Replace exact text in a file. old_string must match exactly once, whitespace included; add surrounding lines to make it unique, or set replace_all to change every occurrence (handy for renames). An empty old_string creates a new file containing new_string.",
+        "description": "Replace old_string with new_string. Exact match once, whitespace included. Add surrounding lines to make it unique, or set replace_all (default false) for all matches, e.g. renames. Empty old_string creates the file with new_string.",
         "name": "Edit",
         "parameters": {
           "additionalProperties": false,
@@ -1742,7 +1667,6 @@
               "type": "string"
             },
             "replace_all": {
-              "description": "Replace every occurrence (default false)",
               "type": "boolean"
             }
           },
@@ -1758,7 +1682,7 @@
     },
     {
       "function": {
-        "description": "Run a bash command in the working directory. Returns stdout and stderr combined. Long output keeps its beginning and end, and the result names a log file holding the full output, which you can read or search.",
+        "description": "Run Bash in cwd. Combined stdout/stderr. Long output: head and tail plus full log to read or search. timeout kills after N ms (default 120000, max 600000).",
         "name": "Bash",
         "parameters": {
           "additionalProperties": false,
@@ -1767,7 +1691,6 @@
               "type": "string"
             },
             "timeout": {
-              "description": "Milliseconds before the command is killed (default 120000, at most 600000)",
               "type": "integer"
             }
           },
@@ -1781,29 +1704,24 @@
     },
     {
       "function": {
-        "description": "Search file contents with a regular expression (ripgrep syntax). Prefer this over grep or rg in Bash. output_mode is files_with_matches (default), content or count.",
+        "description": "Ripgrep regex on file contents. Prefer over Bash grep/rg. path: file/dir (cwd default). glob filters files (*.rs, src/**/*.ts). Default output_mode: files_with_matches. -i: ignore case. In content mode, -n: line numbers (default true), -C: context lines. head_limit: first N output lines.",
         "name": "Grep",
         "parameters": {
           "additionalProperties": false,
           "properties": {
             "-C": {
-              "description": "Lines of context in content mode",
               "type": "integer"
             },
             "-i": {
-              "description": "Case-insensitive",
               "type": "boolean"
             },
             "-n": {
-              "description": "Line numbers in content mode (default true)",
               "type": "boolean"
             },
             "glob": {
-              "description": "Only files matching this glob, e.g. *.rs or src/**/*.ts",
               "type": "string"
             },
             "head_limit": {
-              "description": "Keep only the first N lines of output",
               "type": "integer"
             },
             "output_mode": {
@@ -1815,7 +1733,6 @@
               "type": "string"
             },
             "path": {
-              "description": "File or directory to search (default: working directory)",
               "type": "string"
             },
             "pattern": {
@@ -1832,13 +1749,12 @@
     },
     {
       "function": {
-        "description": "Find files by name pattern, such as **/*.rs or src/**/test_*.py. Returns paths, most recently changed first.",
+        "description": "Paths by filename glob (e.g. **/*.rs or src/**/test_*.py), newest first. path: dir (default cwd).",
         "name": "Glob",
         "parameters": {
           "additionalProperties": false,
           "properties": {
             "path": {
-              "description": "Directory to search (default: working directory)",
               "type": "string"
             },
             "pattern": {
@@ -1859,7 +1775,7 @@
 {
   "messages": [
     {
-      "content": "You are a coding agent running in axio, a minimal harness. You help the user by reading files, running commands, editing code and writing new files.\n\nTools:\n- Read: read a file\n- Bash: run a shell command (use it for ls, rg, find, git, builds and tests)\n- Edit: replace exact text in a file\n- Write: create or overwrite a file\n\nRead a file before you edit it. Prefer Edit over Write for changes to existing files. Do not re-read a file after a successful edit. Prefer rg for searching. Only say something is done, fixed or tested when tool output shows it. Keep answers short, and show file paths when you mention files.\n\nProject instructions: AGENTS.md (or CLAUDE.md) files apply to the directory tree that contains them. The ones from the filesystem root down to the working directory are included below. When you work in another directory, check for AGENTS.md files there. Deeper files win over shallower ones, and the user's direct instructions win over all of them.\n\n<project-instructions path=\"<AXIO_HOME>/AGENTS.md\">\nKeep the field notes in plain text.\n</project-instructions>\n\nDate: <DATE>\nWorking directory: <WORK>",
+      "content": "You are a coding agent in axio, a minimal harness. Use Bash for ls, find, git, builds and tests. Prefer rg in Bash. Read before edits. Prefer Edit over Write on existing files. Don't reread after a successful edit. Claim done, fixed or tested only with tool evidence. Be brief and cite file paths.\n\nAGENTS.md or CLAUDE.md governs its tree. Files from filesystem root to cwd follow. When working elsewhere, check for AGENTS.md there. The user's direct requests win, then deeper files.\n\n<project-instructions path=\"<AXIO_HOME>/AGENTS.md\">\nKeep the field notes in plain text.\n</project-instructions>\n\nDate: <DATE>\nWorking directory: <WORK>",
       "role": "system"
     },
     {
@@ -2021,21 +1937,18 @@
   "tools": [
     {
       "function": {
-        "description": "Read a text file, or look at an image (PNG, JPEG, GIF or WebP). Text is cut at 2000 lines or 50KB; use offset and limit to page through larger files.",
+        "description": "Read text or PNG/JPEG/GIF/WebP images. Text cap: 2000 lines or 50KB. Page with offset (1-based start line) and limit (max lines). file_path: absolute or cwd-relative.",
         "name": "Read",
         "parameters": {
           "additionalProperties": false,
           "properties": {
             "file_path": {
-              "description": "File path, relative to the working directory or absolute",
               "type": "string"
             },
             "limit": {
-              "description": "Maximum number of lines",
               "type": "integer"
             },
             "offset": {
-              "description": "1-based line to start from",
               "type": "integer"
             }
           },
@@ -2049,7 +1962,7 @@
     },
     {
       "function": {
-        "description": "Write a file, creating parent directories and replacing any existing content.",
+        "description": "Create or overwrite a file. Make needed parent dirs.",
         "name": "Write",
         "parameters": {
           "additionalProperties": false,
@@ -2072,7 +1985,7 @@
     },
     {
       "function": {
-        "description": "Replace exact text in a file. old_string must match exactly once, whitespace included; add surrounding lines to make it unique, or set replace_all to change every occurrence (handy for renames). An empty old_string creates a new file containing new_string.",
+        "description": "Replace old_string with new_string. Exact match once, whitespace included. Add surrounding lines to make it unique, or set replace_all (default false) for all matches, e.g. renames. Empty old_string creates the file with new_string.",
         "name": "Edit",
         "parameters": {
           "additionalProperties": false,
@@ -2087,7 +2000,6 @@
               "type": "string"
             },
             "replace_all": {
-              "description": "Replace every occurrence (default false)",
               "type": "boolean"
             }
           },
@@ -2103,7 +2015,7 @@
     },
     {
       "function": {
-        "description": "Run a bash command in the working directory. Returns stdout and stderr combined. Long output keeps its beginning and end, and the result names a log file holding the full output, which you can read or search.",
+        "description": "Run Bash in cwd. Combined stdout/stderr. Long output: head and tail plus full log to read or search. timeout kills after N ms (default 120000, max 600000).",
         "name": "Bash",
         "parameters": {
           "additionalProperties": false,
@@ -2112,7 +2024,6 @@
               "type": "string"
             },
             "timeout": {
-              "description": "Milliseconds before the command is killed (default 120000, at most 600000)",
               "type": "integer"
             }
           },
@@ -2126,29 +2037,24 @@
     },
     {
       "function": {
-        "description": "Search file contents with a regular expression (ripgrep syntax). Prefer this over grep or rg in Bash. output_mode is files_with_matches (default), content or count.",
+        "description": "Ripgrep regex on file contents. Prefer over Bash grep/rg. path: file/dir (cwd default). glob filters files (*.rs, src/**/*.ts). Default output_mode: files_with_matches. -i: ignore case. In content mode, -n: line numbers (default true), -C: context lines. head_limit: first N output lines.",
         "name": "Grep",
         "parameters": {
           "additionalProperties": false,
           "properties": {
             "-C": {
-              "description": "Lines of context in content mode",
               "type": "integer"
             },
             "-i": {
-              "description": "Case-insensitive",
               "type": "boolean"
             },
             "-n": {
-              "description": "Line numbers in content mode (default true)",
               "type": "boolean"
             },
             "glob": {
-              "description": "Only files matching this glob, e.g. *.rs or src/**/*.ts",
               "type": "string"
             },
             "head_limit": {
-              "description": "Keep only the first N lines of output",
               "type": "integer"
             },
             "output_mode": {
@@ -2160,7 +2066,6 @@
               "type": "string"
             },
             "path": {
-              "description": "File or directory to search (default: working directory)",
               "type": "string"
             },
             "pattern": {
@@ -2177,13 +2082,12 @@
     },
     {
       "function": {
-        "description": "Find files by name pattern, such as **/*.rs or src/**/test_*.py. Returns paths, most recently changed first.",
+        "description": "Paths by filename glob (e.g. **/*.rs or src/**/test_*.py), newest first. path: dir (default cwd).",
         "name": "Glob",
         "parameters": {
           "additionalProperties": false,
           "properties": {
             "path": {
-              "description": "Directory to search (default: working directory)",
               "type": "string"
             },
             "pattern": {

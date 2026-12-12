@@ -136,6 +136,10 @@ pub mod workspace;
 #[cfg(test)]
 mod testserve;
 
+/// The tests' allocator, which counts what each thread holds.
+#[cfg(test)]
+mod testalloc;
+
 #[cfg(feature = "ordered-json")]
 fn sorted_json(value: &serde_json::Value) -> serde_json::Value {
     let mut value = value.clone();

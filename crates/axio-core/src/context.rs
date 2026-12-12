@@ -5,18 +5,10 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// axio's role, which `--system-prompt` replaces.
-const ROLE: &str = "You are a coding agent running in axio, a minimal harness. You help the user by reading files, running commands, editing code and writing new files.
-
-Tools:
-- Read: read a file
-- Bash: run a shell command (use it for ls, rg, find, git, builds and tests)
-- Edit: replace exact text in a file
-- Write: create or overwrite a file
-
-Read a file before you edit it. Prefer Edit over Write for changes to existing files. Do not re-read a file after a successful edit. Prefer rg for searching. Only say something is done, fixed or tested when tool output shows it. Keep answers short, and show file paths when you mention files.";
+const ROLE: &str = "You are a coding agent in axio, a minimal harness. Use Bash for ls, find, git, builds and tests. Prefer rg in Bash. Read before edits. Prefer Edit over Write on existing files. Don't reread after a successful edit. Claim done, fixed or tested only with tool evidence. Be brief and cite file paths.";
 
 /// How AGENTS.md files apply, kept whatever replaces [`ROLE`].
-const RULES: &str = "Project instructions: AGENTS.md (or CLAUDE.md) files apply to the directory tree that contains them. The ones from the filesystem root down to the working directory are included below. When you work in another directory, check for AGENTS.md files there. Deeper files win over shallower ones, and the user's direct instructions win over all of them.";
+const RULES: &str = "AGENTS.md or CLAUDE.md governs its tree. Files from filesystem root to cwd follow. When working elsewhere, check for AGENTS.md there. The user's direct requests win, then deeper files.";
 
 /// The media type of an image file axio can attach, by its extension.
 pub fn image_type(path: &Path) -> Option<&'static str> {
@@ -418,7 +410,7 @@ pub fn sub_agent_prompt(cwd: &Path, instructions: &str, rules: bool) -> String {
 fn project_instructions(cwd: &Path) -> String {
     let found = files(cwd);
     if found.is_empty() {
-        return "\n\nNo AGENTS.md or CLAUDE.md applies to the working directory.".into();
+        return "\n\nNo AGENTS.md or CLAUDE.md applies here.".into();
     }
     found
         .into_iter()
@@ -553,7 +545,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("AGENTS.md"), "Indent with tabs.").unwrap();
         let default = system_prompt(&dir, None, None, None);
-        let rules = default.find("Project instructions: AGENTS.md").unwrap();
+        let rules = default
+            .find("AGENTS.md or CLAUDE.md governs its tree")
+            .unwrap();
         let project = default.find("\n\n<project-instructions").unwrap();
         (dir, default, rules, project)
     }
@@ -561,19 +555,19 @@ mod tests {
     #[test]
     fn a_replaced_prompt_keeps_the_agents_md_rules_and_the_place() {
         let (dir, default, rules, _) = prompts("replace");
-        assert!(default.starts_with("You are a coding agent running in axio"));
+        assert!(default.starts_with("You are a coding agent in axio"));
         let replaced = system_prompt(&dir, None, Some("You review code."), None);
         assert_eq!(
             replaced,
             format!("You review code.\n\n{}", &default[rules..]),
             "only the role changes"
         );
-        assert!(replaced.contains("Deeper files win over shallower ones"));
+        assert!(replaced.contains("The user's direct requests win, then deeper files"));
         assert!(replaced.contains("Indent with tabs."));
         assert!(replaced.contains("\nDate: "));
         assert!(replaced.contains(&format!("Working directory: {}", dir.display())));
         let skills = system_prompt(&dir, Some("Skills: none"), Some("You review code."), None);
-        assert!(skills.contains("over all of them.\n\nSkills: none\n\n<project-instructions"));
+        assert!(skills.contains("then deeper files.\n\nSkills: none\n\n<project-instructions"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

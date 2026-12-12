@@ -255,6 +255,7 @@ down:
 | `memory.session_long.peak_rss` | `bench.yml` (`ratchet.py`) | 0.75 MiB |
 | `overhead.minimal.tokens` | `crates/axio/tests/golden.rs`, every platform | none |
 | `overhead.standard.tokens` | `crates/axio/tests/golden.rs`, every platform | none |
+| `overhead.worker.tokens` | `crates/axio/tests/golden.rs`, every platform | none |
 
 - **Size and memory** are measured on GitHub's `ubuntu-latest` runner by the
   bench job, with `held` taken from that runner, not from the M5 Max
@@ -265,12 +266,12 @@ down:
   as soon as the head is built, so `compare.py --ratchet bench/ratchet.json`
   fails a size over `held` there, before the timed rounds; `ratchet.py` then
   judges only the measures taken.
-- **Per-turn overhead** is the system prompt plus the tool list that every
-  request carries, for the built-in `minimal` and `standard` profiles in an
-  empty project, at four bytes a token (as `/context` and compaction
-  estimate). The test runs the real binary against a local stand-in and
-  reads its first request. It is exact, so the test fails when the overhead
-  moves either way: lower `held` to the new value when it shrinks.
+- **Per-turn overhead** is the system prompt plus the tool list for the
+  built-in `minimal` and `standard` profiles and `axio work` with Read,
+  Edit and Grep in an empty project. The test reads the real binary's first
+  request to a local stand-in and counts four bytes per token, as `/context`
+  and compaction estimate. The counts must match `held` in `ratchet.json`
+  exactly. Lower `held` when overhead shrinks.
 - **Raising.** A pull request that raises `held` or `slack`, or drops a
   measure, must give that measure a new `"raised"` reason naming the pull
   request; `ratchet.py --base-ratchet` refuses it otherwise.
