@@ -112,6 +112,7 @@ pub fn hint(provider: &str) -> Option<String> {
         return None;
     }
     Some(match provider {
+        crate::provider::responses::PROVIDER => crate::provider::responses::CONFIG_HINT.into(),
         crate::chatgpt::PROVIDER => "not signed in to ChatGPT; run ax setup".to_string(),
         p => format!(
             "not signed in; run ax setup or set {}",

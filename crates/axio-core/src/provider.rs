@@ -57,7 +57,7 @@ pub const ABORTED: &str = "aborted";
 pub enum Api {
     Anthropic,
     OpenAi,
-    /// The Responses API, for a ChatGPT sign-in.
+    /// The Responses API, for ChatGPT sign-ins and custom endpoints.
     Responses,
 }
 
@@ -82,7 +82,7 @@ impl Model {
         };
         let api = match provider.as_str() {
             "anthropic" => Api::Anthropic,
-            crate::chatgpt::PROVIDER => Api::Responses,
+            crate::chatgpt::PROVIDER | responses::PROVIDER => Api::Responses,
             _ => Api::OpenAi,
         };
         Model { provider, id, api }
@@ -298,20 +298,21 @@ fn complete_on_api(req: &Request, on: &mut dyn FnMut(Delta)) -> Result<Reply, St
     }
 }
 
-pub(crate) fn agent() -> ureq::Agent {
-    http(None)
-}
-
 /// An HTTP client that never follows redirects: a redirect would carry
 /// headers such as `x-api-key` to whatever server it names. A 3xx comes
 /// back as an error status instead.
 pub(crate) fn http(timeout: Option<Duration>) -> ureq::Agent {
-    ureq::Agent::config_builder()
+    http_for(timeout, false)
+}
+
+fn http_for(timeout: Option<Duration>, direct: bool) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .max_redirects(0)
-        .timeout_global(timeout)
-        .build()
-        .into()
+        .timeout_global(timeout);
+    // An HTTP proxy could receive the custom endpoint's bearer key in cleartext.
+    let config = if direct { config.proxy(None) } else { config };
+    config.build().into()
 }
 
 /// A set environment variable, with empty values treated as unset.
@@ -323,10 +324,40 @@ pub fn env(name: &str) -> Option<String> {
 pub(crate) enum ErrorDetails {
     Provider,
     ChatGpt,
+    Responses,
 }
 
 impl ErrorDetails {
+    fn direct(self, url: &str) -> bool {
+        matches!(self, Self::Responses)
+            && url
+                .get(..7)
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+    }
+
+    fn read(self, status: u16, mut body: ureq::Body) -> String {
+        let text = if matches!(self, Self::Responses) {
+            if matches!(status, 300..=399 | 401) {
+                return self.body(status, "");
+            }
+            body.with_config()
+                .limit(8192)
+                .read_to_string()
+                .unwrap_or_else(|_| "could not read the endpoint's error body (8 KiB limit)".into())
+        } else {
+            body.read_to_string().unwrap_or_default()
+        };
+        self.body(status, &text)
+    }
+
     pub(crate) fn body(self, status: u16, text: &str) -> String {
+        if matches!(self, Self::Responses) {
+            match status {
+                401 => return responses::KEY_HINT.into(),
+                300..=399 => return responses::BASE_HINT.into(),
+                _ => {}
+            }
+        }
         if !matches!(self, Self::ChatGpt) || status != 401 {
             return error_body(text);
         }
@@ -423,7 +454,7 @@ pub(crate) fn post_stream(
     body: &[u8],
     errors: ErrorDetails,
 ) -> Result<BufReader<impl Read + use<>>, String> {
-    let mut req = agent().post(url);
+    let mut req = http_for(None, errors.direct(url)).post(url);
     for (k, v) in headers {
         req = req.header(*k, v);
     }
@@ -440,12 +471,11 @@ pub(crate) fn post_stream(
         .and_then(|v| v.trim().parse::<u64>().ok())
         .map(|s| format!(" (retry after {s}s)"))
         .unwrap_or_default();
-    let mut body = resp.into_body();
+    let body = resp.into_body();
     if !(200..300).contains(&status) {
-        let text = body.read_to_string().unwrap_or_default();
         return Err(format!(
             "{status} from {url}{retry_after}: {}",
-            errors.body(status, &text)
+            errors.read(status, body)
         ));
     }
     Ok(BufReader::new(body.into_reader()))
@@ -470,7 +500,7 @@ pub(crate) fn get_json_within(
     errors: ErrorDetails,
     wait: Duration,
 ) -> Result<serde_json::Value, String> {
-    let mut req = http(Some(wait)).get(url);
+    let mut req = http_for(Some(wait), errors.direct(url)).get(url);
     for (k, v) in headers {
         req = req.header(*k, v);
     }
@@ -478,13 +508,16 @@ pub(crate) fn get_json_within(
         .call()
         .map_err(|e| format!("could not reach {url}: {e}"))?;
     let status = resp.status().as_u16();
-    let text = resp.into_body().read_to_string().unwrap_or_default();
+    if matches!(errors, ErrorDetails::Responses) && matches!(status, 404 | 405) {
+        return Ok(serde_json::json!({"data": []}));
+    }
     if !(200..300).contains(&status) {
         return Err(format!(
             "{status} from {url}: {}",
-            errors.body(status, &text)
+            errors.read(status, resp.into_body())
         ));
     }
+    let text = resp.into_body().read_to_string().unwrap_or_default();
     serde_json::from_str(&text).map_err(|_| format!("{url} did not return JSON"))
 }
 
@@ -495,7 +528,11 @@ pub(crate) fn model_ids(list: &serde_json::Value) -> Result<Vec<String>, String>
         .ok_or("the model list had no data")?;
     let mut ids: Vec<String> = data
         .iter()
-        .filter_map(|m| m["id"].as_str().map(String::from))
+        .filter_map(|m| m["id"].as_str())
+        .filter(|id| !id.is_empty() && id.len() <= 200 && !id.chars().any(|c| {
+            c.is_control() || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        }))
+        .map(String::from)
         .collect();
     ids.sort();
     Ok(ids)
@@ -527,11 +564,12 @@ pub fn info(model: &str) -> Option<Info> {
     all.iter().find(|(m, _)| m == model).map(|(_, i)| i.clone())
 }
 
-/// Providers with a built-in endpoint.
-pub const KNOWN: [&str; 6] = [
+/// Named provider rows, including the configurable Responses endpoint.
+pub const KNOWN: [&str; 7] = [
     "anthropic",
     "chatgpt",
     "openai",
+    responses::PROVIDER,
     "openrouter",
     OLLAMA_CLOUD,
     opencode::PROVIDER,
@@ -542,12 +580,18 @@ pub const KNOWN: [&str; 6] = [
 pub fn signed_in() -> Vec<String> {
     let mut out: Vec<String> = KNOWN
         .iter()
-        .filter(|p| !crate::auth::missing_key(p))
+        .filter(|p| {
+            if **p == responses::PROVIDER {
+                responses::configured()
+            } else {
+                !crate::auth::missing_key(p)
+            }
+        })
         .map(|p| p.to_string())
         .collect();
     if let Some(path) = crate::auth::path() {
         for (name, entry) in crate::auth::read(path) {
-            if !matches!(name.as_str(), "mcp" | "chatgpt")
+            if !matches!(name.as_str(), "mcp" | "chatgpt" | responses::PROVIDER)
                 && !out.contains(&name)
                 && entry["baseUrl"].is_string()
             {
@@ -563,6 +607,7 @@ pub fn models(provider: &str) -> Result<Vec<String>, String> {
     let ids = match provider {
         "anthropic" => anthropic::models()?,
         crate::chatgpt::PROVIDER => crate::chatgpt::models()?,
+        responses::PROVIDER => responses::models()?,
         opencode::PROVIDER => opencode::models()?,
         p => openai::models(p)?,
     };
@@ -654,6 +699,42 @@ mod tests {
         let object = serde_json::from_str(raw).unwrap();
         assert_eq!(tool_arguments(&object), r#"{"a":"x","z":{"a":1,"b":0}}"#);
         assert_eq!(tool_arguments(&serde_json::Value::from(raw)), raw);
+    }
+
+    #[test]
+    fn responses_model_listing_allows_a_server_without_a_models_route() {
+        use crate::testserve::serve;
+        for status in [404, 405] {
+            let server = serve(move |_| {
+                format!("HTTP/1.1 {status} X\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+            });
+            let list = get_json_within(
+                &format!("{}/models", server.base),
+                &[],
+                ErrorDetails::Responses,
+                LIST_WAIT,
+            );
+            assert!(
+                list.and_then(|list| model_ids(&list))
+                    .is_ok_and(|ids| ids.is_empty()),
+                "expected an empty list for {status}"
+            );
+        }
+    }
+
+    #[test]
+    fn discovery_rejects_unsafe_model_ids() {
+        use serde_json::json;
+        let limit = "é".repeat(100);
+        let list = json!({"data":[
+            {"id":"org/valid"}, {"id":limit}, {"id":"é".repeat(101)},
+            {"id":"line\nbreak"}, {"id":"with\tcontrol"}, {"id":"control\u{1b}"},
+            {"id":"bidi\u{202e}"}, {"id":"bidi\u{2067}"}, {"id":"line\u{2028}separator"}
+        ]});
+        assert!(
+            model_ids(&list).is_ok_and(|ids| ids == ["org/valid", limit.as_str()]),
+            "discovery must keep only the valid model IDs"
+        );
     }
 
     #[test]

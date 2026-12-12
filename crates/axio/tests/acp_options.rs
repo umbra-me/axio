@@ -19,6 +19,8 @@ fn clean(cmd: &mut Command) -> &mut Command {
         "ANTHROPIC_BASE_URL",
         "OPENAI_API_KEY",
         "OPENAI_BASE_URL",
+        "RESPONSES_API_KEY",
+        "RESPONSES_BASE_URL",
         "OPENROUTER_API_KEY",
         "OPENROUTER_BASE_URL",
         "OLLAMA_API_KEY",
@@ -171,6 +173,139 @@ fn options_of(home: &std::path::Path, project: &std::path::Path, env: &[(&str, &
     let _ = child.kill();
     let _ = child.wait();
     answer
+}
+
+#[test]
+fn lists_models_from_a_configured_responses_endpoint() {
+    let home = std::env::temp_dir().join(format!("axio-acp-responses-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/gateway/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        let mut lines = BufReader::new(&mut stream).lines();
+        assert_eq!(
+            lines.next().unwrap().unwrap(),
+            "GET /gateway/v1/models HTTP/1.1"
+        );
+        let authenticated = lines
+            .map(Result::unwrap)
+            .take_while(|line| !line.is_empty())
+            .any(|line| line.eq_ignore_ascii_case("authorization: Bearer fixture"));
+        assert!(authenticated, "expected the endpoint's bearer key");
+        let body = r#"{"data":[{"id":"fixture-model"}]}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+    let r = options_of(
+        &home,
+        &home,
+        &[
+            ("RESPONSES_BASE_URL", &base),
+            ("RESPONSES_API_KEY", "fixture"),
+        ],
+    );
+    std::fs::remove_dir_all(home).unwrap();
+    assert_eq!(
+        r["result"]["_meta"]["axio"]["signedIn"],
+        json!(["responses"])
+    );
+    let models = r["result"]["configOptions"][0]["options"]
+        .as_array()
+        .unwrap();
+    assert!(
+        models
+            .iter()
+            .any(|model| model["value"] == "responses/fixture-model")
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn responses_model_discovery_uses_a_short_timeout() {
+    let home =
+        std::env::temp_dir().join(format!("axio-acp-responses-timeout-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (accepted, start) = std::sync::mpsc::channel();
+    let (finish, wait) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let (_stream, _) = listener.accept().unwrap();
+        accepted.send(std::time::Instant::now()).unwrap();
+        let _ = wait.recv();
+    });
+    let r = options_of(
+        &home,
+        &home,
+        &[
+            ("RESPONSES_BASE_URL", &base),
+            ("RESPONSES_API_KEY", "fixture"),
+        ],
+    );
+    let elapsed = start
+        .try_recv()
+        .expect("a discovery request reached the server")
+        .elapsed();
+    drop(finish);
+    std::fs::remove_dir_all(home).unwrap();
+    assert!(r["result"].is_object());
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "discovery waited {elapsed:?}"
+    );
+}
+
+#[test]
+fn https_responses_discovery_uses_connect_without_sending_the_bearer_key() {
+    let home =
+        std::env::temp_dir().join(format!("axio-acp-responses-proxy-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let (send, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (stream, _) = proxy.accept().unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let lines: Vec<_> = BufReader::new(stream)
+            .lines()
+            .map(Result::unwrap)
+            .take_while(|line| !line.is_empty())
+            .collect();
+        let connect = lines
+            .first()
+            .is_some_and(|line| line.starts_with("CONNECT 127.0.0.1:9 "));
+        let no_bearer = lines.iter().all(|line| {
+            !line.to_ascii_lowercase().starts_with("authorization:")
+                && !line.contains("fixture-key")
+        });
+        send.send((connect, no_bearer)).unwrap();
+    });
+    let r = options_of(
+        &home,
+        &home,
+        &[
+            ("RESPONSES_BASE_URL", "https://127.0.0.1:9/v1"),
+            ("RESPONSES_API_KEY", "fixture-key"),
+            ("HTTPS_PROXY", &proxy_url),
+            ("ALL_PROXY", &proxy_url),
+            ("NO_PROXY", ""),
+        ],
+    );
+    std::fs::remove_dir_all(home).unwrap();
+    assert!(r["result"].is_object());
+    assert_eq!(received.try_recv().ok(), Some((true, true)));
 }
 
 #[test]
