@@ -74,6 +74,7 @@ awk '{ print NR, $0 }' > "$T/list" <<'LIST'
 90 pty_check
 120 ask_check
 60 progress
+60 turn_notify
 60 firstrun
 60 setup
 30 tab
