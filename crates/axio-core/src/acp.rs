@@ -27,6 +27,8 @@ const DIFF_FILE_LIMIT: u64 = 1024 * 1024;
 const INVALID_PARAMS: i64 = -32602;
 const NOT_FOUND: i64 = -32601;
 const INTERNAL: i64 = -32603;
+/// ACP's "authentication required".
+const AUTH_REQUIRED: i64 = -32000;
 
 /// Builds a session's agent for a folder: the session id to continue, if
 /// any, and the client's MCP servers in `mcp.json` form.
@@ -475,6 +477,11 @@ impl Server {
         let Some(s) = self.sessions.get_mut(&sid) else {
             return reply(Err((INVALID_PARAMS, format!("no session {sid}"))));
         };
+        // The handshake and sessions need no sign-in, so a client can list
+        // and load them; a turn does.
+        if let Some(hint) = s.agent.sign_in_hint() {
+            return reply(Err((AUTH_REQUIRED, hint)));
+        }
         let (text, attached) = content(&params["prompt"]);
         let mode = s.agent.permissions().mode;
         if let Ok(mut r) = peer.running.lock() {

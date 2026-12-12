@@ -28,7 +28,8 @@ with cargo.
 ```sh
 ./install.sh               # from a checkout: axio, ax, axio-full, axio-min
 cargo install --git https://github.com/axio-sh/axio --locked axio   # just axio
-axio                      # interactive; offers every way to sign in on first run
+axio                      # interactive; the first run asks a few setup questions
+axio setup                # ask them again (axio setup theme asks one)
 axio auth set anthropic   # or set or change it here, or export ANTHROPIC_API_KEY
 axio -p "explain src/"    # one answer, then exit
 git diff | axio -p "review this"
@@ -38,6 +39,7 @@ axio -r                   # pick one of this directory's recent sessions
 axio --name "parser bug"  # name the session you are starting
 axio sessions --search parser
 axio export -o session.md # the last session here as Markdown, to read or pass on
+axio settings set effort high   # change a setting without starting a session
 axio update               # install the latest release (--check only looks)
 axio doctor               # check the install and local configuration
 axio gui                  # the desktop app; axio app is the same command (see Pieces)
@@ -554,6 +556,94 @@ trust the project: axio asks once, remembers the answer in
 `~/.axio/agent/trust.json`, and `--trust` or `--no-project-config` decide it for
 one run. Flags beat environment variables, which beat settings.
 
+`axio settings` reads and changes these files without starting a session,
+signing in or touching the network, so it works on a fresh machine or
+offline. With no arguments at a terminal it opens the list `/settings` shows.
+Like `/settings`, it saves each change as it is made rather than on Esc, so
+a closed terminal or Ctrl-C never loses a change; Esc leaves. For scripts:
+
+```sh
+axio settings get effort
+axio settings set statusLine.afterTurn '["context","speed"]'
+axio settings set fastMode true      # the value is JSON when it parses, else text
+axio settings set compactModel null  # null removes the key
+axio settings set compactModel -- --project  # after --, a value can start with -
+axio settings list --json            # every setting that is set
+axio settings path                   # the files in effect, in the order they apply
+```
+
+`get` and `list` show the values in effect, merged as a session merges them:
+the project file over yours, a `null` leaving your value, and hooks from both
+files. Keys are dotted; an unknown one is refused with the closest known key
+named (hook events too). A value a session would refuse at start, such as an
+unknown `permissions.defaultMode` or a rule that does not parse, is refused,
+and so is a value of the wrong kind. Writes keep the file's other keys and
+nesting, hold a lock beside the file (`.settings.json.lock`) so two writers
+never lose each other's change, and replace the file whole through a
+temporary file at `0600`, as `auth.json` is written. A file that does not
+parse, is not a JSON object or is not a regular file is never written over.
+
+`--project` reads and writes this project's `.axio/settings.json` instead.
+It says whether the project is trusted before writing, writes an untrusted
+project only with `--force` (its settings apply once you trust it), and
+refuses a `.axio` folder or settings file that is a link, or a settings file
+that is not a regular file, so a project cannot point the write elsewhere.
+Options come before the command; the list itself always changes your own
+settings, so `--project` works with `get`, `set` and `list`.
+
+## First run and `axio setup`
+
+The first time axio starts at a terminal and the model it would use has no
+sign-in, it asks a few questions before the session opens, so the answers
+(model, profile, imports) build the first session. They come in this order,
+each with a default and skippable with Esc:
+
+1. **Sign in to**: Anthropic, a ChatGPT subscription, OpenAI, OpenRouter,
+   Ollama Cloud, OpenCode Go or another OpenAI-compatible endpoint. The
+   default is the first provider with a key already in the environment.
+2. **Default model**: that provider's models, on axio's default where the
+   list has it. With no list, nothing is typed in (it would be saved and
+   sent as the model): `axio settings set model <provider>/<model>` sets it.
+3. **Import from other tools?**: only when `axio import` would find
+   something. Default: no. Yes takes skills and roles only: hooks, plugins
+   and MCP servers start programs, so they wait for `axio import`, which
+   lists each with what it runs.
+4. **Profile**: minimal, standard or full (see "Profiles and modules").
+   Default: standard. The installer's `preset` in `pieces.json` does not
+   answer it; only a profile in settings does.
+5. **Theme**: dark, light or none (no colour). Default: dark, or none when
+   `NO_COLOR` is set. Dark and light look the same today: both use the
+   terminal's own palette, and `light` is kept for when they differ.
+   `axio settings set theme` takes only these three.
+6. **Pieces to add**: the desktop app, dictation, both or none, noted in
+   `~/.axio/pieces.json` for when pieces can be installed. Default: none.
+
+Each answer is saved as it is given (`pieces.json` and `imports.json`
+under the same lock and whole-file replace as settings, created at 0600), and a question whose answer is already on
+disk (in settings, or in `~/.axio/pieces.json` from the installer) is not
+asked. The sign-in check is for the model axio would use: an `auth.json`
+with only MCP sign-ins, or another provider's key or `<NAME>_BASE_URL`, is
+not one. Setup is marked begun (`~/.axio/agent/setup.started`) before its
+first question and finished (`setup.done`) after its last, so a run cut
+short, even right after signing in, picks up at the next question. Once
+`setup.done` is there, a start looks at that one file and nothing more; an
+older install whose model already works gets it on its first start.
+`axio setup` asks every question again with the current answers as
+defaults, and `axio setup <step>` (`sign-in`, `model`, `import`, `profile`,
+`theme` or `pieces`) asks one.
+
+Only a terminal a person can answer asks: stdin and stdout both terminals,
+and `CI` unset. Anything else never asks about signing in, `axio -p -r`
+included, which stops before it lists sessions. `-p`, a piped prompt, a
+redirected stdout, `axio work` and `CI` print one line naming what to run,
+such as `axio: not signed in; run ax setup or set ANTHROPIC_API_KEY`, and
+exit non-zero; with `--output-format json` or `stream-json` that line is
+the `message` of the format's closing `error` object on stdout. `axio acp`
+is the exception: its handshake, `session/new`, `session/list` and
+`session/load` need no sign-in, so a client can show sessions, and a
+`session/prompt` that needs one is answered with ACP's "authentication
+required" error (`-32000`) carrying the same line.
+
 ## Hooks and plugins
 
 Hooks are commands axio runs at fixed points, in the format Claude Code, Codex
@@ -786,7 +876,10 @@ Each session is set up as `axio -p` would be in its folder: your settings,
 profile, plugins, hooks, skills and MCP servers, plus any MCP servers the
 client passes. A project's own configuration loads only if you trusted it
 before, in a terminal, or when the client starts `axio acp --trust`;
-`--profile <name>` picks a profile.
+`--profile <name>` picks a profile. Unlike `axio -p`, it starts with no
+sign-in: the handshake and sessions work, and a prompt whose model has no
+sign-in gets the "authentication required" error (`-32000`) with the line
+naming `ax setup`.
 
 - Changes and commands ask through the client, with the same choices the
   terminal offers. The call a question is about is announced first, with

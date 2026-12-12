@@ -69,6 +69,15 @@ impl Fixture {
         );
     }
 
+    /// A saved key, so a run with no prompt gets as far as finding none
+    /// instead of stopping at the sign-in hint. No request is made.
+    fn signed_in(&self) {
+        self.write(
+            "axio-home/auth.json",
+            r#"{"anthropic": {"apiKey": "never-sent"}}"#,
+        );
+    }
+
     fn command(&self) -> Command {
         let mut axio = Command::new(env!("CARGO_BIN_EXE_axio"));
         axio.current_dir(self.work())
@@ -143,6 +152,7 @@ impl Drop for Fixture {
 fn startup_notices_keep_their_order_and_bytes() {
     let f = Fixture::new("notices");
     f.noisy();
+    f.signed_in();
 
     // Trusted for this run: every notice, in startup's order, before the
     // prompt is found missing.
@@ -364,6 +374,7 @@ fn saved_sessions(f: &Fixture) {
 #[test]
 fn the_session_picker_keeps_its_prompt_and_errors() {
     let f = Fixture::new("pick");
+    f.signed_in();
     let empty = f.run(&["-p", "-r", "--no-session"], "1\n");
     assert_eq!(
         f.text(&empty.stderr),
