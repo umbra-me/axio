@@ -9,6 +9,35 @@ pub mod openai;
 pub mod opencode;
 pub mod responses;
 
+macro_rules! request_object {
+    ($($key:literal: $value:expr),+ $(,)?) => {
+        $crate::provider::build_request_object(&mut [$(
+            ($key, serde_json::Value::from($value)),
+        )+])
+    };
+}
+use request_object;
+
+// Share the map insertion code across request shapes and move owned values in.
+#[inline(never)]
+fn build_request_object(fields: &mut [(&str, serde_json::Value)]) -> serde_json::Value {
+    let mut object = serde_json::Map::new();
+    for (key, value) in fields {
+        object.insert((*key).to_owned(), std::mem::take(value));
+    }
+    serde_json::Value::Object(object)
+}
+
+fn tool_arguments(input: &serde_json::Value) -> String {
+    match input {
+        serde_json::Value::String(raw) => raw.clone(),
+        #[cfg(feature = "ordered-json")]
+        other => crate::sorted_json(other).to_string(),
+        #[cfg(not(feature = "ordered-json"))]
+        other => other.to_string(),
+    }
+}
+
 /// Ollama's hosted models, which speak the OpenAI-compatible API.
 pub const OLLAMA_CLOUD: &str = "ollama-cloud";
 
@@ -319,22 +348,89 @@ impl ErrorDetails {
     }
 }
 
+/// A request body as JSON, indented as ureq's `send_json` wrote it, so
+/// the bytes a provider sees stay the same.
+pub(crate) fn json_body(body: &impl serde::Serialize) -> Vec<u8> {
+    let mut out = Vec::new();
+    // Writing to a Vec fails only on a map key that is not a string, and
+    // every body here has string keys.
+    let _ = serde_json::to_writer_pretty(&mut out, body);
+    out
+}
+
+/// A body whose `key` is the history, written one message at a time by
+/// `each` rather than held whole as JSON values. `head` holds the other
+/// fields, and `key` with any value to keep its place among them.
+pub(crate) struct Lazy<'a> {
+    pub head: serde_json::Value,
+    pub key: &'static str,
+    pub messages: &'a [Message],
+    pub each: &'a dyn Fn(&Message, &mut Vec<serde_json::Value>),
+}
+
+impl Lazy<'_> {
+    fn into_bytes(mut self) -> Vec<u8> {
+        // The history is still a placeholder here. Sort each message only
+        // when we write it, so the GUI never copies the whole transcript.
+        if cfg!(feature = "ordered-json") {
+            self.head.sort_all_objects();
+        }
+        json_body(&self)
+    }
+}
+
+impl serde::Serialize for Lazy<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let fields = self.head.as_object().into_iter().flatten();
+        let mut map = s.serialize_map(self.head.as_object().map(|o| o.len()))?;
+        for (k, v) in fields {
+            if k == self.key {
+                map.serialize_entry(k, &Each(self))?;
+            } else {
+                map.serialize_entry(k, v)?;
+            }
+        }
+        map.end()
+    }
+}
+
+struct Each<'a, 'b>(&'b Lazy<'a>);
+
+impl serde::Serialize for Each<'_, '_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = s.serialize_seq(None)?;
+        let mut items = Vec::new();
+        for m in self.0.messages {
+            (self.0.each)(m, &mut items);
+            for mut item in items.drain(..) {
+                if cfg!(feature = "ordered-json") {
+                    item.sort_all_objects();
+                }
+                seq.serialize_element(&item)?;
+            }
+        }
+        seq.end()
+    }
+}
+
 /// Sends a JSON body and returns a reader over the event stream, or the
 /// provider's error body when the status is not 2xx.
 pub(crate) fn post_stream(
     url: &str,
     headers: &[(&str, String)],
-    body: &serde_json::Value,
+    body: &[u8],
     errors: ErrorDetails,
 ) -> Result<BufReader<impl Read + use<>>, String> {
     let mut req = agent().post(url);
     for (k, v) in headers {
         req = req.header(*k, v);
     }
-    #[cfg(feature = "ordered-json")]
-    let body = &crate::sorted_json(body);
+    // Where `send_json` put it: after the caller's headers.
     let resp = req
-        .send_json(body)
+        .header("content-type", "application/json; charset=utf-8")
+        .send(body)
         .map_err(|e| format!("request to {url} failed: {e}"))?;
     let status = resp.status().as_u16();
     let retry_after = resp
@@ -553,6 +649,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tool_arguments_sort_objects_and_keep_raw_strings() {
+        let raw = r#"{"z":{"b":0,"a":1},"a":"x"}"#;
+        let object = serde_json::from_str(raw).unwrap();
+        assert_eq!(tool_arguments(&object), r#"{"a":"x","z":{"a":1,"b":0}}"#);
+        assert_eq!(tool_arguments(&serde_json::Value::from(raw)), raw);
+    }
+
+    #[test]
     fn credentials_never_follow_a_redirect() {
         use crate::testserve::{ok, redirect, serve};
         let other = serve(|_| ok("{}"));
@@ -560,7 +664,7 @@ mod tests {
         let first = serve(move |_| redirect(&to));
         let key = [("x-api-key", "secret".to_string())];
         let url = format!("{}/v1/messages", first.base);
-        assert!(post_stream(&url, &key, &serde_json::json!({}), ErrorDetails::Provider).is_err());
+        assert!(post_stream(&url, &key, b"{}", ErrorDetails::Provider).is_err());
         assert!(
             get_json(
                 &format!("{}/v1/models", first.base),
@@ -846,7 +950,8 @@ mod tests {
             ),
             _ => panic!("unexpected {path}"),
         });
-        // SAFETY: names only these tests read.
+        let _env = crate::testserve::env_lock();
+        // SAFETY: names only these tests read, under the lock.
         unsafe {
             std::env::set_var("OPENCODE_GO_BASE_URL", format!("{}/go", server.base));
             std::env::set_var("OPENCODE_GO_API_KEY", "k-opencode");

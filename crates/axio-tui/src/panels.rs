@@ -35,11 +35,7 @@ pub fn mcp_rows(
     configured
         .iter()
         .map(|c| {
-            let transport = match (&c.url, c.sse) {
-                (Some(_), true) => "sse",
-                (Some(_), false) => "http",
-                (None, _) => "stdio",
-            };
+            let transport = c.transport();
             let detail = if let Some(r) = running.iter().find(|r| r.name == c.name) {
                 let mut d = format!("{} · {transport}", plural(r.tools.len(), "tool"));
                 if r.url.as_deref().is_some_and(signed_in) {
@@ -80,8 +76,9 @@ pub fn skill_rows(lib: &Library) -> Vec<Choice> {
             others.push(Choice::new(k.name.clone(), detail));
         }
     }
-    runnable.sort_by(|a, b| a.label.cmp(&b.label));
-    others.sort_by(|a, b| a.label.cmp(&b.label));
+    let by_label = |a: &Choice, b: &Choice| a.label.cmp(&b.label);
+    runnable.sort_by(by_label);
+    others.sort_by(by_label);
     runnable.extend(others);
     runnable
 }
@@ -340,6 +337,12 @@ pub fn settings_rows(s: &crate::settings::Settings) -> Vec<Setting> {
             about: "faster output at a higher price, on models that have it",
         },
         Setting {
+            path: &["theme"],
+            label: "Theme",
+            value: or(s.theme.clone(), crate::highlight::THEMES[0]),
+            about: "code blocks in the terminal's colours: dark, light or none",
+        },
+        Setting {
             path: &["profile"],
             label: "Profile",
             value: or(s.profile.clone(), crate::profile::DEFAULT),
@@ -410,13 +413,15 @@ pub const UNDER_PROMPT: [(&str, &str); 3] = [
 ];
 
 /// What the line after each turn can show, in order.
-pub const AFTER_TURN: [(&str, &str); 6] = [
+pub const AFTER_TURN: [(&str, &str); 8] = [
     ("context", "context used of the window"),
     ("output", "output tokens this turn"),
     ("cache", "share of the prompt read from cache"),
     ("time", "how long the turn took"),
     ("speed", "output tokens a second"),
     ("first", "wait for the first token"),
+    ("files", "files this turn wrote or edited"),
+    ("stopped", "shown when the turn was stopped"),
 ];
 
 /// The items switched on, in display order: all of them unless the
@@ -645,7 +650,7 @@ mod tests {
     #[test]
     fn settings_rows_show_values_and_defaults() {
         let s: crate::settings::Settings = serde_json::from_str(
-            r#"{"model": "anthropic/claude-opus-5-5", "fastMode": true, "subagents": {"parallel": 2}}"#,
+            r#"{"model": "anthropic/claude-opus-5-5", "fastMode": true, "theme": "light", "subagents": {"parallel": 2}}"#,
         )
         .unwrap();
         let rows = settings_rows(&s);
@@ -658,11 +663,34 @@ mod tests {
         };
         assert_eq!(value("Default model"), "anthropic/claude-opus-5-5");
         assert_eq!(value("Fast mode by default"), "on");
+        assert_eq!(value("Theme"), "light");
+        assert_eq!(
+            settings_rows(&Default::default())
+                .iter()
+                .find(|r| r.label == "Theme")
+                .unwrap()
+                .value,
+            "dark (default)"
+        );
         assert_eq!(value("Effort"), "model default");
         assert_eq!(value("Sub-agents at once"), "2");
         assert_eq!(value("Sub-agent nesting"), "0 (default)");
         assert_eq!(value("Compaction model"), "main model (default)");
+        assert_eq!(rows.iter().filter(|r| r.path == ["theme"]).count(), 1);
         assert!(rows.iter().all(|r| !r.about.is_empty()));
+    }
+
+    #[test]
+    fn files_and_stopped_are_on_the_default_line_only() {
+        let names = shown(&None, &AFTER_TURN);
+        assert!(names.contains(&"files"), "{names:?}");
+        assert!(names.contains(&"stopped"), "{names:?}");
+        let custom = Some(vec!["context".into(), "output".into(), "time".into()]);
+        assert_eq!(
+            shown(&custom, &AFTER_TURN),
+            ["context", "output", "time"],
+            "a set statusLine is not given files or stopped"
+        );
     }
 
     #[test]

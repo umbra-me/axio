@@ -5,6 +5,16 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+#[cfg(feature = "memory")]
+mod store_dir;
+#[cfg(feature = "memory")]
+pub(crate) use store_dir::StoreDir;
+
+#[cfg(unix)]
+const DIR_MODE: u32 = 0o700;
+#[cfg(unix)]
+const FILE_MODE: u32 = 0o600;
+
 static LOGS: OnceLock<PathBuf> = OnceLock::new();
 
 /// Creates `path` (and its parents) and makes it private to this user.
@@ -13,7 +23,7 @@ pub fn dir(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(DIR_MODE))?;
     }
     Ok(())
 }
@@ -24,7 +34,7 @@ pub(crate) fn options() -> std::fs::OpenOptions {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600);
+        o.mode(FILE_MODE);
     }
     o
 }
@@ -50,6 +60,13 @@ pub fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .write_all(bytes)
 }
 
+/// A name in the system temp directory. Callers must create it exclusively.
+#[inline(never)]
+pub fn temporary_path(prefix: &str, suffix: &str) -> std::io::Result<PathBuf> {
+    let nonce = crate::crypto::base64url(&crate::crypto::random(6).map_err(std::io::Error::other)?);
+    Ok(std::env::temp_dir().join(format!("{prefix}-{}-{nonce}{suffix}", std::process::id())))
+}
+
 /// Where tool output logs go: `~/.axio/agent/logs` once set at startup.
 pub fn set_logs(dir: PathBuf) {
     let _ = LOGS.set(dir);
@@ -67,11 +84,7 @@ pub fn logs() -> std::io::Result<PathBuf> {
     if let Some(d) = FALLBACK.get() {
         return Ok(d.clone());
     }
-    let d = std::env::temp_dir().join(format!(
-        "axio-logs-{}-{}",
-        std::process::id(),
-        crate::crypto::base64url(&crate::crypto::random(6).map_err(std::io::Error::other)?)
-    ));
+    let d = temporary_path("axio-logs", "")?;
     // create_dir, not create_dir_all: it fails if someone made it first.
     std::fs::create_dir(&d)?;
     dir(&d)?;

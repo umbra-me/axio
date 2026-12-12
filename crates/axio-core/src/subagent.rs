@@ -82,17 +82,21 @@ impl Host {
         ToolSpec {
             name: "Agent".into(),
             description: format!(
-                "Hand a self-contained task to a sub-agent and get back its final answer. The sub-agent starts fresh: it sees only your prompt (plus the project's AGENTS.md for roles that use rules), so write a prompt that stands on its own, with the goal, the files involved and what to report. Use sub-agents for searches, research or reviews whose details you do not need in your own context, and for independent pieces of work. Several Agent calls in one reply run at the same time. Roles:{list}"
+                "Delegate to a fresh child for its final answer. Standalone prompt: goal, files, what to report. \
+                 Use for independent work or search/research/review whose details needn't enter your context. Calls \
+                 in one reply run in parallel. context (role default): brief = prompt only, rules adds project \
+                 AGENTS.md, fork adds this transcript. Set model/effort only where the role says choose (model: \
+                 provider/model or fast). description: user-visible 3-5 word label. Roles:{list}"
             ),
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "description": {"type": "string", "description": "A 3-5 word label for the task, shown to the user"},
-                    "prompt": {"type": "string", "description": "The full brief for the sub-agent"},
-                    "subagent_type": {"type": "string", "enum": names, "description": "The role to run"},
-                    "model": {"type": "string", "description": "Only for roles whose model is `choose`: provider/model, or fast"},
-                    "effort": {"type": "string", "description": "Only for roles whose effort is `choose`"},
-                    "context": {"type": "string", "enum": ["brief", "rules", "fork"], "description": "What the sub-agent sees besides the prompt; fork adds a transcript of this conversation. Leave out to use the role's default"}
+                    "description": {"type": "string"},
+                    "prompt": {"type": "string"},
+                    "subagent_type": {"type": "string", "enum": names},
+                    "model": {"type": "string"},
+                    "effort": {"type": "string"},
+                    "context": {"type": "string", "enum": ["brief", "rules", "fork"]}
                 },
                 "required": ["description", "prompt", "subagent_type"],
                 "additionalProperties": false
@@ -262,22 +266,31 @@ impl Host {
                             }
                             Some("result" | "error") => r.end = Some(v),
                             Some("ask") => {
-                                let options: Vec<String> = v["options"]
+                                let mut options: Vec<String> = v["options"]
                                     .as_array()
                                     .into_iter()
                                     .flatten()
                                     .filter_map(|o| o.as_str().map(String::from))
                                     .collect();
-                                let question = format!(
+                                let mut question = format!(
                                     "{}: {}",
                                     r.label,
                                     v["question"].as_str().unwrap_or("allow this?")
                                 );
-                                let choice = ui.permission(Permission {
-                                    prompt: &question,
-                                    options: &options,
-                                    tool: None,
-                                });
+                                let relayed = &v["tool"];
+                                let tool = relayed["name"].as_str().zip(relayed.get("input"));
+                                let truncated = relayed["truncated"] == true;
+                                if truncated {
+                                    question.push_str(" The full input exceeds the relay limit. Only denial is available.");
+                                    options = vec!["No".into()];
+                                }
+                                let choice = ui
+                                    .permission(Permission {
+                                        prompt: &question,
+                                        options: &options,
+                                        tool,
+                                    })
+                                    .filter(|_| !truncated);
                                 if let Some(stdin) = &mut r.stdin {
                                     let line =
                                         json!({"type": "answer", "id": v["id"], "choice": choice});

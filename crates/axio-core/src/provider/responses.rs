@@ -3,63 +3,94 @@
 //! model keeps its reasoning across tool calls without OpenAI storing it.
 
 use super::anthropic::parse_input;
-use super::{Delta, ErrorDetails, Reply, Request, Stop, Usage, post_stream};
+use super::{
+    Delta, ErrorDetails, Reply, Request, Stop, Usage, post_stream, request_object, tool_arguments,
+};
 use crate::message::{Block, Message};
 use crate::sse;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::io::BufRead;
 
 pub fn complete(req: &Request, on: &mut dyn FnMut(Delta)) -> Result<Reply, String> {
-    let explained = |e: String| crate::chatgpt::explain(&e).unwrap_or(e);
-    let url = format!("{}/responses", crate::chatgpt::API);
-    let body = body(req);
-    let send = |token: &str| {
-        post_stream(
-            &url,
-            &[("authorization", format!("Bearer {token}"))],
-            &body,
-            ErrorDetails::ChatGpt,
-        )
-    };
-    let reader = crate::chatgpt::with_retry(
-        "api-401",
-        crate::chatgpt::bearer()?,
-        &send,
+    complete_at(
+        crate::chatgpt::API,
+        crate::chatgpt::bearer,
         crate::chatgpt::bearer_after_rejection,
+        req,
+        on,
     )
+}
+
+/// [`complete`] against `api`, with the token `bearer` gives, and the one
+/// `again` gives when the API refuses it.
+pub(crate) fn complete_at(
+    api: &str,
+    bearer: impl FnOnce() -> Result<String, String>,
+    again: impl FnOnce(&str) -> Result<String, String>,
+    req: &Request,
+    on: &mut dyn FnMut(Delta),
+) -> Result<Reply, String> {
+    let explained = |e: String| crate::chatgpt::explain(&e).unwrap_or(e);
+    let url = format!("{api}/responses");
+    // The body lives for the send and its retry, not the reply.
+    let reader = {
+        let body = wire_body(req);
+        let send = |token: &str| {
+            post_stream(
+                &url,
+                &[("authorization", format!("Bearer {token}"))],
+                &body,
+                ErrorDetails::ChatGpt,
+            )
+        };
+        crate::chatgpt::with_retry("api-401", bearer()?, &send, again)
+    }
     .map_err(explained)?;
     parse_stream(reader, req, on).map_err(explained)
 }
 
-fn body(req: &Request) -> Value {
-    let mut input = Vec::new();
-    for m in req.messages {
-        push_input(&mut input, m, &req.model.provider);
+/// The request body, its input written one message at a time.
+pub(crate) fn wire_body(req: &Request) -> Vec<u8> {
+    let each = |m: &Message, out: &mut Vec<Value>| push_input(out, m, &req.model.provider);
+    super::Lazy {
+        head: body(req),
+        key: "input",
+        messages: req.messages,
+        each: &each,
     }
+    .into_bytes()
+}
+
+fn body(req: &Request) -> Value {
     let tools: Vec<Value> = req
         .tools
         .iter()
         .map(|t| {
-            json!({"type": "function", "name": t.name, "description": t.description,
-                   "parameters": t.schema})
+            request_object! {
+                "type": "function",
+                "name": t.name.as_str(),
+                "description": t.description.as_str(),
+                "parameters": t.schema.clone(),
+            }
         })
         .collect();
-    let mut reasoning = json!({"summary": "auto"});
+    let mut reasoning = request_object! { "summary": "auto" };
     if let Some(effort) = req.effort {
         // `max` is axio's top level; the Responses API calls it `xhigh`.
-        reasoning["effort"] = json!(if effort == "max" { "xhigh" } else { effort });
+        reasoning["effort"] = Value::from(if effort == "max" { "xhigh" } else { effort });
     }
-    json!({
-        "model": req.model.id,
+    request_object! {
+        "model": req.model.id.as_str(),
         "instructions": req.system,
-        "input": input,
+        // Its place; `wire_body` writes the input there.
+        "input": Value::Null,
         "tools": tools,
         "tool_choice": "auto",
         "stream": true,
         "store": false,
         "include": ["reasoning.encrypted_content"],
         "reasoning": reasoning,
-    })
+    }
 }
 
 fn push_input(out: &mut Vec<Value>, m: &Message, provider: &str) {
@@ -68,38 +99,34 @@ fn push_input(out: &mut Vec<Value>, m: &Message, provider: &str) {
             let mut parts = Vec::new();
             for b in content {
                 match b {
-                    Block::ToolResult { id, output, .. } => out.push(json!({
-                        "type": "function_call_output", "call_id": id, "output": output,
-                    })),
-                    Block::Text { text } => parts.push(json!({"type": "input_text", "text": text})),
-                    Block::Image { media_type, data } => parts.push(json!({
+                    Block::ToolResult { id, output, .. } => out.push(request_object! {
+                        "type": "function_call_output", "call_id": id.as_str(), "output": output.as_str(),
+                    }),
+                    Block::Text { text } => {
+                        parts.push(request_object! { "type": "input_text", "text": text.as_str() })
+                    }
+                    Block::Image { media_type, data } => parts.push(request_object! {
                         "type": "input_image",
                         "image_url": format!("data:{media_type};base64,{data}"),
-                    })),
+                    }),
                     Block::ToolCall { .. } | Block::Opaque { .. } => {}
                 }
             }
             if !parts.is_empty() {
-                out.push(json!({"role": "user", "content": parts}));
+                out.push(request_object! { "role": "user", "content": parts });
             }
         }
         Message::Assistant { content } => {
             for b in content {
                 match b {
-                    Block::Text { text } if !text.is_empty() => out.push(json!({
+                    Block::Text { text } if !text.is_empty() => out.push(request_object! {
                         "role": "assistant",
-                        "content": [{"type": "output_text", "text": text}],
-                    })),
-                    Block::ToolCall { id, name, input } => out.push(json!({
-                        "type": "function_call", "call_id": id, "name": name,
-                        "arguments": match input {
-                            Value::String(raw) => raw.clone(),
-                            #[cfg(feature = "ordered-json")]
-                            other => crate::sorted_json(other).to_string(),
-                            #[cfg(not(feature = "ordered-json"))]
-                            other => other.to_string(),
-                        },
-                    })),
+                        "content": [request_object! { "type": "output_text", "text": text.as_str() }],
+                    }),
+                    Block::ToolCall { id, name, input } => out.push(request_object! {
+                        "type": "function_call", "call_id": id.as_str(), "name": name.as_str(),
+                        "arguments": tool_arguments(input),
+                    }),
                     Block::Opaque { provider: p, value } if p == provider => {
                         out.push(value.clone())
                     }
@@ -224,6 +251,79 @@ fn parse_stream<R: BufRead>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn minimal_request_wire_bytes() {
+        let body = super::super::with_model("chatgpt/fixture", wire_body);
+        let expected: Value = serde_json::from_str(
+            r#"{"model":"fixture","instructions":"","input":[],"tools":[],"tool_choice":"auto","stream":true,"store":false,"include":["reasoning.encrypted_content"],"reasoning":{"summary":"auto"}}"#,
+        )
+        .unwrap();
+        assert_eq!(body, serde_json::to_vec_pretty(&expected).unwrap());
+    }
+
+    /// A long history's request is not held while its reply is read, on
+    /// the first try or after a refused token.
+    #[test]
+    fn the_request_is_freed_before_the_reply_is_read() {
+        use crate::testserve::serve;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let http = |status: &str, body: &str| {
+            format!(
+                "HTTP/1.1 {status}\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let stream = [
+            json!({"type": "response.output_text.delta", "delta": "hi"}),
+            json!({"type": "response.output_item.done", "item": {"type": "message", "content": [{"type": "output_text", "text": "hi"}]}}),
+            json!({"type": "response.completed", "response": {"usage": {}}}),
+        ]
+        .iter()
+        .map(|e| format!("data: {e}\n\n"))
+        .collect::<String>();
+        let model = super::super::Model::parse("chatgpt/gpt-5.5");
+        let messages = [Message::user_text("x".repeat(4 << 20))];
+        let cancel = AtomicBool::new(false);
+        let req = Request {
+            model: &model,
+            system: "",
+            messages: &messages,
+            tools: &[],
+            effort: None,
+            fast: false,
+            web_search: false,
+            cancel: &cancel,
+        };
+        for refused in [false, true] {
+            let mut replies = vec![http("200 OK", &stream)];
+            if refused {
+                replies.insert(0, http("401 Unauthorized", "{}"));
+            }
+            let n = AtomicUsize::new(0);
+            let server = serve(move |_| replies[n.fetch_add(1, Ordering::Relaxed)].clone());
+            let before = crate::testalloc::live();
+            let mut held = None;
+            complete_at(
+                &server.base,
+                || Ok("t1".into()),
+                |_| Ok("t2".into()),
+                &req,
+                &mut |d| {
+                    if let Delta::Text(_) = d {
+                        held.get_or_insert(crate::testalloc::live() - before);
+                    }
+                },
+            )
+            .unwrap();
+            let held = held.expect("the reply's text was read");
+            assert!(
+                held < 1 << 20,
+                "{held} bytes held while reading the reply (refused first: {refused})"
+            );
+        }
+    }
 
     #[test]
     fn reads_reasoning_text_and_tool_calls_in_order() {

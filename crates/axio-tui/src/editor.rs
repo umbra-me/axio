@@ -20,6 +20,9 @@ pub enum Outcome {
     /// Shift+Tab: the next permission mode.
     CycleMode,
     Redraw,
+    /// Ctrl-V: read a clipboard image and insert it as an `@` mention.
+    PasteImage,
+    Compose,
 }
 
 #[derive(Default)]
@@ -123,6 +126,7 @@ impl Editor {
     }
 
     /// Puts text in the prompt to edit, as if typed.
+    #[inline(never)]
     pub fn prefill(&mut self, text: &str) {
         self.browsing = None;
         self.set(text);
@@ -433,6 +437,9 @@ impl Editor {
             }
             Key::Ctrl('i') | Key::Tab => self.complete(),
             Key::Ctrl('o') if self.buf.is_empty() => return Outcome::Submit("/output".into()),
+            // Free: Ctrl-V is not a line-editing key here. Terminals that
+            // paste text themselves still send that as a bracketed paste.
+            Key::Ctrl('v') => return Outcome::PasteImage,
             Key::BackTab => return Outcome::CycleMode,
             Key::Char(c) => self.insert(&c.to_string()),
             Key::Paste(s) => {
@@ -441,7 +448,7 @@ impl Editor {
                     .unwrap_or_else(|| s.replace('\t', "    "));
                 self.insert(&text);
             }
-            Key::AltEnter => self.insert("\n"),
+            Key::AltEnter | Key::ShiftEnter => self.insert("\n"),
             Key::Enter => {
                 if self.cursor == self.buf.len() && self.buf.last() == Some(&'\\') {
                     self.buf.pop();
@@ -497,6 +504,7 @@ impl Editor {
             }
             Key::Ctrl('d') if self.buf.is_empty() => return Outcome::Exit,
             Key::Ctrl('l') => return Outcome::Redraw,
+            Key::Ctrl('g') => return Outcome::Compose,
             _ => {}
         }
         Outcome::Editing
@@ -532,7 +540,11 @@ impl Editor {
         let (mut row, mut col) = (0, PROMPT.chars().count());
         let mut cursor = (row, col);
         for (i, c) in self.buf.iter().enumerate() {
-            let w = crate::term::char_width(*c);
+            let w = if *c == '\t' {
+                4
+            } else {
+                crate::term::char_width(*c)
+            };
             // Wrap first, so a cursor on the wrapped character sits on the new row.
             if *c != '\n' && col + w > width {
                 out.push('\n');
@@ -549,7 +561,11 @@ impl Editor {
                 col = CONTINUATION.len();
                 continue;
             }
-            out.push(*c);
+            if *c == '\t' {
+                out.push_str("    ");
+            } else {
+                out.push(*c);
+            }
             col += w;
         }
         if self.cursor == self.buf.len() {
@@ -582,8 +598,15 @@ impl Editor {
                 Some('!') => SHELL_HINT,
                 _ => &self.footer,
             };
-            let line: String = footer.chars().take(width - 1).collect();
-            out.push_str(&crate::ui::paint(self.color, crate::ui::DIM, &line));
+            for (i, line) in footer.lines().enumerate() {
+                if i > 0 {
+                    out.push('\n');
+                    row += 1;
+                }
+                let line = crate::term::clean(line).replace('\t', " ");
+                let line = crate::ui::fit(&line, width - 1);
+                out.push_str(&crate::ui::paint(self.color, crate::ui::DIM, &line));
+            }
         }
         Layout {
             text: out,
@@ -777,6 +800,14 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_v_asks_to_paste_a_clipboard_image() {
+        let mut e = Editor::default();
+        e.handle(Key::Paste("look ".into()));
+        assert_eq!(e.handle(Key::Ctrl('v')), Outcome::PasteImage);
+        assert_eq!(e.text(), "look ", "Ctrl-V is not a typed character");
+    }
+
+    #[test]
     fn tab_completes_mentioned_paths() {
         let dir = std::env::temp_dir().join(format!("axio-complete-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -935,6 +966,19 @@ mod tests {
         };
         typed(&mut sent, "!ls");
         assert_eq!(sent.layout(80).text, "› !ls", "a sent line keeps no hint");
+    }
+
+    #[test]
+    fn ctrl_g_cancels_search_before_it_opens_the_editor() {
+        let mut e = Editor {
+            history: vec!["older".into()],
+            ..Editor::default()
+        };
+        e.prefill("draft");
+        e.handle(Key::Ctrl('r'));
+        assert_eq!(e.handle(Key::Ctrl('g')), Outcome::Editing);
+        assert_eq!(e.text(), "draft");
+        assert_eq!(e.handle(Key::Ctrl('g')), Outcome::Compose);
     }
 
     #[test]
@@ -1101,5 +1145,25 @@ mod tests {
         let l = e.layout(80);
         assert_eq!(l.text, "› a\n  b");
         assert_eq!((l.cursor_row, l.cursor_col), (1, 3));
+    }
+
+    #[test]
+    fn footer_rows_are_cleaned_and_never_wrap() {
+        let e = Editor {
+            footer: format!(
+                "{}\n  1. a\x1b[31mred\x1b]0;title\x07\tok",
+                "状态".repeat(40)
+            ),
+            ..Editor::default()
+        };
+        let l = e.layout(40);
+        assert_eq!(l.end_row, 2, "the prompt row and two footer rows");
+        let rows: Vec<&str> = l.text.lines().skip(1).collect();
+        assert!(
+            rows.iter().all(|r| crate::term::text_width(r) <= 39),
+            "{rows:?}"
+        );
+        assert!(!l.text.contains('\x1b') && !l.text.contains('\x07') && !l.text.contains('\t'));
+        assert_eq!(rows[1], "  1. ared ok");
     }
 }

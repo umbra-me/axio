@@ -426,6 +426,34 @@ fn golden_cli_session() {
         "\"created_ms\":0",
         1,
     );
+    // Edit and Write record the identity assigned by the local filesystem.
+    // Check the pair before replacing just its numbers in the byte snapshot.
+    let session: String = session
+        .split_inclusive('\n')
+        .map(|line| {
+            if !line.starts_with(r#"{"type":"change","#) {
+                return line.to_owned();
+            }
+            let change: Value = serde_json::from_str(line).unwrap();
+            let [device, inode]: [u64; 2] = serde_json::from_value(change["file"].clone()).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let name = change["path"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("<WORK>/")
+                    .unwrap();
+                let file = fs::metadata(work.join(name)).unwrap();
+                assert_eq!((device, inode), (file.dev(), file.ino()));
+            }
+            line.replacen(
+                &format!(r#""file":[{device},{inode}]"#),
+                r#""file":[0,0]"#,
+                1,
+            )
+        })
+        .collect();
     let stdout = normalize_json(
         &stdout.replace(&json_string_contents(path.to_str().unwrap()), "<SESSION>"),
         &home,
@@ -451,10 +479,9 @@ fn golden_cli_session() {
 /// The fixed overhead of every turn: the system prompt and the tool list
 /// the first request carries, for the built-in minimal and standard
 /// profiles and for `axio work` with Read, Edit and Grep, in an empty
-/// project. Sized at four bytes a token, as /context
-/// and compaction estimate. `bench/ratchet.json` holds each at what it is:
-/// lower it there when it shrinks; raising it needs a reason
-/// (bench/README.md, "Ratchets").
+/// project. Sized at four bytes a token, as /context and compaction
+/// estimate. `bench/ratchet.json` pins the exact counts. Lower `held` when
+/// overhead shrinks (bench/README.md, "Ratchets").
 #[test]
 fn fixed_overhead_per_turn() {
     let ratchet: Value = serde_json::from_str(include_str!("../../../bench/ratchet.json")).unwrap();

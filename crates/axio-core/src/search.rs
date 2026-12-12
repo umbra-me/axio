@@ -2,7 +2,7 @@
 //! Both use ripgrep when it is installed, so `.gitignore` is respected, and
 //! fall back to a built-in walk (Glob) or the system grep (Grep).
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -12,38 +12,41 @@ const SKIP: &[&str] = &[".git", "node_modules", "target", ".venv", "__pycache__"
 
 pub fn specs() -> Vec<crate::tool_types::ToolSpec> {
     vec![
-        crate::tool_types::ToolSpec {
-            name: "Grep".into(),
-            description: "Search file contents with a regular expression (ripgrep syntax). Prefer this over grep or rg in Bash. output_mode is files_with_matches (default), content or count.".into(),
-            schema: json!({
+        crate::tool_types::ToolSpec::with_schema(
+            "Grep",
+            "Ripgrep regex on file contents. Prefer over Bash grep/rg. path: file/dir (cwd default). glob \
+                 filters files (*.rs, src/**/*.ts). Default output_mode: files_with_matches. -i: ignore case. In \
+                 content mode, -n: line numbers (default true), -C: context lines. head_limit: first N output \
+                 lines.",
+            r#"{
                 "type": "object",
                 "properties": {
                     "pattern": {"type": "string"},
-                    "path": {"type": "string", "description": "File or directory to search (default: working directory)"},
-                    "glob": {"type": "string", "description": "Only files matching this glob, e.g. *.rs or src/**/*.ts"},
+                    "path": {"type": "string"},
+                    "glob": {"type": "string"},
                     "output_mode": {"type": "string", "enum": ["content", "files_with_matches", "count"]},
-                    "-i": {"type": "boolean", "description": "Case-insensitive"},
-                    "-n": {"type": "boolean", "description": "Line numbers in content mode (default true)"},
-                    "-C": {"type": "integer", "description": "Lines of context in content mode"},
-                    "head_limit": {"type": "integer", "description": "Keep only the first N lines of output"}
+                    "-i": {"type": "boolean"},
+                    "-n": {"type": "boolean"},
+                    "-C": {"type": "integer"},
+                    "head_limit": {"type": "integer"}
                 },
                 "required": ["pattern"],
                 "additionalProperties": false
-            }),
-        },
-        crate::tool_types::ToolSpec {
-            name: "Glob".into(),
-            description: "Find files by name pattern, such as **/*.rs or src/**/test_*.py. Returns paths, most recently changed first.".into(),
-            schema: json!({
+            }"#,
+        ),
+        crate::tool_types::ToolSpec::with_schema(
+            "Glob",
+            "Paths by filename glob (e.g. **/*.rs or src/**/test_*.py), newest first. path: dir (default cwd).",
+            r#"{
                 "type": "object",
                 "properties": {
                     "pattern": {"type": "string"},
-                    "path": {"type": "string", "description": "Directory to search (default: working directory)"}
+                    "path": {"type": "string"}
                 },
                 "required": ["pattern"],
                 "additionalProperties": false
-            }),
-        },
+            }"#,
+        ),
     ]
 }
 
@@ -273,6 +276,7 @@ pub fn grep(cwd: &Path, input: &Value, use_rg: bool) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn globs_match_like_ripgrep() {

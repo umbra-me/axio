@@ -102,7 +102,7 @@ def main(binary):
         saved = state / "sessions" / f"-{slug}-" / "saved.jsonl"
         saved.parent.mkdir(parents=True)
         saved.write_text("".join(json.dumps(m) + "\n" for m in messages), encoding="utf-8")
-        code, out = run_terminal(binary, work, env, ["-p", "-r", "continue"],
+        code, out = run_terminal(binary, work, env, ["-p", "-r", "--model", "fixture/test", "continue"],
                                  (b"Continue which? [1] ", b"2"))
         assert code == 1 and b"fixture session" in out and b"there is no session 2" in out, (code, out)
         print("PASS CLI-only numbered resume reads a line answer")

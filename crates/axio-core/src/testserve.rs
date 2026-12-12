@@ -1,13 +1,23 @@
 //! A loopback HTTP server for tests: `reply` turns a request path into a
-//! whole raw response, and every request line is recorded.
+//! whole raw response, and every request is recorded: its head, and its
+//! raw bytes with the body.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
+/// Held by tests that point a provider's environment variables at a
+/// server of their own, when another test sets the same variables.
+pub static ENV: Mutex<()> = Mutex::new(());
+
+pub fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    ENV.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub struct Server {
     pub base: String,
     pub seen: Arc<Mutex<Vec<String>>>,
+    pub raw: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 pub fn serve(reply: impl Fn(&str) -> String + Send + Sync + 'static) -> Server {
@@ -15,6 +25,8 @@ pub fn serve(reply: impl Fn(&str) -> String + Send + Sync + 'static) -> Server {
     let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = seen.clone();
+    let raw = Arc::new(Mutex::new(Vec::new()));
+    let raw_log = raw.clone();
     let reply = Arc::new(reply);
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -33,13 +45,16 @@ pub fn serve(reply: impl Fn(&str) -> String + Send + Sync + 'static) -> Server {
             }
             let mut body = vec![0; length];
             let _ = reader.read_exact(&mut body);
+            let mut bytes = format!("{head}\r\n").into_bytes();
+            bytes.extend_from_slice(&body);
+            raw_log.lock().unwrap().push(bytes);
             log.lock().unwrap().push(head.clone());
             let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
             let mut stream = stream;
             let _ = stream.write_all(reply(&path).as_bytes());
         }
     });
-    Server { base, seen }
+    Server { base, seen, raw }
 }
 
 pub fn ok(body: &str) -> String {

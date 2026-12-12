@@ -5,12 +5,21 @@ name: workflow-guard
 # PR into main that changes .github/ until a maintainer labels it
 # workflows-reviewed. The pass belongs to the commit that was head when the
 # label was added: every push, and every change of base, removes the label.
+# Only the run for adding the label can pass such a PR; every other event
+# fails it, so marking it ready or editing its title needs a re-label. A
+# newer event may therefore cancel an older run: cancelling can only remove a
+# pass, never make one, and a stale label left by a cancelled synchronize
+# run is trusted by nothing.
 #
 # It checks out nothing and runs no code from the pull request.
 on:
   pull_request_target:
     branches: [main]
     types: [opened, reopened, synchronize, edited, labeled, unlabeled, ready_for_review]
+
+concurrency:
+  group: workflow-guard-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 permissions: {}
 
@@ -90,19 +99,19 @@ jobs:
 
           if [ "$ACTION" = labeled ] && [ "$LABEL" = "$wanted" ]; then
             same_head
+            # A re-run of this run after the label was removed must not pass.
+            has_label || { echo "$wanted is no longer on this PR."; exit 1; }
             maintainer "$SENDER"
             exit 0
           fi
 
-          # Title and body edits re-run this check. Every push and base change
-          # removes the label, so a label still present was added for this head.
-          if [ "$ACTION" = edited ] && has_label; then
-            same_head
-            labeler=$(gh api --paginate "repos/$REPO/issues/$PR/events" \
-              --jq ".[] | select(.event == \"labeled\" and .label.name == \"$wanted\") | .actor.login" | tail -n 1)
-            maintainer "$labeler"
-            exit 0
+          if [ "$ACTION" = unlabeled ] && [ "$LABEL" = "$wanted" ]; then
+            echo "$wanted was removed. A maintainer adds it again after reviewing $HEAD."
+            exit 1
           fi
 
-          echo "This PR changes .github/. A maintainer adds $wanted after reviewing its latest commit."
+          # Any other event fails: no label is trusted and no earlier pass is
+          # inherited (Daybreak P1 on #310: a cancelled revocation must not
+          # bring an old pass back).
+          echo "This PR changes .github/. A maintainer adds $wanted (removing it first if it is there) after reviewing its latest commit."
           exit 1

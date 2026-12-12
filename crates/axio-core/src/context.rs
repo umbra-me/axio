@@ -1,17 +1,13 @@
 use crate::message::Block;
+#[cfg(test)]
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 
-const BASE: &str = "You are a coding agent running in axio, a minimal harness. You help the user by reading files, running commands, editing code and writing new files.
+/// axio's role, which `--system-prompt` replaces.
+const ROLE: &str = "You are a coding agent in axio, a minimal harness. Use Bash for ls, find, git, builds and tests. Prefer rg in Bash. Read before edits. Prefer Edit over Write on existing files. Don't reread after a successful edit. Claim done, fixed or tested only with tool evidence. Be brief and cite file paths.";
 
-Tools:
-- Read: read a file
-- Bash: run a shell command (use it for ls, rg, find, git, builds and tests)
-- Edit: replace exact text in a file
-- Write: create or overwrite a file
-
-Read a file before you edit it. Prefer Edit over Write for changes to existing files. Do not re-read a file after a successful edit. Prefer rg for searching. Only say something is done, fixed or tested when tool output shows it. Keep answers short, and show file paths when you mention files.
-
-Project instructions: AGENTS.md (or CLAUDE.md) files apply to the directory tree that contains them. The ones from the filesystem root down to the working directory are included below. When you work in another directory, check for AGENTS.md files there. Deeper files win over shallower ones, and the user's direct instructions win over all of them.";
+/// How AGENTS.md files apply, kept whatever replaces [`ROLE`].
+const RULES: &str = "AGENTS.md or CLAUDE.md governs its tree. Files from filesystem root to cwd follow. When working elsewhere, check for AGENTS.md there. The user's direct requests win, then deeper files.";
 
 /// The media type of an image file axio can attach, by its extension.
 pub fn image_type(path: &Path) -> Option<&'static str> {
@@ -164,7 +160,7 @@ pub fn home() -> PathBuf {
     )
 }
 
-fn user_home() -> Option<PathBuf> {
+pub(crate) fn user_home() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
@@ -223,8 +219,22 @@ pub fn files(cwd: &Path) -> Vec<(PathBuf, String)> {
 
 const SUB_AGENT: &str = "You are a sub-agent in axio, a minimal coding agent harness. Another agent gave you the task in the first message. You cannot ask it questions, so make reasonable choices and say what you assumed. Use only the tools you have. Only say something is done, fixed or tested when tool output shows it. Your final reply is all the other agent receives: answer the task completely and concisely, and name files by their paths.";
 
-pub fn system_prompt(cwd: &Path, skills: Option<&str>) -> String {
-    let mut prompt = BASE.to_string();
+/// The main agent's system prompt. `base` replaces axio's role and `append`
+/// follows the rules for AGENTS.md files; the rules, skills, project
+/// instructions and place always stay.
+pub fn system_prompt(
+    cwd: &Path,
+    skills: Option<&str>,
+    base: Option<&str>,
+    append: Option<&str>,
+) -> String {
+    let mut prompt = base.map_or(ROLE, str::trim).to_string();
+    prompt.push_str("\n\n");
+    prompt.push_str(RULES);
+    if let Some(append) = append {
+        prompt.push_str("\n\n");
+        prompt.push_str(append.trim());
+    }
     if let Some(skills) = skills {
         prompt.push_str("\n\n");
         prompt.push_str(skills);
@@ -233,6 +243,47 @@ pub fn system_prompt(cwd: &Path, skills: Option<&str>) -> String {
     prompt.push_str(&place(cwd));
     prompt
 }
+/// A `--system-prompt` value or its setting: the text, or the file `@path`
+/// names, relative to `cwd`.
+pub fn prompt_text(value: &str, cwd: &Path) -> Result<String, String> {
+    let Some(name) = value.strip_prefix('@') else {
+        return Ok(value.to_string());
+    };
+    let path = crate::path::resolve(cwd, name);
+    std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(test)]
+pub(crate) fn note_git_spawn() {
+    GIT_SPAWNS.with(|n| n.set(n.get() + 1));
+}
+
+#[cfg(test)]
+pub(crate) fn take_status_command() -> Option<std::process::Command> {
+    STATUS_COMMAND.with(|slot| slot.borrow_mut().take())
+}
+
+#[cfg(test)]
+thread_local! {
+    static GIT_SPAWNS: Cell<u32> = const { Cell::new(0) };
+    static STATUS_COMMAND: RefCell<Option<std::process::Command>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_git_spawns() {
+    GIT_SPAWNS.with(|n| n.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn git_spawns() -> u32 {
+    GIT_SPAWNS.with(|n| n.get())
+}
+
+#[cfg(test)]
+fn clear_status_command() {
+    STATUS_COMMAND.with(|slot| slot.borrow_mut().take());
+}
+
 /// `/init`: asks the model to write or improve the project's AGENTS.md.
 pub fn init_prompt(root: &Path, extra: &str) -> String {
     let mut p = format!(
@@ -339,7 +390,7 @@ pub fn sub_agent_prompt(cwd: &Path, instructions: &str, rules: bool) -> String {
 fn project_instructions(cwd: &Path) -> String {
     let found = files(cwd);
     if found.is_empty() {
-        return "\n\nNo AGENTS.md or CLAUDE.md applies to the working directory.".into();
+        return "\n\nNo AGENTS.md or CLAUDE.md applies here.".into();
     }
     found
         .into_iter()
@@ -465,6 +516,78 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The prompt for a folder holding an AGENTS.md, and where in the
+    /// default prompt the rules for AGENTS.md files and the project's own
+    /// instructions start.
+    fn prompts(name: &str) -> (PathBuf, String, usize, usize) {
+        let dir = std::env::temp_dir().join(format!("axio-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("AGENTS.md"), "Indent with tabs.").unwrap();
+        let default = system_prompt(&dir, None, None, None);
+        let rules = default
+            .find("AGENTS.md or CLAUDE.md governs its tree")
+            .unwrap();
+        let project = default.find("\n\n<project-instructions").unwrap();
+        (dir, default, rules, project)
+    }
+
+    #[test]
+    fn a_replaced_prompt_keeps_the_agents_md_rules_and_the_place() {
+        let (dir, default, rules, _) = prompts("replace");
+        assert!(default.starts_with("You are a coding agent in axio"));
+        let replaced = system_prompt(&dir, None, Some("You review code."), None);
+        assert_eq!(
+            replaced,
+            format!("You review code.\n\n{}", &default[rules..]),
+            "only the role changes"
+        );
+        assert!(replaced.contains("The user's direct requests win, then deeper files"));
+        assert!(replaced.contains("Indent with tabs."));
+        assert!(replaced.contains("\nDate: "));
+        assert!(replaced.contains(&format!("Working directory: {}", dir.display())));
+        let skills = system_prompt(&dir, Some("Skills: none"), Some("You review code."), None);
+        assert!(skills.contains("then deeper files.\n\nSkills: none\n\n<project-instructions"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_appended_prompt_follows_the_agents_md_rules() {
+        let (dir, default, rules, project) = prompts("append");
+        let appended = system_prompt(&dir, None, None, Some("Answer in French."));
+        assert_eq!(
+            appended,
+            format!(
+                "{}\n\nAnswer in French.{}",
+                &default[..project],
+                &default[project..]
+            )
+        );
+        let both = system_prompt(&dir, None, Some("You review code."), Some("Be brief."));
+        assert_eq!(
+            both,
+            format!(
+                "You review code.\n\n{}\n\nBe brief.{}",
+                &default[rules..project],
+                &default[project..]
+            )
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prompt_text_reads_an_at_file() {
+        let dir = std::env::temp_dir().join(format!("axio-prompt-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("role.md"), "You review code.\n").unwrap();
+        assert_eq!(prompt_text("@role.md", &dir).unwrap(), "You review code.\n");
+        assert_eq!(prompt_text("plain words", &dir).unwrap(), "plain words");
+        let missing = prompt_text("@gone.md", &dir).unwrap_err();
+        assert!(missing.contains("gone.md"), "{missing}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn converts_days_to_dates() {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
@@ -494,5 +617,230 @@ mod tests {
             config_dirs(&custom, Some(user)),
             [PathBuf::from("/cache"), user.join(".axio")]
         );
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Four commits, packed, with one modified file and one untracked file.
+    fn sample_repo(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "axio-gitctx-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-b", "main"]);
+        git(&dir, &["config", "user.email", "t@example.com"]);
+        git(&dir, &["config", "user.name", "Test"]);
+        git(&dir, &["config", "commit.gpgsign", "false"]);
+        for subject in ["alpha", &"L".repeat(400), "gamma", "delta"] {
+            std::fs::write(dir.join("f.txt"), subject).unwrap();
+            git(&dir, &["add", "f.txt"]);
+            git(&dir, &["commit", "-m", subject]);
+        }
+        git(&dir, &["pack-refs", "--all"]);
+        git(&dir, &["gc", "--quiet"]);
+        std::fs::write(dir.join("f.txt"), "changed\n").unwrap();
+        std::fs::write(dir.join("u.txt"), "new\n").unwrap();
+        dir
+    }
+
+    fn after_place(prompt: &str, cwd: &Path) -> String {
+        let place = place(cwd);
+        let at = prompt.rfind(&place).expect("place");
+        prompt[at + place.len()..].to_string()
+    }
+
+    fn prompt_without_git(cwd: &Path, skills: Option<&str>) -> String {
+        let mut want = format!("{ROLE}\n\n{RULES}");
+        if let Some(skills) = skills {
+            want.push_str("\n\n");
+            want.push_str(skills);
+        }
+        want.push_str(&project_instructions(cwd));
+        want.push_str(&place(cwd));
+        want
+    }
+
+    fn prompt_with_git(cwd: &Path, trusted: bool) -> String {
+        let mut prompt = system_prompt(cwd, None, None, None);
+        prompt.push_str(&crate::git::summary(cwd, trusted).unwrap());
+        prompt
+    }
+
+    #[test]
+    fn git_context_lists_branch_commits_and_dirty_files() {
+        let dir = sample_repo("on");
+        reset_git_spawns();
+        clear_status_command();
+        let prompt = prompt_with_git(&dir, true);
+        let rest = after_place(&prompt, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            rest.starts_with("\n\nGit: main, dirty, 1 modified, 1 untracked\ndelta\ngamma\n"),
+            "{rest:?}"
+        );
+        assert!(rest.len() <= 300, "{}", rest.len());
+        assert!(!rest.contains("alpha"), "{rest:?}");
+        assert!(rest.contains(&"L".repeat(20)), "{rest:?}");
+        assert!(!rest.contains(&"L".repeat(400)), "{rest:?}");
+        assert_eq!(git_spawns(), 2, "one status and one log");
+    }
+
+    #[test]
+    fn git_context_off_matches_the_prompt_without_it() {
+        let dir = sample_repo("off");
+        let got = system_prompt(&dir, None, None, None);
+        let with_skills = system_prompt(&dir, Some("Skills: ship"), None, None);
+        let rest = after_place(&got, &dir);
+        let want = prompt_without_git(&dir, None);
+        let want_skills = prompt_without_git(&dir, Some("Skills: ship"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got, want);
+        assert_eq!(with_skills, want_skills);
+        assert_eq!(rest, "");
+    }
+
+    #[test]
+    fn untrusted_project_spawns_no_git() {
+        let dir = sample_repo("untrusted");
+        reset_git_spawns();
+        clear_status_command();
+        let prompt = prompt_with_git(&dir, false);
+        let rest = after_place(&prompt, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            rest.starts_with("\n\nGit: main\ndelta\ngamma\n"),
+            "{rest:?}"
+        );
+        assert!(
+            !rest.contains("dirty") && !rest.contains("clean"),
+            "{rest:?}"
+        );
+        assert_eq!(git_spawns(), 0);
+    }
+
+    #[test]
+    fn a_branch_name_with_an_escape_is_cleaned() {
+        let dir = sample_repo("escape");
+        std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\u{1b}[31mred\n").unwrap();
+        reset_git_spawns();
+        let prompt = prompt_with_git(&dir, false);
+        let rest = after_place(&prompt, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(rest.starts_with("\n\nGit: mainred"), "{rest:?}");
+        assert!(!rest.contains('\u{1b}'), "{rest:?}");
+    }
+
+    #[test]
+    fn a_worktree_gitdir_file_is_followed() {
+        let repo = sample_repo("worktree");
+        git(&repo, &["checkout", "-b", "feature"]);
+        let root = repo.parent().unwrap();
+        let linked = root.join(format!(
+            "axio-gitctx-linked-{}",
+            repo.file_name().unwrap().to_string_lossy()
+        ));
+        let _ = std::fs::remove_dir_all(&linked);
+        let gitdir = repo.join(".git/worktrees/linked");
+        std::fs::create_dir_all(&gitdir).unwrap();
+        std::fs::write(gitdir.join("HEAD"), "ref: refs/heads/feature\n").unwrap();
+        std::fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+        std::fs::create_dir_all(&linked).unwrap();
+        let gitdir_file = linked.join(".git");
+        // Relative to the worktree, as git writes it.
+        let rel = pathdiff(&gitdir, &linked);
+        std::fs::write(&gitdir_file, format!("gitdir: {}\n", rel.display())).unwrap();
+        let prompt = prompt_with_git(&linked, false);
+        let rest = after_place(&prompt, &linked);
+        let sha = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        let sha = String::from_utf8(sha.stdout).unwrap();
+        let sha = sha.trim();
+        std::fs::write(gitdir.join("HEAD"), format!("{sha}\n")).unwrap();
+        let detached = prompt_with_git(&linked, false);
+        let detached = after_place(&detached, &linked);
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&linked);
+        assert!(rest.starts_with("\n\nGit: feature\n"), "{rest:?}");
+        assert!(rest.contains("delta"), "{rest:?}");
+        assert!(
+            detached.starts_with(&format!("\n\nGit: {}\n", &sha[..7])),
+            "{detached:?}"
+        );
+        assert!(!detached.contains(sha), "{detached:?}");
+        assert!(detached.contains("delta"), "{detached:?}");
+    }
+
+    #[test]
+    fn git_status_timeout_leaves_dirty_state_out() {
+        let dir = sample_repo("timeout");
+        reset_git_spawns();
+        clear_status_command();
+        let cmd = if cfg!(windows) {
+            let mut c = std::process::Command::new("ping");
+            c.args(["-n", "8", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = std::process::Command::new("sleep");
+            c.arg("5");
+            c
+        };
+        STATUS_COMMAND.with(|slot| *slot.borrow_mut() = Some(cmd));
+        let started = std::time::Instant::now();
+        let prompt = prompt_with_git(&dir, true);
+        let elapsed = started.elapsed();
+        clear_status_command();
+        let rest = after_place(&prompt, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            rest.starts_with("\n\nGit: main\ndelta\ngamma\n"),
+            "{rest:?}"
+        );
+        assert!(
+            !rest.contains("dirty") && !rest.contains("clean"),
+            "{rest:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
+            "status waited {elapsed:?}"
+        );
+        assert_eq!(git_spawns(), 2);
+    }
+
+    /// `target` relative to `from`.
+    fn pathdiff(target: &Path, from: &Path) -> PathBuf {
+        let target: Vec<_> = target.components().collect();
+        let from: Vec<_> = from.components().collect();
+        let mut i = 0;
+        while i < target.len() && i < from.len() && target[i] == from[i] {
+            i += 1;
+        }
+        let mut out = PathBuf::new();
+        for _ in i..from.len() {
+            out.push("..");
+        }
+        for c in &target[i..] {
+            out.push(c);
+        }
+        out
     }
 }
