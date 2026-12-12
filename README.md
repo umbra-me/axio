@@ -256,6 +256,18 @@ read-only sub-agents are held to read-only by permission rules instead.
   `openrouter/<vendor>/<id>`, or `<name>/<id>` with `<NAME>_BASE_URL`).
   Several can be signed in at once, and `/model` switches between them in the
   middle of a conversation, tool calls included.
+- **OpenAI Responses endpoints**: use `responses/<id>` for a server that
+  supports the OpenAI Responses API. Set `RESPONSES_BASE_URL` to the API base
+  (for example, `https://gateway.example/v1`) and set `RESPONSES_API_KEY` to
+  that server's key. Set both environment variables together. `/login responses`
+  saves `baseUrl` and `apiKey` under
+  `responses` in `~/.axio/agent/auth.json`. The model browser lists models
+  from `/models` when the server offers it. You can also select a known ID
+  directly with `/model responses/<id>` or `axio -m responses/<id>`.
+  Requests stop at redirects. Use HTTPS for remote servers. Loopback addresses
+  can use HTTP. To opt in to plain HTTP for a remote server, save the URL and
+  key in `auth.json` and set `responses.allowInsecureHttp` to `true` there.
+  Axio prints a startup warning naming the host. Plain HTTP bypasses proxies.
 - **Subscriptions**: Ollama Cloud (`ollama-cloud/<model>`, key
   `OLLAMA_CLOUD_API_KEY`; a local Ollama's `OLLAMA_API_KEY` is not used) and OpenCode Go
   (`opencode-go/<model>`, key `OPENCODE_GO_API_KEY` or `OPENCODE_API_KEY`).

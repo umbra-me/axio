@@ -96,7 +96,8 @@ Commands: /new, /undo, /rewind, /history, /output, /compact, /status, /context, 
 
 const USAGE_CREDENTIALS: &str = "Credentials come from the environment (ANTHROPIC_API_KEY or
 ANTHROPIC_AUTH_TOKEN, OPENAI_API_KEY, OPENROUTER_API_KEY, OLLAMA_CLOUD_API_KEY,
-OPENCODE_GO_API_KEY or OPENCODE_API_KEY, <NAME>_BASE_URL and <NAME>_API_KEY
+OPENCODE_GO_API_KEY or OPENCODE_API_KEY, RESPONSES_BASE_URL and RESPONSES_API_KEY,
+<NAME>_BASE_URL and <NAME>_API_KEY
 for other providers) or from ~/.axio/agent/auth.json, which
 `axio auth set <provider>` writes.";
 
@@ -1050,6 +1051,8 @@ mod tests {
             "OLLAMA_CLOUD_API_KEY",
             "OPENCODE_GO_API_KEY",
             "OPENCODE_API_KEY",
+            "RESPONSES_BASE_URL",
+            "RESPONSES_API_KEY",
         ] {
             assert!(usage.contains(key), "the help does not name {key}");
         }

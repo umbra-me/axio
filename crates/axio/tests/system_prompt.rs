@@ -16,10 +16,10 @@ const SAYS_HI: &str = concat!(
 );
 
 /// The start of axio's own base prompt.
-const BASE_START: &str = "You are a coding agent running in axio";
+const BASE_START: &str = "You are a coding agent in axio";
 
 /// Part of the rules for how AGENTS.md files apply.
-const RULES: &str = "Deeper files win over shallower ones";
+const RULES: &str = "The user's direct requests win, then deeper files";
 
 /// A temporary home whose only provider is a local server, with a project
 /// folder holding an AGENTS.md. The folder goes when it drops.
@@ -164,18 +164,18 @@ fn settings_set_both_and_flags_win() {
     .unwrap();
     let sent = home.system_prompt(&[]);
     assert!(
-        sent.starts_with("You are a release bot.\n\nProject instructions:"),
+        sent.starts_with("You are a release bot.\n\nAGENTS.md or CLAUDE.md governs its tree."),
         "{sent}"
     );
     assert!(sent.contains(RULES), "{sent}");
-    assert!(sent.contains("over all of them.\n\nBe brief."), "{sent}");
+    assert!(sent.contains("then deeper files.\n\nBe brief."), "{sent}");
     assert!(sent.contains("Indent with tabs."), "{sent}");
     let sent = home.system_prompt(&["--system-prompt", "You review code."]);
     assert!(
-        sent.starts_with("You review code.\n\nProject instructions:"),
+        sent.starts_with("You review code.\n\nAGENTS.md or CLAUDE.md governs its tree."),
         "{sent}"
     );
-    assert!(sent.contains("over all of them.\n\nBe brief."), "{sent}");
+    assert!(sent.contains("then deeper files.\n\nBe brief."), "{sent}");
 }
 
 #[test]
