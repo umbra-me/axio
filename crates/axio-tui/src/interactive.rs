@@ -622,11 +622,8 @@ pub fn resume(agent: &mut Agent, term: &mut ui::Term, dir: &Path) {
         return;
     };
     let path = recent[i].path.clone();
-    let loaded = session::load(&path).and_then(|m| Ok((m, session::Session::open(path)?)));
-    match loaded {
-        Ok((messages, s)) => {
-            agent.messages = messages;
-            agent.session = Some(s);
+    match agent.resume(path) {
+        Ok(()) => {
             agent.context = agent.estimated_context();
             note(term, &format!("resumed {} messages", agent.messages.len()));
             for line in ui::recap(&agent.messages) {

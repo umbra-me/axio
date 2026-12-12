@@ -7,7 +7,25 @@ requests in `axio-sh/axio` (formerly `umbra-me/axio`). Versions follow
 
 ## Unreleased
 
+### Added
+
+- `/undo <path>` puts back one file the last turn wrote or edited (#284).
+- Sessions record each Write and Edit call: its call id, the file's
+  SHA-256 before and after, and what the file held before the turn, up to
+  1 MiB a file and 32 MiB a session. `/undo` and `/rewind` work after a
+  resume, and `Agent::turn_changes`, `turn_file` and `put_file` let a front
+  end review a turn's files and keep or put back parts of them (#284).
+
 ### Changed
+
+- `/undo` and `/rewind` no longer write over a file that changed since the
+  turn: they refuse it and name it, and a rewind then changes nothing.
+  Before, they wrote the old contents over whatever the file held. They
+  write only the paths the session's change records list, and refuse one
+  that another file replaced since, even with the same bytes. They write
+  through a temporary file and a rename, keeping the file's permissions
+  but not its owner or group, and refuse symbolic links, hard-linked and
+  read-only files (#284).
 
 - Axio opens before its MCP servers have connected. A server that takes
   more than 30 seconds in total to connect is left out of the first turn

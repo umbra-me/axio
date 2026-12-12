@@ -35,7 +35,7 @@ if HAS_PTY:
     import struct
     import termios
 
-SECTIONS = ["build", "incremental", "test", "size", "version", "tui", "memory", "ci"]
+SECTIONS = ["build", "incremental", "test", "size", "version", "handoff", "tui", "memory", "ci"]
 
 # One-line edits for the incremental rebuilds: a comment inserted as the first
 # line, so every span in the file moves, as a real edit near the top would.
@@ -292,6 +292,47 @@ def bench_version(runs):
                 extra["instructions_median"] = result["summary"]["instructions"]["median"]
         out["hyperfine"] = stats([t * 1000 for t in times], "ms", extra)
     return out
+
+
+def bench_handoff(runs):
+    """Wall time of `ax gui --version` handed to a stub axio-gui beside the binary.
+
+    The stub prints and exits. The copy sits in a temporary directory so the
+    release directory itself never gains an axio-gui, which would be a profile
+    name if it were the real binary.
+    """
+    ensure_release()
+    with tempfile.TemporaryDirectory(prefix="axio-handoff-") as tmp:
+        root = Path(tmp)
+        exe = root / f"axio{EXE}"
+        shutil.copy2(RELEASE_BIN, exe)
+        if os.name != "nt":
+            exe.chmod(exe.stat().st_mode | 0o755)
+        stub = root / f"axio-gui{EXE}"
+        if os.name == "nt":
+            src = root / "stub.rs"
+            src.write_text('fn main() { println!("axio-gui"); }\n')
+            subprocess.run(["rustc", "-O", str(src), "-o", str(stub)], check=True, cwd=root)
+        else:
+            stub.write_text("#!/bin/sh\nprintf '%s\\n' axio-gui\n")
+            stub.chmod(0o755)
+        cmd = [str(exe), "gui", "--version"]
+        probe = subprocess.run(cmd, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        got = probe.stdout.decode(errors="replace")
+        if probe.returncode != 0 or "axio-gui" not in got:
+            err = probe.stderr.decode(errors="replace")
+            raise RuntimeError(f"handoff stub failed ({probe.returncode}): {got}{err}")
+        for _ in range(3):
+            subprocess.run(cmd, cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        samples = []
+        for _ in range(runs):
+            start = time.perf_counter()
+            subprocess.run(cmd, cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            samples.append((time.perf_counter() - start) * 1000)
+    return {"exec": stats(samples, "ms", {
+        "what": "ax gui --version handed off to a stub axio-gui beside the binary",
+        "method": "subprocess.run wall time, includes Python's spawn cost",
+    })}
 
 
 # ---------------------------------------------------------------- terminal
@@ -956,6 +997,7 @@ def main():
         "test": lambda: bench_test(runs),
         "size": bench_size,
         "version": lambda: bench_version(20 if a.quick else 300),
+        "handoff": lambda: bench_handoff(20 if a.quick else 100),
         "tui": lambda: bench_tui(3 if a.quick else 20, 5 if a.quick else 40, 300 if a.quick else 1200),
         "memory": lambda: bench_memory_section(1 if a.quick else 3, 100 if a.quick else a.session_turns),
         "ci": lambda: bench_ci(5),
