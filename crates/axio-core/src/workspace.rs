@@ -44,6 +44,8 @@ pub struct Options {
     pub trust: bool,
     pub no_project_config: bool,
     pub no_import: bool,
+    /// Add git state to the system prompt for this run (`--git-context`).
+    pub git_context: bool,
     /// Before `AXIO_PROFILE`; the host puts a program-name profile here.
     pub profile: Option<String>,
     pub model: Option<String>,
@@ -156,6 +158,16 @@ fn trusted_project(
         host.notice(Notice::Untrusted);
     }
     Ok(trusted.then_some(root))
+}
+
+/// `git status` runs only for a project the user has trusted, or with
+/// `--trust` for this run. Reading `.git` does not.
+fn git_status_allowed(home: &Path, cwd: &Path, options: &Options) -> bool {
+    if options.trust {
+        return true;
+    }
+    let root = settings::project_root(cwd);
+    settings::Trust::load(home).decision(&root) == settings::Decision::Trusted
 }
 
 /// Where configuration comes from: `~/.axio/agent`, then a trusted project,
@@ -520,6 +532,9 @@ pub(crate) fn prepare_with_session(
             append.as_deref(),
         ),
     );
+    if options.git_context || config.git_context == Some(true) {
+        agent.git_context = Some((git_status_allowed(home, cwd, options), agent.system.len()));
+    }
     agent.effort = options
         .effort
         .clone()
@@ -861,6 +876,77 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn opening_a_trusted_workspace_does_not_spawn_git() {
+        let d = Dir::new("git-startup");
+        d.write("project/.git/HEAD", "ref: refs/heads/main\n");
+        std::fs::create_dir_all(d.0.join("home")).unwrap();
+        context::reset_git_spawns();
+        let Opened::Ready(mut ready) = prepare(
+            &d.0.join("home"),
+            &d.0.join("project"),
+            &Options {
+                trust: true,
+                git_context: true,
+                no_session: true,
+                model: Some("stub/test".into()),
+                ..Options::default()
+            },
+            &mut Script::default(),
+        )
+        .unwrap() else {
+            panic!("expected an agent");
+        };
+        assert_eq!(
+            context::git_spawns(),
+            0,
+            "git must wait for the first prompt"
+        );
+
+        struct Quiet;
+        impl crate::front_end::FrontEnd for Quiet {
+            fn event(&mut self, _: crate::front_end::Event<'_>) {}
+        }
+        ready.agent.set_complete(|request, _| {
+            assert_eq!(request.system.matches("\n\nGit: main").count(), 1);
+            Ok(provider::Reply {
+                content: Vec::new(),
+                stop: provider::Stop::EndTurn,
+                usage: provider::Usage::default(),
+            })
+        });
+        ready.agent.prompt("first", &mut Quiet).unwrap();
+        ready.agent.prompt("second", &mut Quiet).unwrap();
+        assert_eq!(context::git_spawns(), 1, "snapshot Git once per agent");
+    }
+
+    #[test]
+    fn git_status_runs_only_when_the_project_is_trusted() {
+        let root = std::env::temp_dir().join(format!("axio-git-trust-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (home, project) = (root.join("home"), root.join("project"));
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        assert!(
+            !git_status_allowed(&home, &project, &Options::default()),
+            "an untrusted project does not run git"
+        );
+        assert!(git_status_allowed(
+            &home,
+            &project,
+            &Options {
+                trust: true,
+                ..Options::default()
+            }
+        ));
+        let mut trust = settings::Trust::load(&home);
+        trust
+            .record(&home, &settings::project_root(&project), true)
+            .unwrap();
+        assert!(git_status_allowed(&home, &project, &Options::default()));
         let _ = std::fs::remove_dir_all(&root);
     }
 

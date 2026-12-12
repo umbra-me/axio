@@ -330,6 +330,7 @@ fn bash(
         timeout,
         poll,
         &mut |_| {},
+        None,
     )
 }
 
@@ -344,7 +345,7 @@ pub fn shell(
     let mut cmd = std::process::Command::new(crate::sandbox::bash_program());
     cmd.args(["-c", command]);
     let timeout = Duration::from_millis(MAX_TIMEOUT_MS);
-    run_command(cmd, cwd, timeout, &mut |_| stop(), output)
+    run_command(cmd, cwd, timeout, &mut |_| stop(), output, None)
 }
 
 /// What the model is told about a command the user ran in the shell
@@ -361,17 +362,22 @@ pub fn shell_note(command: &str, result: &Result<String, String>) -> String {
 
 /// Runs `cmd`, calling `poll` with the newest line of its output until it
 /// ends or `poll` says stop. The line belongs to this command alone.
-fn run_command(
+pub(crate) fn run_command(
     mut cmd: std::process::Command,
     cwd: &Path,
     timeout: Duration,
     poll: &mut dyn FnMut(Option<&str>) -> bool,
     output: &mut dyn FnMut(&[u8]),
+    stdout_limit: Option<usize>,
 ) -> Result<String, String> {
     cmd.current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(if stdout_limit.is_some() {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        });
     #[cfg(unix)]
     {
         // Own process group, so a timeout kills the whole pipeline.
@@ -383,10 +389,12 @@ fn run_command(
         .map_err(|e| format!("could not start bash: {e}"))?;
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
     let mut readers = Vec::new();
-    for mut pipe in [
-        Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>,
-        Box::new(child.stderr.take().unwrap()),
-    ] {
+    let stdout = Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>;
+    let stderr = child
+        .stderr
+        .take()
+        .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>);
+    for mut pipe in [Some(stdout), stderr].into_iter().flatten() {
         let tx = tx.clone();
         readers.push(std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
@@ -409,6 +417,11 @@ fn run_command(
         while let Ok(chunk) = rx.try_recv() {
             output(&chunk);
             out.extend_from_slice(&chunk);
+            if stdout_limit.is_some_and(|limit| out.len() > limit) {
+                kill(&mut child);
+                let _ = child.wait();
+                return Err("command output exceeded the limit".into());
+            }
         }
         if out.len() != before {
             line = newest_line(&out);
@@ -426,12 +439,28 @@ fn run_command(
     };
     // Background jobs can hold the pipes open; stop waiting once the shell is gone.
     let deadline = Instant::now() + Duration::from_millis(200);
-    while let Ok(chunk) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        output(&chunk);
-        out.extend_from_slice(&chunk);
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(chunk) => {
+                output(&chunk);
+                out.extend_from_slice(&chunk);
+                if stdout_limit.is_some_and(|limit| out.len() > limit) {
+                    return Err("command output exceeded the limit".into());
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if stdout_limit.is_some() => {
+                return Err("command did not close stdout".into());
+            }
+            Err(_) => break,
+        }
     }
 
-    let mut text = shorten(&String::from_utf8_lossy(&out));
+    let text = String::from_utf8_lossy(&out);
+    let mut text = if stdout_limit.is_some() {
+        text.into_owned()
+    } else {
+        shorten(&text)
+    };
     if stopped {
         return Err(format!("{text}\n{STOPPED}"));
     }
