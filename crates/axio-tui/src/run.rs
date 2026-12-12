@@ -3,6 +3,7 @@
 
 use crate::agent::{self, Agent};
 use crate::provider::{self, Model};
+use crate::queue::Queue;
 use crate::{
     auth, authlog, background, chatgpt, context, cost, editor, interactive, mcp, message, panels,
     permissions, private, profile, session, settings, skills, term, tools, ui, workspace,
@@ -370,18 +371,44 @@ fn save_history(entry: &str) {
 enum Input {
     Line(String),
     Exit,
+    Error(&'static str),
+}
+
+/// The status line with the follow-up queue under it.
+fn with_queue(status: &str, queue: &Queue) -> String {
+    let mut rows = queue.lines();
+    if !status.is_empty() {
+        rows.insert(0, status.to_string());
+    }
+    rows.join("\n")
 }
 
 /// Edits one prompt until Enter. Ctrl-C twice on an empty line, or Ctrl-D,
 /// exits.
 /// `cycle` is Shift+Tab: it moves to the next permission mode and returns
 /// the new status line.
+/// While follow-ups wait under the prompt, Up on an empty line takes the
+/// last one back to edit.
 fn read_prompt(
     editor: &mut editor::Editor,
     keys: &mut term::Keys,
+    queue: &mut Queue,
     cycle: &mut dyn FnMut(&mut Agent) -> String,
     agent: &mut Agent,
+    pastes: &std::path::Path,
+    raw: &term::RawMode,
 ) -> Input {
+    let mut status = std::mem::take(&mut editor.footer);
+    // Follow-ups taken back with Up during the turn continue here.
+    let mut back = keys.take_recalled();
+    if !back.is_empty() {
+        let typed = editor.text();
+        if !typed.is_empty() {
+            back.insert(0, typed);
+        }
+        editor.prefill(&back.join("\n"));
+    }
+    editor.footer = with_queue(&status, queue);
     let (boot, mut watch) = agent.poll_mcp();
     for line in boot {
         eprintln!("axio: {line}");
@@ -416,7 +443,16 @@ fn read_prompt(
             };
             key
         };
-        let outcome = editor.handle(key);
+        let outcome = match key {
+            term::Key::Up if !queue.is_empty() && editor.text().is_empty() => {
+                if let Some(text) = queue.pull_last() {
+                    editor.prefill(&text);
+                }
+                editor.footer = with_queue(&status, queue);
+                editor::Outcome::Editing
+            }
+            key => editor.handle(key),
+        };
         let previous = drawn.cursor_row;
         match outcome {
             editor::Outcome::Submit(text) => {
@@ -445,11 +481,31 @@ fn read_prompt(
                 continue;
             }
             editor::Outcome::CycleMode => {
-                editor.footer = cycle(agent);
+                status = cycle(agent);
+                editor.footer = with_queue(&status, queue);
             }
-            editor::Outcome::Redraw => {
+            editor::Outcome::PasteImage => match crate::paste::from_clipboard(pastes) {
+                Ok(path) => {
+                    editor.handle(term::Key::Paste(path));
+                }
+                Err(note) => {
+                    print!("\r\x1b[J\x1b[2m{note}\x1b[0m\n");
+                    drawn = editor.layout(width);
+                    print!("{}", drawn.redraw(0));
+                    let _ = io::stdout().flush();
+                    continue;
+                }
+            },
+            editor::Outcome::Compose if !keys.can_compose() => {}
+            editor::Outcome::Redraw | editor::Outcome::Compose => {
+                if outcome == editor::Outcome::Compose {
+                    if let Err(error) = crate::compose::edit_prompt(editor, raw, previous) {
+                        return Input::Error(error);
+                    }
+                } else {
+                    print!("\x1b[2J\x1b[H");
+                }
                 width = term::width();
-                print!("\x1b[2J\x1b[H");
                 drawn = editor.layout(width);
                 print!("{}", drawn.redraw(0));
                 let _ = io::stdout().flush();
@@ -494,7 +550,7 @@ fn run_shell(command: &str, cwd: &std::path::Path, term: &mut ui::Term) -> Resul
     }
     match &result {
         Ok(_) => {}
-        Err(e) if e.ends_with(STOPPED) => eprintln!("{}", term.dim("stopped")),
+        Err(e) if e.ends_with(STOPPED) => term.dim_line("stopped"),
         Err(e) => {
             let last = e.lines().last().unwrap_or_default();
             let status = last.trim_start_matches('[').trim_end_matches(']');
@@ -518,7 +574,7 @@ pub fn builtin_slash_commands() -> Vec<String> {
 
 /// Built-in commands: name, arguments, what each does and its section in
 /// /help.
-const BUILTINS: [(&str, &str, &str, &str); 33] = [
+const BUILTINS: &[(&str, &str, &str, &str)] = &[
     ("new", "", "start a new session", "Session"),
     ("resume", "", "pick a saved session to continue", "Session"),
     ("name", "<title>", "name this session", "Session"),
@@ -534,7 +590,12 @@ const BUILTINS: [(&str, &str, &str, &str); 33] = [
         "copy this session so far and continue in the copy",
         "Session",
     ),
-    ("compact", "", "summarize the conversation now", "Session"),
+    (
+        "compact",
+        "[focus]",
+        "summarize the conversation now, on what you name",
+        "Session",
+    ),
     (
         "undo",
         "[path]",
@@ -545,6 +606,12 @@ const BUILTINS: [(&str, &str, &str, &str); 33] = [
         "output",
         "",
         "show the last tool call's full result",
+        "Session",
+    ),
+    (
+        "copy",
+        "[N|code]",
+        "copy an assistant reply or code block",
         "Session",
     ),
     (
@@ -561,6 +628,18 @@ const BUILTINS: [(&str, &str, &str, &str); 33] = [
         "Session",
     ),
     ("history", "", "pick a prompt you typed before", "Session"),
+    (
+        "paste",
+        "",
+        "paste a clipboard image (or Ctrl-V)",
+        "Session",
+    ),
+    (
+        "queue",
+        "[clear]",
+        "follow-ups queued with Alt+Enter; clear drops them",
+        "Session",
+    ),
     (
         "init",
         "[notes]",
@@ -634,6 +713,12 @@ const BUILTINS: [(&str, &str, &str, &str); 33] = [
     ),
     ("help", "", "list the commands", "Help"),
     ("quit", "", "exit (or Ctrl-D)", "Help"),
+    (
+        "notify",
+        "[off|bell|osc]",
+        "notify when unfocused",
+        "Session",
+    ),
     ("exit", "", "exit (or Ctrl-D)", "Help"),
     ("clear", "", "start a new session", "Session"),
     ("models", "", "pick the model", "Model"),
@@ -702,19 +787,24 @@ fn help(lib: &skills::Library) -> String {
     s.push_str(
         "\n  / opens the command menu · Tab completes · Up/Down history · Ctrl-R searches it",
     );
+    s.push_str("\n  Ctrl-G opens the prompt in your editor");
     s.push_str("\n  Enter sends · Alt-Enter or a trailing \\ adds a line · Esc stops a turn");
+    s.push_str(
+        "\n  During a turn: Enter steers it · Alt-Enter queues a follow-up · Up takes one back",
+    );
     s.push_str(
         "\n  !command runs in your shell without the model; the output goes with your next message",
     );
     s
 }
-/// A session at the terminal, in raw mode until it ends.
+/// A session at the terminal, in raw mode except during an editor handoff.
 pub fn run(launch: crate::Launch) -> Result<(), String> {
     let crate::Launch {
         home,
         cwd,
         mut prompt,
         prepared,
+        terminal,
     } = launch;
     let workspace::Prepared {
         mut agent,
@@ -723,6 +813,8 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
         project,
         profile,
         mut status_line,
+        theme,
+        notify,
         mut servers,
         mcp_failed: _,
         role_list,
@@ -730,13 +822,25 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
         source,
     } = prepared;
     let sessions = session::dir_for(&home, &cwd);
-    let mut term = crate::term_for(&cwd);
+    // After setup, its terminal and key reader carry on, and its sign-in
+    // was the offer: Esc there is not asked again here.
+    let after_setup = terminal.is_some();
+    let (mut term, raw, mut models) = match terminal {
+        Some(t) => (t.term, t.raw, t.models),
+        None => {
+            let mut term = crate::term_for(&cwd, theme.as_deref());
+            let raw = term::RawMode::enter().ok_or("could not configure the terminal")?;
+            term.keys = Some(term::Keys::spawn());
+            (term, raw, interactive::ModelCache::new())
+        }
+    };
     // Live speed is part of the default status line only. A settings file
     // that sets statusLine keeps the spinner it has today.
     term.live_speed = status_line.after_turn.is_none();
-
-    let _raw = term::RawMode::enter().ok_or("could not configure the terminal")?;
-    term.keys = Some(term::Keys::spawn());
+    term.notify = notify;
+    if notify != settings::Notify::Off {
+        term::enable_focus_reporting();
+    }
     agent.start(source, &mut term)?;
     eprintln!(
         "{} {}",
@@ -758,15 +862,12 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
         0 => String::new(),
         n => format!("resumed {n} message{} · ", if n == 1 { "" } else { "s" }),
     };
-    eprintln!(
-        "{}",
-        term.dim(&format!("{resumed}Esc stops a turn · /help · Ctrl-D exits"))
-    );
+    term.dim_line(&format!("{resumed}Esc stops a turn · /help · Ctrl-D exits"));
     let recap = ui::recap(&agent.messages);
     if !recap.is_empty() {
         eprintln!();
         for line in recap {
-            eprintln!("{}", term.dim(&line));
+            term.dim_line(&line);
         }
     }
     // `!` commands run since the last message, for the model with the next.
@@ -775,25 +876,27 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
     editor.history = load_history();
     editor.cwd = Some(cwd.clone());
     editor.commands = command_list(&library);
-    let mut models = interactive::ModelCache::new();
     editor.color = term.color;
     // With no credential for the model's provider there is nothing to talk
     // to yet: offer every way to sign in, a subscription included, before
     // the first prompt. Leaving the list still gets a prompt.
-    if auth::missing_key(&agent.model.provider) {
-        eprintln!(
-            "{}",
-            term.dim(&format!("not signed in to {} yet", agent.model.provider))
-        );
+    if !after_setup && auth::missing_key(&agent.model.provider) {
+        term.dim_line(&format!("not signed in to {} yet", agent.model.provider));
         interactive::login(&mut agent, &mut term, &mut models, "");
         if auth::missing_key(&agent.model.provider) {
-            eprintln!(
-                "{}",
-                term.dim("still not signed in: /login signs in, and /model picks another provider's model")
+            term.dim_line(
+                "still not signed in: /login signs in, and /model picks another provider's model",
             );
         }
     }
     loop {
+        if prompt.is_empty()
+            && let Some(next) = term.follow_ups.next()
+        {
+            println!();
+            println!("{}{}", editor::PROMPT, term::clean(&next));
+            prompt = next;
+        }
         if prompt.is_empty() {
             println!();
             editor.footer = footer(
@@ -806,12 +909,26 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                 agent.set_mode(agent.permissions().mode.next());
                 footer(agent, &items)
             };
-            match read_prompt(&mut editor, keys, &mut cycle, &mut agent) {
+            match read_prompt(
+                &mut editor,
+                keys,
+                &mut term.follow_ups,
+                &mut cycle,
+                &mut agent,
+                &sessions,
+                &raw,
+            ) {
                 Input::Line(line) => {
                     save_history(&line);
+                    // A prompt the user sends, or Enter on an empty one, lets
+                    // follow-ups that Esc held run after it; a command does not.
+                    if !line.trim_start().starts_with(['/', '!']) {
+                        term.follow_ups.release();
+                    }
                     prompt = line;
                 }
                 Input::Exit => break,
+                Input::Error(error) => return Err(error.into()),
             }
         }
         let input = std::mem::take(&mut prompt);
@@ -823,11 +940,34 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
             }
             continue;
         }
-        match input
-            .split_once(' ')
-            .map_or((input, ""), |(c, r)| (c, r.trim()))
-        {
+        if crate::paste::command(input) {
+            match crate::paste::from_clipboard(&sessions) {
+                Ok(path) => {
+                    editor.handle(term::Key::Paste(path));
+                }
+                Err(note) => eprintln!("{}", term.dim(note)),
+            }
+            continue;
+        }
+        match axio_core::skills::split_command(input) {
             ("", _) => continue,
+            ("/queue", "") => {
+                let rows = term.follow_ups.lines();
+                if rows.is_empty() {
+                    eprintln!(
+                        "{}",
+                        term.dim("no follow-ups queued; Alt+Enter during a turn queues one")
+                    );
+                }
+                for row in rows {
+                    let row = ui::fit(&row, term::width().saturating_sub(1));
+                    eprintln!("{}", term.dim(&row));
+                }
+            }
+            ("/queue", "clear") => {
+                let n = term.follow_ups.clear();
+                eprintln!("{}", term.dim(&format!("cleared {n} queued")));
+            }
             ("/quit" | "/exit", _) => break,
             ("/model" | "/models", "") => {
                 interactive::pick_model(&mut agent, &mut term, &mut models, None);
@@ -846,27 +986,28 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                 if agent.session.is_some() {
                     agent.session = Some(session::Session::create(&sessions, &cwd)?);
                 }
-                eprintln!("{}", term.dim("new session"));
+                term.dim_line("new session");
             }
-            ("/compact", _) => match agent.compact("manual", &mut term) {
+            ("/compact", focus) => match agent.compact("manual", focus, &mut term) {
                 Ok(true) => {}
-                Ok(false) => eprintln!("{}", term.dim("nothing older to compact")),
+                Ok(false) => term.dim_line("nothing older to compact"),
                 Err(e) => eprintln!("axio: {}", term::clean(&e)),
             },
+            ("/copy", target) => term.dim_line(&crate::clipboard::copy(&agent.messages, target)),
             ("/output", _) => match &term.last_output {
                 Some((title, text)) => {
-                    eprintln!("{}", term.dim(&format!("── {title}")));
+                    term.dim_line(&format!("── {title}"));
                     println!("{}", text.trim_end());
                 }
-                None => eprintln!("{}", term.dim("no tool has run yet")),
+                None => term.dim_line("no tool has run yet"),
             },
             ("/undo", path) => {
                 for line in undo(&mut agent, path, &cwd) {
-                    eprintln!("{}", term.dim(&line));
+                    term.dim_line(&line);
                 }
             }
-            ("/fast", _) => eprintln!("{}", term.dim(&toggle_fast(&mut agent))),
-            ("/ultra", _) => eprintln!("{}", term.dim(&toggle_ultra(&mut agent))),
+            ("/fast", _) => term.dim_line(&toggle_fast(&mut agent)),
+            ("/ultra", _) => term.dim_line(&toggle_ultra(&mut agent)),
             ("/mcp", args) => {
                 agent.join_mcp(&mut term);
                 if args.is_empty() {
@@ -911,6 +1052,18 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                     );
                 }
             }
+            ("/notify", value) => {
+                if let Some(mode) = settings::Notify::parse(value) {
+                    term.notify = mode;
+                    if mode != settings::Notify::Off {
+                        term::enable_focus_reporting();
+                    }
+                } else if !value.is_empty() {
+                    eprintln!("usage: /notify [off|bell|osc]");
+                    continue;
+                }
+                eprintln!("notifications: {}", term.notify.name());
+            }
             ("/permissions", _) => {
                 let p = agent.permissions();
                 eprintln!(
@@ -936,11 +1089,12 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                 );
             }
             ("/settings", _) => {
-                interactive::settings(&mut agent, &mut term, &home, &mut models);
+                interactive::settings(Some(&mut agent), &mut term, &home, &mut models);
                 // Status line changes apply at once.
                 if let Ok(c) = settings::Settings::load(&home, project.as_deref()) {
                     status_line = c.status_line;
                     term.live_speed = status_line.after_turn.is_none();
+                    term.set_theme(c.theme.as_deref());
                 }
             }
             ("/rewind", _) => {
@@ -974,10 +1128,10 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                     eprintln!("  {l}");
                 }
             }
-            ("/effort", level) => eprintln!("{}", term.dim(&set_effort(&mut agent, level))),
+            ("/effort", level) => term.dim_line(&set_effort(&mut agent, level)),
             ("/model", m) => {
                 agent.model = Model::parse(m);
-                eprintln!("{}", term.dim(&format!("model: {}", agent.model)));
+                term.dim_line(&format!("model: {}", agent.model));
             }
             ("/session", _) => match &agent.session {
                 Some(s) => eprintln!("{}", s.path.display()),
@@ -1009,13 +1163,17 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                 let notes = shell_notes
                     .drain(..)
                     .map(|text| message::Block::Text { text });
-                let stopped = match agent.prompt_with(&text, notes.collect(), &mut term) {
+                let result = agent.prompt_with(&text, notes.collect(), &mut term);
+                term::notify(term.keys.as_mut(), term.notify, term::Notification::Done);
+                let stopped = match result {
                     Ok(()) => false,
                     Err(e) if e == agent::ABORTED => {
                         term.event(Event::Notice("stopped"));
+                        term.follow_ups.hold();
                         true
                     }
                     Err(e) => {
+                        term.follow_ups.hold();
                         term.event(Event::Notice(""));
                         let e = term::clean(&e);
                         eprintln!("{}", term.paint("\x1b[31m", &format!("axio: {e}")));
@@ -1031,13 +1189,13 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                     agent.changed_file_count(),
                 );
                 if !line.is_empty() {
-                    eprintln!("{}", term.dim(&line));
+                    term.dim_line(&line);
                 }
                 let left = term.take_queued();
                 if !left.is_empty() {
                     prompt = left.join("\n");
                     println!();
-                    println!("{}{prompt}", editor::PROMPT);
+                    println!("{}{}", editor::PROMPT, term::clean(&prompt));
                 }
             }
         }
@@ -1377,5 +1535,17 @@ mod tests {
         assert_eq!(shell_command("!"), None, "nothing to run");
         assert_eq!(shell_command("!   "), None);
         assert_eq!(shell_command("why does !x fail"), None);
+    }
+
+    #[test]
+    fn paste_is_listed_with_the_commands() {
+        let about = command_list(&skills::Library::default())
+            .into_iter()
+            .find(|(name, _)| name == "paste")
+            .map(|(_, about)| about);
+        assert_eq!(
+            about.as_deref(),
+            Some("paste a clipboard image (or Ctrl-V)")
+        );
     }
 }

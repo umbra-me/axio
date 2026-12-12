@@ -18,16 +18,16 @@ struct Task {
 static TASKS: Mutex<Vec<Task>> = Mutex::new(Vec::new());
 
 pub fn stop_spec() -> crate::tool_types::ToolSpec {
-    crate::tool_types::ToolSpec {
-        name: "TaskStop".into(),
-        description: "Stop a background command started with Bash run_in_background.".into(),
-        schema: json!({
+    crate::tool_types::ToolSpec::with_schema(
+        "TaskStop",
+        "Stop a background command started with Bash run_in_background.",
+        r#"{
             "type": "object",
             "properties": {"task_id": {"type": "string"}},
             "required": ["task_id"],
             "additionalProperties": false
-        }),
-    }
+        }"#,
+    )
 }
 
 /// Adds `run_in_background` to the Bash tool.
@@ -51,7 +51,7 @@ pub fn start(cwd: &Path, input: &Value) -> Result<String, String> {
     // cannot write through it on Windows.
     let out = crate::private::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
     let err = out.try_clone().map_err(|e| e.to_string())?;
-    let mut cmd = crate::sandbox::bash(command);
+    let mut cmd = crate::sandbox::bash(command, cwd)?;
     cmd.current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(out)

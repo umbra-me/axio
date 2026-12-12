@@ -9,6 +9,35 @@ pub mod openai;
 pub mod opencode;
 pub mod responses;
 
+macro_rules! request_object {
+    ($($key:literal: $value:expr),+ $(,)?) => {
+        $crate::provider::build_request_object(&mut [$(
+            ($key, serde_json::Value::from($value)),
+        )+])
+    };
+}
+use request_object;
+
+// Share the map insertion code across request shapes and move owned values in.
+#[inline(never)]
+fn build_request_object(fields: &mut [(&str, serde_json::Value)]) -> serde_json::Value {
+    let mut object = serde_json::Map::new();
+    for (key, value) in fields {
+        object.insert((*key).to_owned(), std::mem::take(value));
+    }
+    serde_json::Value::Object(object)
+}
+
+fn tool_arguments(input: &serde_json::Value) -> String {
+    match input {
+        serde_json::Value::String(raw) => raw.clone(),
+        #[cfg(feature = "ordered-json")]
+        other => crate::sorted_json(other).to_string(),
+        #[cfg(not(feature = "ordered-json"))]
+        other => other.to_string(),
+    }
+}
+
 /// Ollama's hosted models, which speak the OpenAI-compatible API.
 pub const OLLAMA_CLOUD: &str = "ollama-cloud";
 
@@ -551,6 +580,14 @@ fn with<T>(model: Model, cancelled: bool, f: impl FnOnce(&Request) -> T) -> T {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_arguments_sort_objects_and_keep_raw_strings() {
+        let raw = r#"{"z":{"b":0,"a":1},"a":"x"}"#;
+        let object = serde_json::from_str(raw).unwrap();
+        assert_eq!(tool_arguments(&object), r#"{"a":"x","z":{"a":1,"b":0}}"#);
+        assert_eq!(tool_arguments(&serde_json::Value::from(raw)), raw);
+    }
 
     #[test]
     fn credentials_never_follow_a_redirect() {

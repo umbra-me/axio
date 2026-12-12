@@ -74,7 +74,9 @@ awk '{ print NR, $0 }' > "$T/list" <<'LIST'
 90 pty_check
 120 ask_check
 60 progress
+60 turn_notify
 60 firstrun
+60 setup
 30 tab
 40 pickers
 60 r4
@@ -86,12 +88,14 @@ awk '{ print NR, $0 }' > "$T/list" <<'LIST'
 60 name
 60 resize
 60 mention
+60 paste
 60 escapes
 60 compact
 60 pick
 60 output
 60 shell
 60 steer
+60 followup
 60 steer_color
 60 fkey
 60 stdin_wait
@@ -101,6 +105,7 @@ awk '{ print NR, $0 }' > "$T/list" <<'LIST'
 90 panels
 60 status_line
 60 settings_context
+30 settings_cli
 60 rewind_history
 90 permissions
 60 acp

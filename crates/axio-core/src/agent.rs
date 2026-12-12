@@ -34,10 +34,10 @@ fn spec_size(t: &ToolSpec) -> usize {
 }
 
 fn load_tools_spec() -> ToolSpec {
-    ToolSpec {
-        name: LOAD_TOOLS.into(),
-        description: "Loads MCP tools from the list in the system prompt. Call them in your next reply; nothing else is needed in between. They stay loaded for the rest of the session.".into(),
-        schema: json!({
+    ToolSpec::with_schema(
+        LOAD_TOOLS,
+        "Loads MCP tools from the list in the system prompt. Call them in your next reply; nothing else is needed in between. They stay loaded for the rest of the session.",
+        r#"{
             "type": "object",
             "properties": {
                 "names": {
@@ -47,9 +47,11 @@ fn load_tools_spec() -> ToolSpec {
                 }
             },
             "required": ["names"]
-        }),
-    }
+        }"#,
+    )
 }
+
+const HELD_MARK: &str = "\n\nThese MCP tools are not loaded yet.";
 
 /// The system prompt's list of held-back tools: each name with the first
 /// sentence of its description.
@@ -152,6 +154,8 @@ pub struct Agent {
     pub ultra: bool,
     pub cwd: PathBuf,
     pub system: String,
+    /// Git snapshot to insert at the end of the base prompt on the first turn.
+    pub(crate) git_context: Option<(bool, usize)>,
     pub messages: Vec<Message>,
     pub session: Option<Session>,
     /// Context size after the latest reply, in tokens.
@@ -205,7 +209,12 @@ pub struct Agent {
     pub scope: Option<Arc<crate::scope::Scope>>,
     /// MCP tools held back until the model loads them (see `set_tools`).
     held: Vec<ToolSpec>,
+    /// Where the held tools' section starts in `system`.
+    held_at: Option<usize>,
     complete: Arc<Complete>,
+    /// A test's scripted replies stand in for the provider.
+    #[cfg(test)]
+    scripted: bool,
 }
 
 /// How often one turn sends a paused reply back before it gives up.
@@ -239,6 +248,7 @@ impl Agent {
             ultra: false,
             cwd,
             system,
+            git_context: None,
             messages: Vec::new(),
             session: None,
             context: 0,
@@ -251,7 +261,10 @@ impl Agent {
             subagents: None,
             tools: tools::specs(),
             held: Vec::new(),
+            held_at: None,
             complete: Arc::new(provider::complete),
+            #[cfg(test)]
+            scripted: false,
             max_retries: 4,
             retry_unit: Duration::from_secs(1),
             max_turns: None,
@@ -285,10 +298,27 @@ impl Agent {
         self.held = mcp.specs.clone();
         if !self.held.is_empty() {
             self.tools.push(load_tools_spec());
+        }
+        self.write_held();
+        self.mcp = Arc::new(mcp);
+    }
+
+    /// Replaces the held tools' section at the end of the system prompt,
+    /// and only that, even when the prompt quotes its heading.
+    fn write_held(&mut self) {
+        if let Some(i) = self.held_at.take()
+            && self
+                .system
+                .get(i..)
+                .is_some_and(|s| s.starts_with(HELD_MARK))
+        {
+            self.system.truncate(i);
+        }
+        if !self.held.is_empty() {
+            self.held_at = Some(self.system.len());
             self.system.push_str("\n\n");
             self.system.push_str(&held_section(&self.held));
         }
-        self.mcp = Arc::new(mcp);
     }
 
     /// Holds servers that are still starting. The first request joins them.
@@ -392,10 +422,6 @@ impl Agent {
         if self.held == specs {
             return;
         }
-        const MARK: &str = "\n\nThese MCP tools are not loaded yet.";
-        if let Some(i) = self.system.find(MARK) {
-            self.system.truncate(i);
-        }
         self.tools.retain(|t| t.name != LOAD_TOOLS);
         self.held = specs;
         if !self.held.is_empty() {
@@ -404,9 +430,8 @@ impl Agent {
                 Some(i) => self.tools.insert(i, spec),
                 None => self.tools.push(spec),
             }
-            self.system.push_str("\n\n");
-            self.system.push_str(&held_section(&self.held));
         }
+        self.write_held();
     }
 
     /// The held-back MCP tools the conversation has loaded or called,
@@ -680,6 +705,17 @@ impl Agent {
         f: impl Fn(&Request, &mut dyn FnMut(Delta)) -> Result<Reply, String> + Send + Sync + 'static,
     ) {
         self.complete = Arc::new(f);
+        self.scripted = true;
+    }
+
+    /// The line naming `ax setup` when a turn needs a key the model's
+    /// provider does not have.
+    pub fn sign_in_hint(&self) -> Option<String> {
+        #[cfg(test)]
+        if self.scripted {
+            return None;
+        }
+        crate::first_run::hint(&self.model.provider)
     }
 
     pub fn tool_names(&self) -> Vec<&str> {
@@ -1093,15 +1129,21 @@ impl Agent {
     }
 
     /// Replaces the history with recent requests and a summary. Returns
-    /// whether there was anything to compact. `trigger` is "manual" or "auto".
-    pub fn compact(&mut self, trigger: &str, ui: &mut dyn FrontEnd) -> Result<bool, String> {
+    /// whether there was anything to compact. `trigger` is "manual" or "auto";
+    /// `instructions` are the user's, from `/compact <instructions>`.
+    pub fn compact(
+        &mut self,
+        trigger: &str,
+        instructions: &str,
+        ui: &mut dyn FrontEnd,
+    ) -> Result<bool, String> {
         if !compact::worthwhile(&self.messages) {
             return Ok(false);
         }
         let pre = self.hook(
             Hook::PreCompact,
             None,
-            json!({"trigger": trigger, "custom_instructions": ""}),
+            json!({"trigger": trigger, "custom_instructions": instructions}),
             ui,
         );
         if let Some(reason) = pre.block.or(pre.stop) {
@@ -1112,6 +1154,10 @@ impl Agent {
         }
         ui.event(Event::Notice("compacting the conversation…"));
         let mut instruction = compact::INSTRUCTION.to_string();
+        if !instructions.is_empty() {
+            instruction.push_str("\n\nThe user's instructions for this summary: ");
+            instruction.push_str(instructions);
+        }
         for c in pre.context {
             instruction.push_str("\n\n");
             instruction.push_str(&c);
@@ -1194,8 +1240,13 @@ impl Agent {
             )));
             return Ok(());
         }
+        if let Some((trusted, offset)) = self.git_context.take()
+            && let Some(section) = crate::git::summary(&self.cwd, trusted)
+        {
+            self.system.insert_str(offset, &section);
+        }
         if self.context >= self.compact_at() {
-            match self.compact("auto", ui) {
+            match self.compact("auto", "", ui) {
                 Err(e) if e == ABORTED => return Err(e),
                 Err(e) => ui.event(Event::Notice(&format!("compaction failed: {e}"))),
                 Ok(_) => {}
@@ -2942,11 +2993,39 @@ mod tests {
         });
         agent.system = "s".repeat(40_000);
         agent.prompt("old", &mut Log::default()).unwrap();
-        assert!(agent.compact("manual", &mut Log::default()).unwrap());
+        assert!(agent.compact("manual", "", &mut Log::default()).unwrap());
         assert!(
             agent.context >= 10_000,
             "the system prompt still counts after compacting, got {}",
             agent.context
+        );
+    }
+
+    #[test]
+    fn compact_passes_the_users_instructions_to_the_summary_request() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let mut agent = agent(move |req, _| {
+            let text = if req.system == SUMMARY_SYSTEM {
+                seen.lock().unwrap().push(req.messages[0].text());
+                "<summary>old work</summary>"
+            } else {
+                "ok"
+            };
+            reply(vec![Block::Text { text: text.into() }], Stop::EndTurn, 10)
+        });
+        agent.prompt("old", &mut Log::default()).unwrap();
+        let focus = "focus on the parser";
+        assert!(agent.compact("manual", focus, &mut Log::default()).unwrap());
+        agent.prompt("newer", &mut Log::default()).unwrap();
+        assert!(agent.compact("manual", "", &mut Log::default()).unwrap());
+        let asked = asked.lock().unwrap();
+        let (with, bare) = (&asked[0], &asked[1]);
+        let (_, after) = with.split_once(compact::INSTRUCTION).unwrap();
+        assert!(after.contains(focus), "{after}");
+        assert!(
+            bare.ends_with(compact::INSTRUCTION),
+            "bare /compact asks as before"
         );
     }
 
@@ -3150,7 +3229,7 @@ mod tests {
         agent.effort = Some("high".into());
         agent.compact_model = Some("fast".into());
         agent.prompt("old", &mut Log::default()).unwrap();
-        assert!(agent.compact("manual", &mut Log::default()).unwrap());
+        assert!(agent.compact("manual", "", &mut Log::default()).unwrap());
         let models = models.lock().unwrap();
         assert_eq!(models[0], ("claude-opus-5-5".into(), Some("high".into())));
         assert_eq!(models[1], ("claude-haiku-4-5".into(), None));
@@ -3421,6 +3500,22 @@ mod tests {
     }
 
     #[test]
+    fn the_held_tool_list_replaces_only_its_own_section() {
+        let mut agent = agent(|_, _| reply(Vec::new(), Stop::EndTurn, 1));
+        // A custom system prompt may quote the heading of axio's own list.
+        agent.system = "Quote: \"\n\nThese MCP tools are not loaded yet.\"\n\n<project-instructions>Indent with tabs.</project-instructions>\n\nWorking directory: /w".into();
+        let custom = agent.system.clone();
+        agent.set_tools(Modules::default(), mcp_with(&[("mcp__a__one", 10)]));
+        agent.mcp = Arc::new(mcp_with(&[("mcp__b__two", 10)]));
+        agent.sync_held();
+        let system = &agent.system;
+        assert!(system.starts_with(&custom), "{system}");
+        assert!(system.contains("mcp__b__two"), "{system}");
+        assert!(!system.contains("mcp__a__one"), "{system}");
+        assert_eq!(system.matches("Call LoadTools").count(), 1, "{system}");
+    }
+
+    #[test]
     fn every_mcp_tool_waits_until_the_model_loads_it() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
@@ -3512,7 +3607,7 @@ mod tests {
         agent.fast = true;
         agent.compact_model = Some("fast".into());
         agent.prompt("old", &mut Log::default()).unwrap();
-        assert!(agent.compact("manual", &mut Log::default()).unwrap());
+        assert!(agent.compact("manual", "", &mut Log::default()).unwrap());
         assert_eq!(*seen.lock().unwrap(), [(false, true), (true, false)]);
     }
 
@@ -3566,7 +3661,7 @@ mod tests {
         agent.compact_model = Some("fast".into());
         agent.prompt("old", &mut Log::default()).unwrap();
         assert_eq!(agent.spent().label(), "~$0.60");
-        assert!(agent.compact("manual", &mut Log::default()).unwrap());
+        assert!(agent.compact("manual", "", &mut Log::default()).unwrap());
         // Haiku 4.5 (the fast model here): 0.10 + 0.05.
         assert_eq!(agent.spent().label(), "~$0.75");
     }
@@ -3876,7 +3971,7 @@ mod tests {
         agent.modules.websearch = true;
         agent.prompt("two", &mut Log::default()).unwrap();
         // A side job, here the summary for compaction, never searches.
-        assert!(agent.compact("manual", &mut Log::default()).unwrap());
+        assert!(agent.compact("manual", "", &mut Log::default()).unwrap());
         let mut p = agent.permissions();
         p.deny
             .push(crate::permissions::Rule::parse("WebSearch").unwrap());
