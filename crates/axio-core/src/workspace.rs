@@ -50,6 +50,10 @@ pub struct Options {
     pub effort: Option<String>,
     pub ultra: bool,
     pub permission_mode: Option<String>,
+    /// Replaces the base system prompt: text, or `@file`.
+    pub system_prompt: Option<String>,
+    /// Added to the system prompt: text, or `@file`.
+    pub append_system_prompt: Option<String>,
     pub resume: Resume,
     /// A display name for the session this run opens.
     pub name: Option<String>,
@@ -513,11 +517,19 @@ pub(crate) fn prepare_with_session(
     {
         return Ok(Opened::NotSignedIn { model: spec, hint });
     }
+    // Listings don't use a prompt. Interactive sessions load it after the first frame.
+    let prompt = |flag: &Option<String>, setting: Option<String>| {
+        flag.clone()
+            .or(setting)
+            .filter(|_| options.inspect.is_none())
+    };
+    let base = prompt(&options.system_prompt, config.system_prompt);
+    let append = prompt(&options.append_system_prompt, config.append_system_prompt);
     let defer = options.interactive && options.inspect.is_none();
     let (library, system) = if defer {
         (skills::Library::default(), String::new())
     } else {
-        load_prompt(&sources, cwd, host)
+        load_prompt(&sources, cwd, host, base.as_deref(), append.as_deref())?
     };
     let mut agent = Agent::new(Model::parse(&spec), cwd.to_path_buf(), system);
     agent.effort = options
@@ -602,6 +614,8 @@ pub(crate) fn prepare_with_session(
         session.set_title(name)?;
     }
     let startup = Later {
+        base,
+        append,
         preview: options.preview,
         interactive: defer,
         client_mcp: options.client_mcp.clone(),
@@ -637,17 +651,27 @@ fn load_prompt(
     sources: &Sources,
     cwd: &Path,
     host: &mut dyn SetupHost,
-) -> (skills::Library, String) {
+    base: Option<&str>,
+    append: Option<&str>,
+) -> Result<(skills::Library, String), String> {
     let library = sources.library();
     for shadowed in &library.shadowed {
         host.notice(Notice::Duplicate(shadowed));
     }
-    let system = context::system_prompt(cwd, library.prompt_section().as_deref());
-    (library, system)
+    let read = |v: &str| context::prompt_text(v, cwd);
+    let system = context::system_prompt(
+        cwd,
+        library.prompt_section().as_deref(),
+        base.map(read).transpose()?.as_deref(),
+        append.map(read).transpose()?.as_deref(),
+    );
+    Ok((library, system))
 }
 
 /// What an interactive open still has to load after the prompt is drawn.
 struct Later {
+    base: Option<String>,
+    append: Option<String>,
     preview: bool,
     interactive: bool,
     client_mcp: Option<Value>,
@@ -682,7 +706,13 @@ impl Prepared {
     ) -> Result<Option<Opened>, String> {
         let cwd = &self.agent.cwd;
         if later.interactive {
-            (self.library, self.agent.system) = load_prompt(&self.sources, cwd, host);
+            (self.library, self.agent.system) = load_prompt(
+                &self.sources,
+                cwd,
+                host,
+                later.base.as_deref(),
+                later.append.as_deref(),
+            )?;
         }
         self.agent.hooks = self.sources.hooks(cwd)?;
         for skipped in &self.agent.hooks.skipped {
@@ -996,6 +1026,90 @@ mod tests {
         );
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(!mark.exists(), "no MCP server started");
+    }
+
+    fn system_of(home: &Path, cwd: &Path, options: &Options) -> Result<String, String> {
+        match prepare(home, cwd, options, &mut Script::default())? {
+            Opened::Ready(p) => Ok(p.agent.system),
+            _ => Err("no agent".into()),
+        }
+    }
+
+    #[test]
+    fn a_settings_prompt_file_is_read_beside_its_settings() {
+        let d = Dir::new("prompt-files");
+        let (home, work) = (d.0.join("home"), d.0.join("work"));
+        std::fs::create_dir_all(work.join(".git")).unwrap();
+        std::fs::create_dir_all(work.join("sub")).unwrap();
+        d.write(
+            "home/settings.json",
+            r#"{"appendSystemPrompt": "@extra.md"}"#,
+        );
+        d.write("home/extra.md", "From the user's settings.");
+        d.write("work/extra.md", "From the checkout.");
+        d.write("work/sub/extra.md", "From the folder.");
+        d.write("work/sub/role.md", "From the folder.");
+        d.write(
+            "work/.axio/settings.json",
+            r#"{"systemPrompt": "@role.md"}"#,
+        );
+        d.write("work/role.md", "From the project.");
+        let options = Options {
+            no_session: true,
+            profile: Some("minimal".into()),
+            ..Options::default()
+        };
+        let sub = work.join("sub");
+        // Untrusted: the project's setting is left out, and the user's
+        // relative file is read from the settings folder, not the checkout.
+        let untrusted = system_of(&home, &sub, &options).unwrap();
+        assert!(
+            untrusted.contains("From the user's settings."),
+            "{untrusted}"
+        );
+        assert!(!untrusted.contains("From the checkout."), "{untrusted}");
+        assert!(!untrusted.contains("From the folder."), "{untrusted}");
+        assert!(
+            untrusted.starts_with("You are a coding agent"),
+            "{untrusted}"
+        );
+        let ignored = Options {
+            no_project_config: true,
+            ..options.clone()
+        };
+        assert_eq!(system_of(&home, &sub, &ignored).unwrap(), untrusted);
+        // Trusted: the project's file is read from the project root.
+        let trusted = Options {
+            trust: true,
+            ..options.clone()
+        };
+        let system = system_of(&home, &sub, &trusted).unwrap();
+        assert!(system.starts_with("From the project."), "{system}");
+        assert!(system.contains("From the user's settings."), "{system}");
+        // A flag stays relative to the working directory.
+        let flag = Options {
+            system_prompt: Some("@role.md".into()),
+            ..options
+        };
+        let system = system_of(&home, &sub, &flag).unwrap();
+        assert!(system.starts_with("From the folder."), "{system}");
+    }
+
+    #[test]
+    fn a_listing_needs_no_prompt_file() {
+        let d = Dir::new("listing-prompt");
+        let (home, work) = (d.0.join("home"), d.0.join("work"));
+        std::fs::create_dir_all(work.join(".git")).unwrap();
+        d.write("home/settings.json", r#"{"systemPrompt": "@missing.md"}"#);
+        for inspect in [Inspect::Mcp, Inspect::Roles] {
+            let options = Options {
+                no_session: true,
+                append_system_prompt: Some("@gone.md".into()),
+                inspect: Some(inspect),
+                ..Options::default()
+            };
+            assert!(prepare(&home, &work, &options, &mut Script::default()).is_ok());
+        }
     }
 
     #[test]
