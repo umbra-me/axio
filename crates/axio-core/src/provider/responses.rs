@@ -1,5 +1,5 @@
-//! OpenAI's Responses API, used for ChatGPT sign-ins, which chat completions
-//! refuses. Reasoning comes back encrypted and is sent back unchanged, so a
+//! OpenAI's Responses API for ChatGPT sign-ins and configurable endpoints.
+//! Reasoning comes back encrypted and is sent back unchanged, so a
 //! model keeps its reasoning across tool calls without OpenAI storing it.
 
 use super::anthropic::parse_input;
@@ -10,8 +10,160 @@ use crate::message::{Block, Message};
 use crate::sse;
 use serde_json::Value;
 use std::io::BufRead;
+use std::net::IpAddr;
+use std::sync::Mutex;
+
+pub const PROVIDER: &str = "responses";
+
+pub(crate) const CONFIG_HINT: &str =
+    "set RESPONSES_BASE_URL and RESPONSES_API_KEY together, or unset both to use auth.json";
+pub(super) const BASE_HINT: &str = "set RESPONSES_BASE_URL or responses.baseUrl in auth.json to the Responses API base (without /responses)";
+pub(super) const KEY_HINT: &str =
+    "set RESPONSES_API_KEY or responses.apiKey in auth.json to a valid key for this endpoint";
+
+fn base(url: &str, allow_insecure: bool) -> Result<Option<String>, String> {
+    let invalid = |why| format!("{why}; {BASE_HINT}");
+    if url.is_empty() {
+        return Err(invalid("missing Responses API base URL"));
+    }
+    if url.contains('#') {
+        return Err(invalid("the base URL must not contain a fragment"));
+    }
+    if url.contains('?') {
+        return Err(invalid("the base URL must not contain a query"));
+    }
+    let uri: ureq::http::Uri = url.parse().map_err(|_| invalid("malformed base URL"))?;
+    let scheme = match uri.scheme_str() {
+        Some(scheme @ ("http" | "https")) => scheme,
+        _ => return Err(invalid("the base URL scheme must be HTTP or HTTPS")),
+    };
+    if uri.authority().is_some_and(|a| a.as_str().contains('@')) {
+        return Err(invalid("the base URL must not contain userinfo"));
+    }
+    let host = uri
+        .host()
+        .filter(|host| !host.is_empty())
+        .ok_or_else(|| invalid("missing host in the base URL"))?;
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if scheme == "https" || loopback {
+        return Ok(None);
+    }
+    if allow_insecure {
+        return Ok(Some(host.to_owned()));
+    }
+    Err(invalid(
+        "remote endpoints require HTTPS unless responses.allowInsecureHttp is true in auth.json for a saved endpoint",
+    ))
+}
+
+fn saved() -> Value {
+    crate::auth::path()
+        .and_then(|path| crate::auth::read(path).remove(PROVIDER))
+        .unwrap_or_default()
+}
+
+pub fn validate_login_url(url: &str) -> Result<(), String> {
+    base(url, saved()["allowInsecureHttp"].as_bool() == Some(true)).map(drop)
+}
+
+struct Endpoint {
+    base: String,
+    key: String,
+}
+
+impl Endpoint {
+    fn headers(&self) -> [(&'static str, String); 1] {
+        [("authorization", format!("Bearer {}", self.key))]
+    }
+
+    fn redact(&self, error: String) -> String {
+        if error != super::ABORTED && error.contains(&self.key) {
+            error.replace(&self.key, "[redacted]")
+        } else {
+            error
+        }
+    }
+}
+
+fn connection() -> Result<Endpoint, String> {
+    match (
+        std::env::var_os("RESPONSES_BASE_URL"),
+        std::env::var_os("RESPONSES_API_KEY"),
+    ) {
+        (None, None) => {
+            // A single read keeps the saved URL and key together during sign-in.
+            let config = saved();
+            endpoint(
+                config["baseUrl"].as_str().unwrap_or_default(),
+                config["apiKey"].as_str().unwrap_or_default(),
+                config["allowInsecureHttp"].as_bool() == Some(true),
+            )
+        }
+        (url, key) => {
+            let env_value = |value: Option<std::ffi::OsString>| {
+                value
+                    .and_then(|value| value.into_string().ok())
+                    .filter(|value| !value.is_empty())
+            };
+            let (Some(url), Some(key)) = (env_value(url), env_value(key)) else {
+                return Err(CONFIG_HINT.into());
+            };
+            endpoint(&url, &key, false)
+        }
+    }
+}
+
+fn endpoint(url: &str, key: &str, allow_insecure: bool) -> Result<Endpoint, String> {
+    let insecure_host = base(url, allow_insecure)?;
+    if key.is_empty() {
+        return Err(KEY_HINT.into());
+    }
+    if let Some(host) = insecure_host {
+        static WARNED_HOST: Mutex<String> = Mutex::new(String::new());
+        let mut warned = WARNED_HOST.lock().unwrap_or_else(|e| e.into_inner());
+        if *warned != host {
+            eprintln!("axio: warning: HTTP sends the Responses API key in cleartext to {host}");
+            *warned = host;
+        }
+    }
+    Ok(Endpoint {
+        base: url.trim_end_matches('/').into(),
+        key: key.into(),
+    })
+}
+
+pub(crate) fn configured() -> bool {
+    connection().is_ok()
+}
+
+pub(super) fn models() -> Result<Vec<String>, String> {
+    let endpoint = connection()?;
+    let list = super::get_json_within(
+        &format!("{}/models", endpoint.base),
+        &endpoint.headers(),
+        ErrorDetails::Responses,
+        super::LIST_WAIT,
+    )
+    .map_err(|error| endpoint.redact(error))?;
+    super::model_ids(&list)
+}
 
 pub fn complete(req: &Request, on: &mut dyn FnMut(Delta)) -> Result<Reply, String> {
+    if req.model.provider == PROVIDER {
+        let endpoint = connection()?;
+        let reader = post_stream(
+            &format!("{}/responses", endpoint.base),
+            &endpoint.headers(),
+            &wire_body(req),
+            ErrorDetails::Responses,
+        )
+        .map_err(|error| endpoint.redact(error))?;
+        return parse_stream(reader, req, on).map_err(|error| endpoint.redact(error));
+    }
     complete_at(
         crate::chatgpt::API,
         crate::chatgpt::bearer,
@@ -74,12 +226,7 @@ fn body(req: &Request) -> Value {
             }
         })
         .collect();
-    let mut reasoning = request_object! { "summary": "auto" };
-    if let Some(effort) = req.effort {
-        // `max` is axio's top level; the Responses API calls it `xhigh`.
-        reasoning["effort"] = Value::from(if effort == "max" { "xhigh" } else { effort });
-    }
-    request_object! {
+    let mut body = request_object! {
         "model": req.model.id.as_str(),
         "instructions": req.system,
         // Its place; `wire_body` writes the input there.
@@ -88,9 +235,16 @@ fn body(req: &Request) -> Value {
         "tool_choice": "auto",
         "stream": true,
         "store": false,
-        "include": ["reasoning.encrypted_content"],
-        "reasoning": reasoning,
+    };
+    if req.model.provider == crate::chatgpt::PROVIDER {
+        body["include"] = Value::from(["reasoning.encrypted_content"]);
+        body["reasoning"] = request_object! { "summary": "auto" };
     }
+    if let Some(effort) = req.effort {
+        // `max` is axio's top level; the Responses API calls it `xhigh`.
+        body["reasoning"]["effort"] = Value::from(if effort == "max" { "xhigh" } else { effort });
+    }
+    body
 }
 
 fn push_input(out: &mut Vec<Value>, m: &Message, provider: &str) {
@@ -137,6 +291,42 @@ fn push_input(out: &mut Vec<Value>, m: &Message, provider: &str) {
     }
 }
 
+struct ToolArguments {
+    id: Option<String>,
+    index: Option<u64>,
+    text: String,
+}
+
+fn tool_item(items: &[ToolArguments], id: Option<&str>, index: Option<u64>) -> Option<usize> {
+    items
+        .iter()
+        .position(|item| match (item.id.as_deref(), id, item.index, index) {
+            (Some(a), Some(b), _, _) => a == b,
+            (_, _, Some(a), Some(b)) => a == b,
+            (None, None, None, None) => true,
+            _ => false,
+        })
+}
+
+fn append_arguments(items: &mut Vec<ToolArguments>, ev: &Value, id: &Value, delta: &str) {
+    let id = id.as_str();
+    let index = ev["output_index"].as_u64();
+    if let Some(at) = tool_item(items, id, index) {
+        let item = &mut items[at];
+        if item.id.is_none() {
+            item.id = id.map(String::from);
+        }
+        item.index = item.index.or(index);
+        item.text.push_str(delta);
+    } else {
+        items.push(ToolArguments {
+            id: id.map(String::from),
+            index,
+            text: delta.into(),
+        });
+    }
+}
+
 fn parse_stream<R: BufRead>(
     reader: R,
     req: &Request,
@@ -145,6 +335,7 @@ fn parse_stream<R: BufRead>(
     let mut content = Vec::new();
     let mut stop = None;
     let mut usage = Usage::default();
+    let mut arguments = Vec::new();
     // A summary comes in parts, each from its own heading; without a break
     // between them they read as one run-on line.
     let mut thought = false;
@@ -162,11 +353,20 @@ fn parse_stream<R: BufRead>(
                 on(Delta::ThinkingText(text))
             }
             "response.function_call_arguments.delta" => {
-                on(Delta::ToolInput(ev["delta"].as_str().unwrap_or("")))
+                let delta = ev["delta"].as_str().unwrap_or("");
+                if !delta.is_empty() {
+                    append_arguments(&mut arguments, &ev, &ev["item_id"], delta);
+                }
+                on(Delta::ToolInput(delta));
             }
             "response.output_item.added" => match item["type"].as_str() {
                 Some("reasoning") => on(Delta::Thinking),
-                Some("function_call") => on(Delta::ToolCall(item["name"].as_str().unwrap_or(""))),
+                Some("function_call") => {
+                    if item["id"].is_string() || ev["output_index"].is_u64() {
+                        append_arguments(&mut arguments, &ev, &item["id"], "");
+                    }
+                    on(Delta::ToolCall(item["name"].as_str().unwrap_or("")));
+                }
                 _ => {}
             },
             // Finished items, in order, are the reply.
@@ -182,11 +382,21 @@ fn parse_stream<R: BufRead>(
                         content.push(Block::Text { text });
                     }
                 }
-                Some("function_call") => content.push(Block::ToolCall {
-                    id: item["call_id"].as_str().unwrap_or("").to_string(),
-                    name: item["name"].as_str().unwrap_or("").to_string(),
-                    input: parse_input(item["arguments"].as_str().unwrap_or("")),
-                }),
+                Some("function_call") => {
+                    let deltas =
+                        tool_item(&arguments, item["id"].as_str(), ev["output_index"].as_u64())
+                            .map(|at| arguments.swap_remove(at).text);
+                    let input = match &item["arguments"] {
+                        input @ (Value::Object(_) | Value::Array(_)) => input.clone(),
+                        Value::String(input) if !input.is_empty() => parse_input(input),
+                        _ => parse_input(deltas.as_deref().unwrap_or("")),
+                    };
+                    content.push(Block::ToolCall {
+                        id: item["call_id"].as_str().unwrap_or("").to_string(),
+                        name: item["name"].as_str().unwrap_or("").to_string(),
+                        input,
+                    });
+                }
                 Some("reasoning") if item["encrypted_content"].is_string() => {
                     content.push(Block::Opaque {
                         provider: req.model.provider.clone(),
@@ -323,6 +533,106 @@ mod tests {
                 "{held} bytes held while reading the reply (refused first: {refused})"
             );
         }
+    }
+
+    #[test]
+    fn validates_https_loopback_and_explicit_plaintext_opt_in() {
+        for url in [
+            "https://192.0.2.1/v1",
+            "http://127.23.45.67/v1",
+            "http://[::1]:80/v1",
+            "http://LOCALHOST:80/v1",
+        ] {
+            assert_eq!(base(url, false), Ok(None));
+        }
+        for url in [
+            "http://192.0.2.1/v1",
+            "http://localhost.example/v1",
+            "http://[::ffff:127.0.0.1]/v1",
+        ] {
+            assert!(base(url, false).unwrap_err().contains("allowInsecureHttp"));
+        }
+        assert_eq!(
+            base("http://192.0.2.1:80/v1", true),
+            Ok(Some("192.0.2.1".into()))
+        );
+    }
+
+    #[test]
+    fn custom_effort_sends_no_chatgpt_only_fields() {
+        for (provider, reasoning) in [
+            ("responses", json!({"effort":"xhigh"})),
+            ("chatgpt", json!({"effort":"xhigh", "summary":"auto"})),
+        ] {
+            super::super::with_model(&format!("{provider}/test"), |req| {
+                let req = Request {
+                    effort: Some("max"),
+                    ..*req
+                };
+                let request: Value = serde_json::from_slice(&wire_body(&req)).unwrap();
+                assert_eq!(request["reasoning"], reasoning);
+                assert_eq!(request.get("include").is_some(), provider == "chatgpt");
+            });
+        }
+    }
+
+    #[test]
+    fn url_validation_explains_each_rejection() {
+        for (url, rule) in [
+            ("", "missing"),
+            ("ftp://localhost/v1", "scheme"),
+            ("https://user@localhost/v1", "userinfo"),
+            ("https://localhost/v1?q=x", "query"),
+            ("https://localhost/v1#part", "fragment"),
+        ] {
+            let error = base(url, false).unwrap_err();
+            assert!(error.contains(rule), "expected the {rule} rule in {error}");
+            assert!(error.contains("RESPONSES_BASE_URL"));
+        }
+    }
+
+    #[test]
+    fn reads_structured_arguments_and_keeps_interleaved_deltas_with_their_item() {
+        let stream = r#"data: {"type":"response.output_item.done","item":{"type":"function_call","call_id":"object","name":"Read","arguments":{"file_path":"note"}}}
+
+data: {"type":"response.output_item.done","item":{"type":"function_call","call_id":"array","name":"Read","arguments":["note"]}}
+
+data: {"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","id":"fc_a","name":"Read"}}
+
+data: {"type":"response.function_call_arguments.delta","output_index":2,"delta":"{\"file_"}
+
+data: {"type":"response.function_call_arguments.delta","item_id":"fc_b","delta":"{\"other\":true}"}
+
+data: {"type":"response.function_call_arguments.delta","item_id":"fc_a","delta":"path\":\"a\"}"}
+
+data: {"type":"response.output_item.done","item":{"type":"function_call","id":"fc_a","call_id":"a","name":"Read","arguments":""}}
+
+data: {"type":"response.output_item.done","item":{"type":"function_call","id":"fc_b","call_id":"b","name":"Read","arguments":""}}
+
+data: {"type":"response.completed"}
+
+"#;
+        let reply = super::super::with_model("responses/test", |req| {
+            parse_stream(stream.as_bytes(), req, &mut |_| {})
+        })
+        .unwrap();
+        let inputs: Vec<_> = reply
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                Block::ToolCall { input, .. } => Some(input.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            inputs,
+            [
+                json!({"file_path":"note"}),
+                json!(["note"]),
+                json!({"file_path":"a"}),
+                json!({"other":true})
+            ]
+        );
     }
 
     #[test]
