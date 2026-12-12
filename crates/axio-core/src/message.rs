@@ -83,25 +83,49 @@ impl Message {
     /// provider ran inside the reply (a web search) is two paragraphs; the
     /// pieces a cited answer arrives in are one.
     pub fn text(&self) -> String {
-        let content = match self {
+        self.said().to_string()
+    }
+
+    /// [`Message::text`] without building it, for writing straight into a
+    /// request.
+    pub(crate) fn said(&self) -> Said<'_> {
+        Said(match self {
             Message::User { content } | Message::Assistant { content } => content,
-        };
-        let mut out = String::new();
+        })
+    }
+}
+
+/// A message's text as `Display`; see [`Message::text`].
+pub(crate) struct Said<'a>(&'a [Block]);
+
+impl Said<'_> {
+    pub(crate) fn is_empty(&self) -> bool {
+        !self
+            .0
+            .iter()
+            .any(|b| matches!(b, Block::Text { text } if !text.is_empty()))
+    }
+}
+
+impl std::fmt::Display for Said<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut written = false;
         let mut called = false;
-        for b in content {
+        for b in self.0 {
             match b {
                 Block::Text { text } if !text.is_empty() => {
-                    if called && !out.is_empty() {
-                        out.push_str("\n\n");
+                    if called && written {
+                        f.write_str("\n\n")?;
                     }
                     called = false;
-                    out.push_str(text);
+                    written = true;
+                    f.write_str(text)?;
                 }
                 Block::Opaque { value, .. } if value["type"] == "server_tool_use" => called = true,
                 _ => {}
             }
         }
-        out
+        Ok(())
     }
 }
 
