@@ -39,7 +39,9 @@ pub fn main(args: &[String], home: &Path) -> Result<(), String> {
                     .flatten()
                     .map(|(k, val)| {
                         let s = val.as_str().unwrap_or("");
-                        if k == "baseUrl" {
+                        if val["type"] == "command" {
+                            format!("{k} from a command")
+                        } else if k == "baseUrl" {
                             format!("{k} {s}")
                         } else {
                             format!("{k} {}", mask(s))

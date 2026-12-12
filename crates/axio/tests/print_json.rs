@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
 
 const SAYS_HI: &str = concat!(
     "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
@@ -20,18 +21,23 @@ const RUNS_ECHO: &str = concat!(
 
 /// Answers one request after another with `replies`, each a whole HTTP
 /// response body with its status line's code.
-fn serve(listener: TcpListener, replies: Vec<(u16, &'static str)>) {
+/// Returns each request's head as it arrives.
+fn serve(listener: TcpListener, replies: Vec<(u16, &'static str)>) -> Arc<Mutex<Vec<String>>> {
+    let heads = Arc::new(Mutex::new(Vec::new()));
+    let seen = heads.clone();
     std::thread::spawn(move || {
         for (status, body) in replies {
             let (stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut length = 0;
+            let mut head = String::new();
             loop {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
                 if line == "\r\n" {
                     break;
                 }
+                head.push_str(&line.to_lowercase());
                 if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
                     length = v.trim().parse().unwrap();
                 }
@@ -50,8 +56,10 @@ fn serve(listener: TcpListener, replies: Vec<(u16, &'static str)>) {
                 body.len()
             )
             .unwrap();
+            seen.lock().unwrap().push(head);
         }
     });
+    heads
 }
 
 /// A home whose only provider is the local server, and the folder to run in.
@@ -72,25 +80,27 @@ fn axio(home: &PathBuf, args: &[&str]) -> Output {
 }
 
 fn command(home: &PathBuf) -> Command {
+    let mut cmd = with_project(home);
+    cmd.arg("--no-project-config");
+    cmd
+}
+
+/// [`command`] that also loads a trusted project's files.
+fn with_project(home: &PathBuf) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_axio"));
-    cmd.args([
-        "--no-session",
-        "--no-project-config",
-        "--profile",
-        "minimal",
-    ])
-    .args(["-m", "filed/m"])
-    .current_dir(home.join("work"))
-    .env("AXIO_HOME", home)
-    .env("NO_COLOR", "1")
-    .env_remove("FILED_API_KEY")
-    .env_remove("FILED_BASE_URL")
-    .env_remove("AXIO_MODEL")
-    .env_remove("AXIO_PROFILE")
-    .env_remove("AXIO_PERMISSION_MODE")
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    cmd.args(["--no-session", "--profile", "minimal"])
+        .args(["-m", "filed/m"])
+        .current_dir(home.join("work"))
+        .env("AXIO_HOME", home)
+        .env("NO_COLOR", "1")
+        .env_remove("FILED_API_KEY")
+        .env_remove("FILED_BASE_URL")
+        .env_remove("AXIO_MODEL")
+        .env_remove("AXIO_PROFILE")
+        .env_remove("AXIO_PERMISSION_MODE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     cmd
 }
 
@@ -329,4 +339,174 @@ fn text_failure_preserves_the_partial_stdout_line() {
         String::from_utf8_lossy(&out.stderr).contains("fixture error"),
         "{out:?}"
     );
+}
+
+/// A home whose `filed` key is what `script` prints, run by Bash.
+fn home_with_command(name: &str, port: u16, script: &str) -> PathBuf {
+    let home = home(name, port);
+    let bash = axio_core::sandbox::bash_program();
+    let auth = serde_json::json!({"filed": {
+        "baseUrl": format!("http://127.0.0.1:{port}/v1"),
+        "apiKey": {"type": "command", "command": [bash, "-c", script]}}});
+    std::fs::write(home.join("auth.json"), auth.to_string()).unwrap();
+    home
+}
+
+/// Counts its runs in `n` beside auth.json, and prints `key-<run>`.
+const COUNTED_KEY: &str =
+    r#"n=$(cat n 2>/dev/null || echo 0); n=$((n+1)); echo $n > n; printf "key-$n\n""#;
+
+/// Every file under `dir` but auth.json and the counter, as text.
+fn written(dir: &std::path::Path) -> String {
+    let mut all = String::new();
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            all += &written(&p);
+        } else if !matches!(
+            p.file_name().and_then(|n| n.to_str()),
+            Some("auth.json" | "n")
+        ) {
+            all += &String::from_utf8_lossy(&std::fs::read(&p).unwrap_or_default());
+        }
+    }
+    all
+}
+
+#[test]
+fn a_key_from_a_command_is_run_again_once_after_a_401() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let home = home_with_command(
+        "cmd-401",
+        listener.local_addr().unwrap().port(),
+        COUNTED_KEY,
+    );
+    let heads = serve(
+        listener,
+        vec![(401, r#"{"error":{"message":"bad key"}}"#), (200, SAYS_HI)],
+    );
+    let out = axio(&home, &["say hi"]);
+    let heads = heads.lock().unwrap().clone();
+    let n = std::fs::read_to_string(home.join("n")).unwrap_or_default();
+    let logs = written(&home);
+    std::fs::remove_dir_all(&home).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "hi\n", "{out:?}");
+    assert_eq!(heads.len(), 2, "{heads:?}");
+    assert!(
+        heads[0].contains("authorization: bearer key-1\r\n"),
+        "{heads:?}"
+    );
+    assert!(
+        heads[1].contains("authorization: bearer key-2\r\n"),
+        "{heads:?}"
+    );
+    assert_eq!(n.trim(), "2");
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("key-"),
+        "{out:?}"
+    );
+    assert!(!logs.contains("key-1") && !logs.contains("key-2"), "{logs}");
+}
+
+#[test]
+fn a_key_from_a_command_refused_twice_fails_without_showing_it() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let home = home_with_command(
+        "cmd-401s",
+        listener.local_addr().unwrap().port(),
+        COUNTED_KEY,
+    );
+    let bad = r#"{"error":{"message":"bad key"}}"#;
+    let heads = serve(listener, vec![(401, bad), (401, bad)]);
+    let out = axio(&home, &["--output-format", "json", "say hi"]);
+    let n = std::fs::read_to_string(home.join("n")).unwrap_or_default();
+    let logs = written(&home);
+    std::fs::remove_dir_all(&home).unwrap();
+    assert!(!out.status.success());
+    assert_eq!(heads.lock().unwrap().len(), 2, "re-run once, then fail");
+    assert_eq!(n.trim(), "2");
+    let printed = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        printed.contains("401") && !printed.contains("key-"),
+        "{printed}"
+    );
+    assert!(!logs.contains("key-1") && !logs.contains("key-2"), "{logs}");
+}
+
+#[test]
+fn a_failing_key_command_is_a_clear_error_without_its_output() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let script = "printf leaked-0123456789; echo 'op: not signed in leaked-0123456789' >&2; exit 4";
+    let home = home_with_command("cmd-fail", listener.local_addr().unwrap().port(), script);
+    let heads = serve(listener, vec![]);
+    let out = axio(&home, &["say hi"]);
+    let logs = written(&home);
+    std::fs::remove_dir_all(&home).unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("apiKey") && stderr.contains("not signed in"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("leaked") && !logs.contains("leaked"),
+        "{stderr}"
+    );
+    assert!(heads.lock().unwrap().is_empty(), "nothing was sent");
+}
+
+#[test]
+fn a_project_cannot_supply_a_credential_command() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let home = home("cmd-project", listener.local_addr().unwrap().port());
+    let work = home.join("work");
+    let marker = home.join("ran");
+    let bash = axio_core::sandbox::bash_program();
+    let entry = serde_json::json!({"filed": {"apiKey": {"type": "command",
+        "command": [bash, "-c", format!("touch '{}'; printf project-key", marker.display())]}}});
+    std::fs::create_dir_all(work.join(".axio/agent")).unwrap();
+    let settings = serde_json::json!({"auth": entry, "providers": entry, "filed": entry["filed"]});
+    for file in [
+        ".axio/settings.json",
+        ".axio/auth.json",
+        ".axio/agent/auth.json",
+        ".mcp.json",
+    ] {
+        std::fs::write(work.join(file), settings.to_string()).unwrap();
+    }
+    let heads = serve(listener, vec![(200, SAYS_HI)]);
+    let out = with_project(&home)
+        .current_dir(&work)
+        .args(["--trust", "-p", "say hi"])
+        .output()
+        .unwrap();
+    let heads = heads.lock().unwrap().clone();
+    let ran = marker.exists();
+    std::fs::remove_dir_all(&home).unwrap();
+    assert!(!ran, "a project's file never runs a credential command");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "hi\n", "{out:?}");
+    assert!(
+        heads[0].contains("authorization: bearer k\r\n"),
+        "the user's own key: {heads:?}"
+    );
+}
+
+#[test]
+fn auth_list_says_a_key_comes_from_a_command_without_running_it() {
+    let home = home_with_command("cmd-list", 9, "touch ran; printf k");
+    let out = Command::new(env!("CARGO_BIN_EXE_axio"))
+        .args(["auth", "list"])
+        .env("AXIO_HOME", &home)
+        .output()
+        .unwrap();
+    let ran = home.join("ran").exists();
+    std::fs::remove_dir_all(&home).unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("apiKey from a command"), "{stdout}");
+    assert!(!stdout.contains("printf"), "{stdout}");
+    assert!(!ran);
 }

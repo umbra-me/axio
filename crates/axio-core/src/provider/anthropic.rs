@@ -8,12 +8,12 @@ const PROVIDER: &str = "anthropic";
 
 /// The API base, without a trailing slash, and the headers every request needs.
 fn connection() -> Result<super::Connection, String> {
-    let base = crate::auth::get("ANTHROPIC_BASE_URL", PROVIDER, "baseUrl")
+    let base = crate::auth::get("ANTHROPIC_BASE_URL", PROVIDER, "baseUrl")?
         .unwrap_or_else(|| "https://api.anthropic.com".into());
     let mut headers = vec![("anthropic-version", "2023-06-01".to_string())];
-    if let Some(key) = crate::auth::get("ANTHROPIC_API_KEY", PROVIDER, "apiKey") {
+    if let Some(key) = crate::auth::get("ANTHROPIC_API_KEY", PROVIDER, "apiKey")? {
         headers.push(("x-api-key", key));
-    } else if let Some(token) = crate::auth::get("ANTHROPIC_AUTH_TOKEN", PROVIDER, "authToken") {
+    } else if let Some(token) = crate::auth::get("ANTHROPIC_AUTH_TOKEN", PROVIDER, "authToken")? {
         headers.push(("authorization", format!("Bearer {token}")));
     } else {
         return Err("set ANTHROPIC_API_KEY, or run /login".into());

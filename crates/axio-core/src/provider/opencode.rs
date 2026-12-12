@@ -29,7 +29,7 @@ fn conversation() -> String {
 /// the headers every request to it carries.
 fn connection() -> Result<Connection, String> {
     let mut headers = Vec::new();
-    if let Some(key) = crate::auth::api_key(PROVIDER) {
+    if let Some(key) = crate::auth::api_key(PROVIDER)? {
         headers.push(("authorization", format!("Bearer {key}")));
     }
     headers.push((

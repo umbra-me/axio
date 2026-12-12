@@ -4,10 +4,9 @@
 
 use crate::tool_status::HOOK_BLOCKED;
 use serde_json::{Map, Value, json};
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -234,69 +233,23 @@ fn run_one(hook: &Hook, stdin: &str, project: &Path) -> Reply {
         .arg(&hook.command)
         .current_dir(project)
         .env("AXIO_PROJECT_DIR", project)
-        .env("CLAUDE_PROJECT_DIR", project)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .env("CLAUDE_PROJECT_DIR", project);
     if let Some(r) = &hook.root {
         cmd.env("AXIO_PLUGIN_ROOT", r).env("CLAUDE_PLUGIN_ROOT", r);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => return Reply::failed(&format!("could not start `{}`: {e}", hook.command)),
-    };
-    // Write and read on threads so a hook that ignores stdin or floods
-    // stdout cannot block the other pipe.
-    let mut input = child.stdin.take().unwrap();
-    let data = stdin.to_string();
-    let writer = std::thread::spawn(move || {
-        let _ = input.write_all(data.as_bytes());
-    });
-    let read = |mut pipe: Box<dyn Read + Send>| {
-        std::thread::spawn(move || {
-            let mut s = String::new();
-            let _ = pipe.read_to_string(&mut s);
-            s
-        })
-    };
-    let out = read(Box::new(child.stdout.take().unwrap()));
-    let err = read(Box::new(child.stderr.take().unwrap()));
-    let started = Instant::now();
-    let code = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status.code(),
-            Ok(None) if started.elapsed() < hook.timeout => {
-                std::thread::sleep(Duration::from_millis(5))
-            }
-            _ => {
-                #[cfg(unix)]
-                let _ = Command::new("kill")
-                    .args(["-KILL", "--", &format!("-{}", child.id())])
-                    .stderr(Stdio::null())
-                    .status();
-                #[cfg(windows)]
-                crate::process::kill_tree(child.id());
-                let _ = child.kill();
-                let _ = child.wait();
-                return Reply::failed(&format!(
-                    "`{}` timed out after {}s",
-                    hook.command,
-                    hook.timeout.as_secs()
-                ));
-            }
-        }
-    };
-    let _ = writer.join();
-    Reply {
-        code,
-        stdout: out.join().unwrap_or_default(),
-        stderr: err.join().unwrap_or_default(),
-        error: None,
+    match crate::process::output(cmd, stdin, hook.timeout) {
+        Ok(Some((code, stdout, stderr))) => Reply {
+            code,
+            stdout,
+            stderr,
+            error: None,
+        },
+        Ok(None) => Reply::failed(&format!(
+            "`{}` timed out after {}s",
+            hook.command,
+            hook.timeout.as_secs()
+        )),
+        Err(e) => Reply::failed(&format!("could not start `{}`: {e}", hook.command)),
     }
 }
 
@@ -568,7 +521,7 @@ mod tests {
         );
         let mut slow = hooks("Stop", "", "sleep 5");
         slow.hooks[0].timeout = Duration::from_millis(200);
-        let started = Instant::now();
+        let started = std::time::Instant::now();
         assert!(slow.run(Event::Stop, None, Map::new()).messages[0].contains("timed out"));
         assert!(started.elapsed() < Duration::from_secs(2));
     }

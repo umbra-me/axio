@@ -7,11 +7,18 @@
 //!  "local": {"baseUrl": "http://localhost:11434/v1"},
 //!  "mcp": {"https://server/mcp": {"access_token": "…"}}}
 //! ```
+//!
+//! A key or token can instead be what a program prints:
+//! `{"apiKey": {"type": "command", "command": ["op", "read", "op://…"]}}`.
+//! The program runs without a shell, in this file's folder, at most once per
+//! process ([`forget_command`] runs it again). Only this file, in the user's
+//! own axio folder, can name one: no project file is read for credentials.
 
 use serde_json::{Map, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
 static PATH: OnceLock<PathBuf> = OnceLock::new();
 
@@ -219,21 +226,122 @@ pub fn set_section(path: &Path, key: &str, value: Map<String, Value>) -> Result<
 }
 
 /// The environment variable if set, else `provider.field` from the file.
-pub fn get(env: &str, provider: &str, field: &str) -> Option<String> {
+pub fn get(env: &str, provider: &str, field: &str) -> Result<Option<String>, String> {
     get_from(path().map(PathBuf::as_path), env, provider, field)
 }
 
-fn get_from(path: Option<&Path>, env: &str, provider: &str, field: &str) -> Option<String> {
-    std::env::var(env)
-        .ok()
-        .filter(|v| !v.is_empty())
-        .or_else(|| {
-            let all = read(path?);
-            all.get(provider)?[field]
-                .as_str()
-                .filter(|v| !v.is_empty())
-                .map(String::from)
+fn get_from(
+    path: Option<&Path>,
+    env: &str,
+    provider: &str,
+    field: &str,
+) -> Result<Option<String>, String> {
+    match crate::provider::env(env) {
+        Some(v) => Ok(Some(v)),
+        None => path
+            .and_then(|p| saved_value(p, provider, field))
+            .transpose(),
+    }
+}
+
+/// How long a credential command may take.
+const COMMAND_WAIT: Duration = Duration::from_secs(10);
+
+/// What credential commands printed: provider, field, value.
+static FROM_COMMANDS: Mutex<Vec<(String, String, String)>> = Mutex::new(Vec::new());
+
+/// `provider.field` in the file at `path`: the value saved there, or what
+/// its command prints, kept for the rest of the process.
+fn saved_value(path: &Path, provider: &str, field: &str) -> Option<Result<String, String>> {
+    let v = read(path).get(provider)?.get(field)?.clone();
+    if let Some(s) = v.as_str() {
+        return (!s.is_empty()).then(|| Ok(s.to_string()));
+    }
+    if v["type"] != "command" {
+        return None;
+    }
+    // Held while the command runs, so two threads never run it at once.
+    let mut kept = FROM_COMMANDS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((.., value)) = kept.iter().find(|(p, f, _)| p == provider && f == field) {
+        return Some(Ok(value.clone()));
+    }
+    let dir = path.parent().unwrap_or(Path::new("."));
+    Some(match run_command(&v["command"], dir, COMMAND_WAIT) {
+        Ok(value) => {
+            kept.push((provider.into(), field.into(), value.clone()));
+            Ok(value)
+        }
+        Err(e) => Err(format!(
+            "the {field} command for {provider} in {}: {e}",
+            path.display()
+        )),
+    })
+}
+
+/// Drops the keys `provider`'s commands printed, so the next request runs
+/// them again; `false` when none of its keys came from a command.
+pub fn forget_command(provider: &str) -> bool {
+    let mut kept = FROM_COMMANDS.lock().unwrap_or_else(PoisonError::into_inner);
+    let before = kept.len();
+    kept.retain(|(p, ..)| p != provider);
+    kept.len() < before
+}
+
+/// Runs `command`, a program and its arguments, and returns its stdout less
+/// one trailing newline. Neither the value nor stdout ever goes into an
+/// error; stderr's first line does, short and with likely secrets left out.
+fn run_command(command: &Value, dir: &Path, wait: Duration) -> Result<String, String> {
+    let list = command
+        .as_array()
+        .filter(|a| a.iter().all(Value::is_string));
+    let argv: Vec<&str> = list
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let [program, args @ ..] = argv.as_slice() else {
+        return Err(
+            "\"command\" must be a list of strings: the program, then its arguments".into(),
+        );
+    };
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args).current_dir(dir);
+    let (code, out, err) = crate::process::output(cmd, "", wait)
+        .map_err(|e| format!("could not start {program}: {e}"))?
+        .ok_or_else(|| format!("{program} did not finish within {wait:?}"))?;
+    if code != Some(0) {
+        let code = code.map_or("a signal".into(), |c| format!("code {c}"));
+        return Err(format!("{program} exited with {code}{}", brief(&err, &out)));
+    }
+    let value = out.strip_suffix('\n').unwrap_or(&out);
+    let value = value.strip_suffix('\r').unwrap_or(value);
+    if value.is_empty() {
+        return Err(format!("{program} printed nothing"));
+    }
+    Ok(value.to_string())
+}
+
+/// The first line of a failed command's stderr, at most 160 characters,
+/// with words it also printed on stdout and long unbroken words (keys,
+/// tokens) left out.
+fn brief(err: &str, out: &str) -> String {
+    let line = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let words: Vec<&str> = line
+        .split_whitespace()
+        .map(|w| {
+            if w.len() >= 16 || out.split_whitespace().any(|o| o == w) {
+                "[redacted]"
+            } else {
+                w
+            }
         })
+        .collect();
+    let text: String = words.join(" ").chars().take(160).collect();
+    if text.is_empty() {
+        text
+    } else {
+        format!(": {text}")
+    }
 }
 
 /// Saves `provider.field`, keeping the provider's other fields.
@@ -245,16 +353,10 @@ pub fn save(path: &Path, provider: &str, field: &str, value: &str) -> Result<(),
 
 /// `provider`'s API key: each of its environment names in order
 /// ([`key_names`]), then the key `/login` saved for it.
-pub fn api_key(provider: &str) -> Option<String> {
+pub fn api_key(provider: &str) -> Result<Option<String>, String> {
     api_key_under(
-        |env| std::env::var(env).ok().filter(|v| !v.is_empty()),
-        || {
-            let all = read(path()?);
-            all.get(provider)?["apiKey"]
-                .as_str()
-                .filter(|v| !v.is_empty())
-                .map(String::from)
-        },
+        crate::provider::env,
+        || saved_value(path()?, provider, "apiKey"),
         provider,
     )
 }
@@ -263,13 +365,24 @@ pub fn api_key(provider: &str) -> Option<String> {
 /// through `saved`, which is asked only when no environment name is set.
 pub(crate) fn api_key_under(
     env: impl Fn(&str) -> Option<String>,
-    saved: impl FnOnce() -> Option<String>,
+    saved: impl FnOnce() -> Option<Result<String, String>>,
     provider: &str,
-) -> Option<String> {
-    key_names(provider)
-        .into_iter()
-        .find_map(|name| env(&name))
-        .or_else(saved)
+) -> Result<Option<String>, String> {
+    match key_names(provider).into_iter().find_map(|name| env(&name)) {
+        Some(key) => Ok(Some(key)),
+        None => saved().transpose(),
+    }
+}
+
+/// Whether `provider.field` is set in one of `env` or the file, without
+/// running its command.
+fn has(path: Option<&Path>, env: &[String], provider: &str, field: &str) -> bool {
+    env.iter().any(|n| crate::provider::env(n).is_some())
+        || path.is_some_and(|p| {
+            let all = Value::Object(read(p));
+            let v = &all[provider][field];
+            v.as_str().is_some_and(|s| !s.is_empty()) || v["type"] == "command"
+        })
 }
 
 /// The environment names `provider`'s API key may have: axio's own
@@ -304,17 +417,20 @@ pub fn saved(path: &Path) -> Vec<String> {
 /// Whether `provider` lacks the key it needs. Other chat completions
 /// endpoints treat their key as optional.
 pub fn missing_key(provider: &str) -> bool {
+    let path = path().map(PathBuf::as_path);
     match provider {
         "anthropic" => {
-            get("ANTHROPIC_API_KEY", provider, "apiKey").is_none()
-                && get("ANTHROPIC_AUTH_TOKEN", provider, "authToken").is_none()
+            let set = |env: &str, field| has(path, &[env.into()], provider, field);
+            !set("ANTHROPIC_API_KEY", "apiKey") && !set("ANTHROPIC_AUTH_TOKEN", "authToken")
         }
         "chatgpt" => !crate::chatgpt::signed_in(),
         "openai"
         | "openrouter"
         | crate::provider::OLLAMA_CLOUD
         | crate::provider::responses::PROVIDER
-        | crate::provider::opencode::PROVIDER => api_key(provider).is_none(),
+        | crate::provider::opencode::PROVIDER => {
+            !has(path, &key_names(provider), provider, "apiKey")
+        }
         _ => false,
     }
 }
@@ -413,14 +529,16 @@ mod tests {
             let names = names.to_vec();
             move |env: &str| names.contains(&env).then(|| format!("from {env}"))
         };
-        let saved = || Some("saved".to_string());
+        let saved = || Some(Ok("saved".to_string()));
         assert_eq!(
             // A local Ollama's key never signs axio in to Ollama Cloud.
             api_key_under(set(&["OLLAMA_API_KEY"]), || None, "ollama-cloud"),
-            None
+            Ok(None)
         );
         assert_eq!(
-            api_key_under(set(&["OPENCODE_API_KEY"]), saved, "opencode-go").as_deref(),
+            api_key_under(set(&["OPENCODE_API_KEY"]), saved, "opencode-go")
+                .unwrap()
+                .as_deref(),
             Some("from OPENCODE_API_KEY"),
             "every environment name comes before the saved key"
         );
@@ -431,16 +549,19 @@ mod tests {
                 saved,
                 "opencode-go"
             )
+            .unwrap()
             .as_deref(),
             Some("from OPENCODE_GO_API_KEY")
         );
         assert_eq!(
-            api_key_under(set(&[]), saved, "opencode-go").as_deref(),
+            api_key_under(set(&[]), saved, "opencode-go")
+                .unwrap()
+                .as_deref(),
             Some("saved")
         );
         assert_eq!(
             api_key_under(set(&["OPENCODE_API_KEY"]), || None, "ollama-cloud"),
-            None,
+            Ok(None),
             "one service's key never serves another"
         );
     }
@@ -472,7 +593,9 @@ mod tests {
         save(&path, "local", "apiKey", "k1").unwrap();
         set_section(&path, "mcp", Map::new()).unwrap();
         assert_eq!(
-            get_from(Some(&path), "AXIO_TEST_UNSET", "local", "baseUrl").as_deref(),
+            get_from(Some(&path), "AXIO_TEST_UNSET", "local", "baseUrl")
+                .unwrap()
+                .as_deref(),
             Some("http://127.0.0.1:1234/v1")
         );
         assert_eq!(saved(&path), vec!["local".to_string()]);
@@ -555,11 +678,11 @@ mod tests {
             "other sections survive"
         );
         assert_eq!(section(&path, "mcp")["https://x/mcp"]["access_token"], "t");
-        let from_file = get_from(Some(&path), "AXIO_TEST_UNSET_KEY", "openai", "apiKey");
+        let from_file = get_from(Some(&path), "AXIO_TEST_UNSET_KEY", "openai", "apiKey").unwrap();
         assert_eq!(from_file.as_deref(), Some("sk-1234567890"));
         // SAFETY: test-only variable that no other test reads.
         unsafe { std::env::set_var("AXIO_TEST_SET_KEY", "from-env") };
-        let from_env = get_from(Some(&path), "AXIO_TEST_SET_KEY", "openai", "apiKey");
+        let from_env = get_from(Some(&path), "AXIO_TEST_SET_KEY", "openai", "apiKey").unwrap();
         assert_eq!(
             from_env.as_deref(),
             Some("from-env"),
@@ -567,8 +690,106 @@ mod tests {
         );
         assert_eq!(
             get_from(Some(&path), "AXIO_TEST_UNSET_KEY", "anthropic", "apiKey"),
-            None
+            Ok(None)
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A stub credential command: Bash running `script`, as the hooks run.
+    fn stub(script: &str) -> Value {
+        serde_json::json!([crate::sandbox::bash_program(), "-c", script])
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("axio-cmd-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    #[test]
+    fn a_command_prints_the_key_less_one_trailing_newline() {
+        let dir = scratch("ok");
+        let run = |s: &str| run_command(&stub(s), &dir, WAIT);
+        assert_eq!(run("printf 's3cret\\n'").as_deref(), Ok("s3cret"));
+        assert_eq!(run("printf 's3cret\\r\\n'").as_deref(), Ok("s3cret"));
+        assert_eq!(run("printf 'k\\n\\n'").as_deref(), Ok("k\n"), "only one");
+        assert_eq!(run("printf k").as_deref(), Ok("k"));
+        // It runs in the store's own folder, never the project's.
+        assert_eq!(run("echo k > here; printf k").as_deref(), Ok("k"));
+        assert!(dir.join("here").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_command_that_fails_says_so_without_the_secret() {
+        let dir = scratch("fail");
+        let run = |s: &str| run_command(&stub(s), &dir, WAIT).unwrap_err();
+        let err =
+            run("printf sk-live-0123456789abcdef; echo bad sk-live-0123456789abcdef >&2; exit 3");
+        assert!(err.contains("3") && err.contains("bad"), "{err}");
+        assert!(!err.contains("sk-live"), "{err}");
+        let err = run("printf hunter2; echo 'no hunter2 here' >&2; exit 1");
+        assert!(err.contains("no") && !err.contains("hunter2"), "{err}");
+        let err = run(&format!("echo {} >&2; exit 1", "word ".repeat(200)));
+        assert!(err.len() < 300, "stderr is capped: {err}");
+        for empty in ["true", "printf '\\n'"] {
+            assert!(run(empty).contains("printed nothing"), "{empty}");
+        }
+        let err = run_command(&serde_json::json!("op read x"), &dir, WAIT).unwrap_err();
+        assert!(err.contains("list"), "a shell string is refused: {err}");
+        let err = run_command(&serde_json::json!([]), &dir, WAIT).unwrap_err();
+        assert!(err.contains("list"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_command_that_hangs_is_stopped() {
+        let dir = scratch("slow");
+        let started = std::time::Instant::now();
+        let short = std::time::Duration::from_millis(300);
+        let err = run_command(&stub("printf secret-so-far; sleep 30"), &dir, short).unwrap_err();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{err}"
+        );
+        assert!(err.contains("did not finish"), "{err}");
+        assert!(!err.contains("secret-so-far"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_key_from_a_command_is_kept_until_forgotten() {
+        let dir = scratch("cache");
+        let path = dir.join("auth.json");
+        let count = r#"n=$(cat n 2>/dev/null || echo 0); n=$((n+1)); echo $n > n; printf "key-$n""#;
+        let entry = serde_json::json!({"apiKey": {"type": "command", "command": stub(count)}});
+        let Value::Object(entry) = entry else {
+            unreachable!()
+        };
+        set_section(&path, "cmd-cache", entry).unwrap();
+        let get = || get_from(Some(&path), "AXIO_TEST_UNSET", "cmd-cache", "apiKey");
+        assert_eq!(get(), Ok(Some("key-1".into())));
+        assert_eq!(get(), Ok(Some("key-1".into())), "run once per process");
+        assert!(
+            has(Some(&path), &[], "cmd-cache", "apiKey"),
+            "set up without running it"
+        );
+        assert!(!forget_command("cmd-other"));
+        assert!(forget_command("cmd-cache"));
+        assert_eq!(get(), Ok(Some("key-2".into())));
+        let failing = serde_json::json!({"apiKey": {"type": "command", "command": stub("exit 1")}});
+        let Value::Object(failing) = failing else {
+            unreachable!()
+        };
+        set_section(&path, "cmd-broken", failing).unwrap();
+        let err = get_from(Some(&path), "AXIO_TEST_UNSET", "cmd-broken", "apiKey").unwrap_err();
+        assert!(
+            err.contains("cmd-broken") && err.contains("apiKey"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

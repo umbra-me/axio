@@ -283,6 +283,16 @@ impl Request<'_> {
 }
 
 pub fn complete(req: &Request, on: &mut dyn FnMut(Delta)) -> Result<Reply, String> {
+    match complete_once(req, on) {
+        // A key a command printed may have been rotated: run it again, once.
+        Err(e) if e.starts_with("401 ") && crate::auth::forget_command(&req.model.provider) => {
+            complete_once(req, on)
+        }
+        done => done,
+    }
+}
+
+fn complete_once(req: &Request, on: &mut dyn FnMut(Delta)) -> Result<Reply, String> {
     match req.model.provider.as_str() {
         // Its gateway also takes who is calling and which conversation.
         opencode::PROVIDER => opencode::complete(req, on),

@@ -282,6 +282,17 @@ read-only sub-agents are held to read-only by permission rules instead.
   through the Responses API; the token is kept in `auth.json` and refreshed
   before it expires. When the browser is on another machine, paste the address
   it ends on into axio.
+- **Keys from a command**: in `~/.axio/agent/auth.json`, an `apiKey` or
+  `authToken` can be a program that prints it, such as a password manager:
+  `"openai": {"apiKey": {"type": "command", "command": ["op", "read",
+  "op://Private/OpenAI/key"]}}`. The list is the program and its arguments,
+  run without a shell (write `["sh", "-c", "…"]` to have one) in
+  `~/.axio/agent`, with no terminal. Its stdout, less one trailing newline,
+  is the key. It runs the first time the key is needed and again once after
+  the provider answers 401; it fails when it exits non-zero, prints nothing
+  or takes over 10 s, and the error shows only the first line of its stderr,
+  with long words and anything it printed on stdout left out. An environment
+  variable still wins. `axio auth list` shows `apiKey from a command`.
 - **Context**: `~/.axio/agent/AGENTS.md`, then every `AGENTS.md` (or
   `CLAUDE.md`) from the filesystem root down to the working directory.
 - **Sessions**: append-only JSONL under `~/.axio/agent/sessions/`, grouped by
@@ -997,7 +1008,8 @@ naming `ax setup`.
 - **What can run**: commands the model asks for, in your user's name, under
   the permission mode you pick (see [Permissions](#permissions)). A project's
   own `.axio/` folder and `.mcp.json` can start programs, so they load only
-  after you trust that project. The `sandbox` module (macOS and Linux)
+  after you trust that project. Credential commands come only from your own
+  `auth.json`: no project file, trusted or not, can name one. The `sandbox` module (macOS and Linux)
   confines commands to the project and temporary folders with no network.
 - **Updates**: `axio update` installs a release binary only when its SHA-256
   matches the release's `SHA256SUMS`. That guards against a damaged or

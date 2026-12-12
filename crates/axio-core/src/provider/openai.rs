@@ -15,7 +15,7 @@ use std::io::BufRead;
 /// The endpoint's base, without a trailing slash, and its auth header.
 fn connection(provider: &str) -> Result<super::Connection, String> {
     let mut headers = Vec::new();
-    if let Some(key) = crate::auth::api_key(provider) {
+    if let Some(key) = crate::auth::api_key(provider)? {
         headers.push(("authorization", format!("Bearer {key}")));
     }
     Ok((base(provider)?, headers))
@@ -24,7 +24,7 @@ fn connection(provider: &str) -> Result<super::Connection, String> {
 /// The endpoint's base: `<NAME>_BASE_URL`, else the built-in address.
 pub(crate) fn base(provider: &str) -> Result<String, String> {
     let name = provider.to_uppercase().replace('-', "_");
-    let found = crate::auth::get(&format!("{name}_BASE_URL"), provider, "baseUrl")
+    let found = crate::auth::get(&format!("{name}_BASE_URL"), provider, "baseUrl")?
         .or_else(|| built_in(provider).map(String::from))
         .ok_or_else(|| format!("set {name}_BASE_URL, or run /login"))?;
     Ok(found.trim_end_matches('/').to_string())
