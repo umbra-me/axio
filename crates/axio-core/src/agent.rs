@@ -34,10 +34,10 @@ fn spec_size(t: &ToolSpec) -> usize {
 }
 
 fn load_tools_spec() -> ToolSpec {
-    ToolSpec {
-        name: LOAD_TOOLS.into(),
-        description: "Loads MCP tools from the list in the system prompt. Call them in your next reply; nothing else is needed in between. They stay loaded for the rest of the session.".into(),
-        schema: json!({
+    ToolSpec::with_schema(
+        LOAD_TOOLS,
+        "Loads MCP tools from the list in the system prompt. Call them in your next reply; nothing else is needed in between. They stay loaded for the rest of the session.",
+        r#"{
             "type": "object",
             "properties": {
                 "names": {
@@ -47,8 +47,8 @@ fn load_tools_spec() -> ToolSpec {
                 }
             },
             "required": ["names"]
-        }),
-    }
+        }"#,
+    )
 }
 
 const HELD_MARK: &str = "\n\nThese MCP tools are not loaded yet.";
@@ -766,7 +766,7 @@ impl Agent {
         let ask = format!("<page>\n{text}\n</page>\n\nQuestion: {prompt}");
         let reply = self.call(
             DIGEST_SYSTEM,
-            vec![Message::user_text(ask)],
+            &Arc::new(vec![Message::user_text(ask)]),
             Vec::new(),
             false,
             model.as_ref(),
@@ -867,7 +867,7 @@ impl Agent {
     fn call(
         &self,
         system: &str,
-        messages: Vec<Message>,
+        messages: &Arc<Vec<Message>>,
         tools: Vec<ToolSpec>,
         stream: bool,
         side: Option<&Model>,
@@ -878,7 +878,7 @@ impl Agent {
             let mut shown = false;
             let err = match self.call_once(
                 system,
-                messages.clone(),
+                Arc::clone(messages),
                 tools.clone(),
                 stream,
                 side,
@@ -953,7 +953,7 @@ impl Agent {
     fn call_once(
         &self,
         system: &str,
-        messages: Vec<Message>,
+        messages: Arc<Vec<Message>>,
         tools: Vec<ToolSpec>,
         stream: bool,
         side: Option<&Model>,
@@ -1016,6 +1016,9 @@ impl Agent {
                     }
                 });
             });
+            // The history goes back before the reply arrives, so the turn
+            // can take it back without a copy.
+            drop(messages);
             let _ = tx.send(WorkerEvent::Done(result, first));
         });
         // A search shown as started, whose end has not come.
@@ -1162,17 +1165,14 @@ impl Agent {
             instruction.push_str("\n\n");
             instruction.push_str(&c);
         }
-        let prompt = format!(
-            "<transcript>\n{}</transcript>\n\n{instruction}",
-            compact::transcript(&self.messages),
-        );
+        let prompt = compact::prompt(&self.messages, &instruction);
         let side = self
             .compact_model
             .as_deref()
             .and_then(|m| self.side_model(m));
         let reply = self.call(
             SUMMARY_SYSTEM,
-            vec![Message::user_text(prompt)],
+            &Arc::new(vec![Message::user_text(prompt)]),
             Vec::new(),
             false,
             side.as_ref(),
@@ -1305,14 +1305,17 @@ impl Agent {
                     self.push(Message::user_text(note))?;
                 }
             }
-            let reply = self.call(
-                &self.system,
-                self.messages.clone(),
-                self.offered(),
-                true,
-                None,
-                ui,
-            )?;
+            let tools = self.offered();
+            // The worker borrows the history for the call rather than a
+            // copy of it, and gives it back when the call ends. A panic in
+            // the call (a front end's callback) puts it back before going
+            // on up, so a caller that catches the panic keeps it.
+            let history = Arc::new(std::mem::take(&mut self.messages));
+            let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.call(&self.system, &history, tools, true, None, ui)
+            }));
+            self.messages = Arc::try_unwrap(history).unwrap_or_else(|left| (*left).clone());
+            let reply = reply.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
             let (msg, stop, usage) = reply.into_message();
             self.context = usage.context();
             ui.event(Event::Usage(usage));
@@ -2028,6 +2031,9 @@ impl Agent {
         }
     }
 }
+
+#[cfg(test)]
+mod wire_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2975,6 +2981,31 @@ mod tests {
         assert!(
             matches!(&content[1], Block::ToolResult { output, .. } if output.starts_with("not run"))
         );
+    }
+
+    #[test]
+    fn a_front_end_that_panics_mid_call_leaves_the_history() {
+        struct Panics;
+        impl FrontEnd for Panics {
+            fn event(&mut self, event: Event<'_>) {
+                if let Event::Waiting(_) = event {
+                    panic!("the front end failed");
+                }
+            }
+        }
+        let mut a = agent(|_, _| reply(vec![Block::Text { text: "ok".into() }], Stop::EndTurn, 1));
+        a.messages = vec![
+            Message::user_text("one"),
+            Message::Assistant {
+                content: vec![Block::Text { text: "two".into() }],
+            },
+        ];
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = a.prompt("three", &mut Panics);
+        }));
+        assert!(caught.is_err());
+        let texts: Vec<String> = a.messages.iter().map(Message::text).collect();
+        assert_eq!(texts, ["one", "two", "three"]);
     }
 
     #[test]

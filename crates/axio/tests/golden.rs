@@ -479,10 +479,9 @@ fn golden_cli_session() {
 /// The fixed overhead of every turn: the system prompt and the tool list
 /// the first request carries, for the built-in minimal and standard
 /// profiles and for `axio work` with Read, Edit and Grep, in an empty
-/// project. Sized at four bytes a token, as /context
-/// and compaction estimate. `bench/ratchet.json` holds each at what it is:
-/// lower it there when it shrinks; raising it needs a reason
-/// (bench/README.md, "Ratchets").
+/// project. Sized at four bytes a token, as /context and compaction
+/// estimate. `bench/ratchet.json` pins the exact counts. Lower `held` when
+/// overhead shrinks (bench/README.md, "Ratchets").
 #[test]
 fn fixed_overhead_per_turn() {
     let ratchet: Value = serde_json::from_str(include_str!("../../../bench/ratchet.json")).unwrap();

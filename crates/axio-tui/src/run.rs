@@ -5,8 +5,8 @@ use crate::agent::{self, Agent};
 use crate::provider::{self, Model};
 use crate::queue::Queue;
 use crate::{
-    auth, authlog, background, chatgpt, context, cost, editor, interactive, mcp, message, panels,
-    permissions, private, profile, session, settings, skills, term, tools, ui, workspace,
+    auth, authlog, background, chatgpt, context, cost, editor, interactive, mcp, menu, message,
+    panels, permissions, private, profile, session, settings, skills, term, tools, ui, workspace,
 };
 use axio_core::front_end::{Event, FrontEnd};
 use axio_core::tool_status::STOPPED;
@@ -559,6 +559,19 @@ fn read_prompt(
                     continue;
                 }
             },
+            editor::Outcome::Files(query) => {
+                // The picker takes the prompt's place, then gives it back.
+                // `\x1b[0A` would still move one row up.
+                if previous > 0 {
+                    print!("\x1b[{previous}A");
+                }
+                print!("\r\x1b[J");
+                pick_file(editor, keys, &query);
+                drawn = editor.layout(width);
+                print!("{}", drawn.redraw(0));
+                let _ = io::stdout().flush();
+                continue;
+            }
             editor::Outcome::Compose if !keys.can_compose() => {}
             editor::Outcome::Redraw | editor::Outcome::Compose => {
                 if outcome == editor::Outcome::Compose {
@@ -579,6 +592,34 @@ fn read_prompt(
         drawn = editor.layout(width);
         print!("{}", drawn.redraw(previous));
         let _ = io::stdout().flush();
+    }
+}
+
+/// The `@` picker: the tree's files, ranked as the query is typed.
+fn pick_file(editor: &mut editor::Editor, keys: &mut term::Keys, query: &str) {
+    let Some(cwd) = editor.cwd.clone() else {
+        return;
+    };
+    let found = editor
+        .files
+        .get_or_insert_with(|| {
+            std::rc::Rc::new(crate::search::files(&cwd, 50_000, Duration::from_secs(1)))
+        })
+        .clone();
+    let title = match found.1 {
+        true => format!("Files (the first {} found)", found.0.len()),
+        false => "Files".into(),
+    };
+    let choices = found
+        .0
+        .iter()
+        .map(|p| menu::Choice::new(p.as_str(), ""))
+        .collect();
+    let paths = found.clone();
+    let picker = menu::Picker::new(&title, choices, None)
+        .ranked(query, move |q| crate::search::rank(&paths.0, q));
+    if let Some(i) = menu::pick(keys, picker, editor.color) {
+        editor.mention_file(&found.0[i]);
     }
 }
 

@@ -116,7 +116,7 @@ start or respond, or heavier in memory than `main` past `bench/budgets.json`;
 - `crates/axio-core/src/print.rs`: `axio -p --output-format json|stream-json`, a turn as JSON on the writer the binary gives it
 - `crates/axio/src/child.rs`, `crates/axio-core/src/child.rs`: `axio agent`, a sub-agent's process (JSON spec on stdin, JSON lines on stdout); the binary reads stdin and writes stdout, core holds the spec, the agent and its lines
 - `crates/axio-core/src/subagent.rs`, `roles.rs`, `crates/axio-core/agents/`: the Agent tool, role files and the four built-in roles; the binary passes in its own path for the children
-- `crates/axio-core/src/provider.rs`, `provider/`: model names, what model lists report (context, effort levels), retries; Anthropic Messages, OpenAI-compatible chat completions, and the Responses API for ChatGPT sign-ins; Ollama Cloud and OpenCode Go, whose live model lists fill the picker
+- `crates/axio-core/src/provider.rs`, `provider/`: model names, model metadata, retries, Anthropic Messages, OpenAI-compatible chat completions, and the Responses API for ChatGPT and custom endpoints
 - `crates/axio-core/src/message.rs`, `sse.rs`: message and block types; the server-sent events reader
 - `crates/axio-core/src/tools.rs`, `permissions.rs`: read, write, edit, bash; permission modes and rules
 - `crates/axio-core/src/session.rs`: append-only JSONL transcripts

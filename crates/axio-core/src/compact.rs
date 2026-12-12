@@ -47,33 +47,52 @@ pub fn worthwhile(messages: &[Message]) -> bool {
 /// The conversation as plain text for the summarizer.
 pub fn transcript(messages: &[Message]) -> String {
     let mut out = String::new();
+    write_transcript(&mut out, messages);
+    out
+}
+
+/// The request that asks for a summary: the transcript, then what to do
+/// with it. Built in one string, as it can be most of the history's size.
+pub(crate) fn prompt(messages: &[Message], instruction: &str) -> String {
+    let mut out = String::from("<transcript>\n");
+    write_transcript(&mut out, messages);
+    out.push_str("</transcript>\n\n");
+    out.push_str(instruction);
+    out
+}
+
+fn write_transcript(out: &mut String, messages: &[Message]) {
+    use std::fmt::Write;
     for m in messages {
         let (who, content) = match m {
             Message::User { content } => ("User", content),
             Message::Assistant { content } => ("Assistant", content),
         };
         for b in content {
-            match b {
-                Block::Text { text } => out.push_str(&format!("{who}: {text}\n\n")),
+            // Writing to a String cannot fail.
+            let _ = match b {
+                Block::Text { text } => write!(out, "{who}: {text}\n\n"),
                 Block::ToolCall { name, input, .. } => {
-                    out.push_str(&format!("Assistant called {name}: {input}\n\n"))
+                    #[cfg(feature = "ordered-json")]
+                    let input = crate::sorted_json(input);
+                    write!(out, "Assistant called {name}: {input}\n\n")
                 }
                 Block::ToolResult {
                     output, is_error, ..
                 } => {
-                    let mut text: String = output.chars().take(RESULT_CHARS).collect();
-                    if text.len() < output.len() {
-                        text.push_str(" […]");
-                    }
                     let kind = if *is_error { "error" } else { "result" };
-                    out.push_str(&format!("Tool {kind}: {text}\n\n"));
+                    let cut = output
+                        .char_indices()
+                        .nth(RESULT_CHARS)
+                        .map_or(output.len(), |(at, _)| at);
+                    let more = if cut < output.len() { " […]" } else { "" };
+                    write!(out, "Tool {kind}: {}{more}\n\n", &output[..cut])
                 }
-                Block::Image { .. } => out.push_str(&format!("{who}: [an image]\n\n")),
-                Block::Opaque { .. } => {}
-            }
+                Block::Image { .. } => write!(out, "{who}: [an image]\n\n"),
+                Block::Opaque { .. } => Ok(()),
+            };
         }
     }
-    out
 }
 
 pub fn summary_text(reply: &str) -> String {
