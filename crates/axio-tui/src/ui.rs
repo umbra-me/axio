@@ -117,6 +117,8 @@ pub struct Term {
     previewed: Option<Value>,
     /// Lines the user sent during this turn, not yet given to the model.
     queued: Vec<String>,
+    /// Prompts queued with Alt+Enter, each run as its own turn.
+    pub follow_ups: crate::queue::Queue,
     /// Notes to print once the running tool's output is shown.
     held_notes: Vec<String>,
     /// The latest tool call's header and full result, for /output.
@@ -162,6 +164,7 @@ impl Term {
             previewed: None,
             last_output: None,
             queued: Vec::new(),
+            follow_ups: Default::default(),
             held_notes: Vec::new(),
             writing: None,
             thought: String::new(),
@@ -184,6 +187,15 @@ impl Term {
         std::mem::take(&mut self.queued)
     }
 
+    /// A notice now, or after the running tool's output.
+    fn note(&mut self, note: String) {
+        if self.tool.is_some() {
+            self.held_notes.push(note);
+        } else {
+            self.notice(&note);
+        }
+    }
+
     pub fn begin_turn(&mut self) {
         self.turn = Usage::default();
         self.turn_started = Instant::now();
@@ -194,6 +206,9 @@ impl Term {
         self.reply_tokens = 0;
         self.reply_secs = 0.0;
         self.live_rate = None;
+        if let Some(k) = &mut self.keys {
+            k.queued = self.follow_ups.len();
+        }
         self.flush_reads();
     }
 
@@ -448,7 +463,7 @@ fn latest_line(text: &str, room: usize) -> Option<String> {
 }
 
 /// The start of `s` that fits in `cols` terminal columns.
-fn fit(s: &str, cols: usize) -> String {
+pub(crate) fn fit(s: &str, cols: usize) -> String {
     let mut used = 0;
     s.chars()
         .take_while(|c| {
@@ -709,7 +724,7 @@ impl Term {
         self.last_output = Some((format!("{title} {detail}").trim_end().to_string(), text));
         // Lines queued while the tool ran, shown after its output.
         for line in std::mem::take(&mut self.held_notes) {
-            eprintln!("{}", self.dim(&line));
+            eprintln!("{}", self.dim(&term::clean(&line)));
         }
     }
 
@@ -840,12 +855,42 @@ impl FrontEnd for Term {
                 "queued: {} (the model sees it at its next step)",
                 clip(&line, 80)
             );
-            if self.tool.is_some() {
-                self.held_notes.push(note);
-            } else {
-                self.notice(&note);
-            }
+            self.note(note);
             self.queued.push(line);
+        }
+        let (follow_ups, recalls) = self
+            .keys
+            .as_mut()
+            .map(|k| (k.take_follow_ups(), k.take_recalls()))
+            .unwrap_or_default();
+        for line in follow_ups {
+            let note = format!("{} (runs when this turn ends)", clip(&line, 80));
+            let n = self.follow_ups.push(line);
+            self.note(format!("follow-up {n}: {note}"));
+        }
+        for _ in 0..recalls {
+            let n = self.follow_ups.len();
+            if let Some(text) = self.follow_ups.pull_last() {
+                self.note(format!("follow-up {n} back to edit: {}", clip(&text, 80)));
+                if let Some(k) = &mut self.keys {
+                    k.recall(text);
+                }
+            }
+        }
+        if stop {
+            // Text taken back to edit goes back in the queue, which waits.
+            let back = self
+                .keys
+                .as_mut()
+                .map(|k| k.take_recalled())
+                .unwrap_or_default();
+            for text in back {
+                self.follow_ups.push(text);
+            }
+            self.follow_ups.hold();
+        }
+        if let Some(k) = &mut self.keys {
+            k.queued = self.follow_ups.len();
         }
         stop
     }
@@ -910,6 +955,52 @@ mod tests {
     use super::*;
     use axio_core::tool_status::BASH_EXIT_CODE_PREFIX;
     use serde_json::json;
+
+    /// A turn's front end whose keys come from the returned channel, with
+    /// one follow-up queued.
+    fn turn_with_a_follow_up() -> (std::sync::mpsc::Sender<Vec<u8>>, Term) {
+        let (tx, keys) = term::Keys::for_test();
+        let mut t = Term::new(Path::new("/tmp"), false, false);
+        t.keys = Some(keys);
+        t.follow_ups.push("later".into());
+        t.begin_turn();
+        (tx, t)
+    }
+
+    #[test]
+    fn a_follow_up_taken_back_with_up_survives_a_later_esc() {
+        let (tx, mut t) = turn_with_a_follow_up();
+        tx.send(b"\x1b[A".to_vec()).unwrap();
+        assert!(!t.interrupted());
+        assert!(t.follow_ups.is_empty(), "Up took it back to edit");
+        tx.send(b"\x1b".to_vec()).unwrap();
+        assert!(t.interrupted(), "Esc on a later poll stops the turn");
+        assert_eq!(t.follow_ups.next().as_deref(), None, "held after the stop");
+        t.follow_ups.release();
+        assert_eq!(t.follow_ups.next().as_deref(), Some("later"));
+    }
+
+    #[test]
+    fn a_follow_up_taken_back_with_up_survives_a_permission_question() {
+        let (tx, mut t) = turn_with_a_follow_up();
+        tx.send(b"\x1b[A".to_vec()).unwrap();
+        assert!(!t.interrupted());
+        // Down then Enter answer "No", the second choice; Esc comes after.
+        // Every key is sent first, so a wrong reader ends instead of waiting.
+        tx.send(b"\x1b[B\r".to_vec()).unwrap();
+        tx.send(b"\x1b".to_vec()).unwrap();
+        drop(tx);
+        let options = ["Yes".to_string(), "No".to_string()];
+        let answer = t.permission(Permission {
+            prompt: "Run `ls`?",
+            options: &options,
+            tool: None,
+        });
+        assert_eq!(answer, Some(1), "the taken-back text did not answer it");
+        assert!(t.interrupted());
+        t.follow_ups.release();
+        assert_eq!(t.follow_ups.next().as_deref(), Some("later"));
+    }
 
     fn tool_lines(
         name: &str,
