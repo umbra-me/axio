@@ -408,6 +408,13 @@ that runs other commands (`bash -c`, `eval`, `xargs`, `find -exec`, `trap`).
 Deny rules cannot see what a script or another program runs, so treat them as
 a guard against mistakes, and use the `sandbox` module or a container for a
 hard boundary.
+
+For the dispatch store, Axio's Bash check covers recognized literal words
+and redirect operands, including supported home prefixes. Variables other
+than HOME, command substitutions, globs, and computed paths need the full
+profile's OS sandbox. This includes changing into the dispatch directory
+and then referring to its contents by a relative path.
+
 Web search (the `websearch` module) is the one thing nothing asks about:
 Anthropic runs each search inside a reply, so there is no call for axio to
 hold, and hooks do not see it. The deny rule `WebSearch` turns it off, in

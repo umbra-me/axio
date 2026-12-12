@@ -325,7 +325,7 @@ fn bash(
             .min(MAX_TIMEOUT_MS),
     );
     run_command(
-        crate::sandbox::bash(command),
+        crate::sandbox::bash(command, cwd)?,
         cwd,
         timeout,
         poll,
