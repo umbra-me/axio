@@ -298,7 +298,8 @@ fn output(
     cwd: &Path,
     stop: &mut dyn FnMut() -> bool,
 ) -> Result<crate::tools::CommandOutput, String> {
-    let out = crate::tools::command_output(cmd, cwd, None, true, &mut |_| stop(), &mut |_| {})?;
+    let out =
+        crate::tools::command_output(cmd, cwd, None, true, &mut |_| stop(), &mut |_| {}, None)?;
     if out.stopped {
         return Err(crate::tools::STOPPED.into());
     }

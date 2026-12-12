@@ -435,6 +435,7 @@ fn bash(
         timeout,
         poll,
         &mut |_| {},
+        None,
     )
 }
 
@@ -449,7 +450,7 @@ pub fn shell(
     let mut cmd = std::process::Command::new(crate::sandbox::bash_program());
     cmd.args(["-c", command]);
     let timeout = Duration::from_millis(MAX_TIMEOUT_MS);
-    run_command(cmd, cwd, timeout, &mut |_| stop(), output)
+    run_command(cmd, cwd, timeout, &mut |_| stop(), output, None)
 }
 
 /// What the model is told about a command the user ran in the shell
@@ -466,15 +467,21 @@ pub fn shell_note(command: &str, result: &Result<String, String>) -> String {
 
 /// Runs `cmd`, calling `poll` with the newest line of its output until it
 /// ends or `poll` says stop. The line belongs to this command alone.
-fn run_command(
+pub(crate) fn run_command(
     cmd: std::process::Command,
     cwd: &Path,
     timeout: Duration,
     poll: &mut dyn FnMut(Option<&str>) -> bool,
     output: &mut dyn FnMut(&[u8]),
+    stdout_limit: Option<usize>,
 ) -> Result<String, String> {
-    let run = command_output(cmd, cwd, Some(timeout), false, poll, output)?;
-    let mut text = shorten(&String::from_utf8_lossy(&run.stdout));
+    let run = command_output(cmd, cwd, Some(timeout), false, poll, output, stdout_limit)?;
+    let text = String::from_utf8_lossy(&run.stdout);
+    let mut text = if stdout_limit.is_some() {
+        text.into_owned()
+    } else {
+        shorten(&text)
+    };
     if run.stopped {
         return Err(format!("{text}\n{STOPPED}"));
     }
@@ -509,11 +516,16 @@ pub(crate) fn command_output(
     split_stderr: bool,
     poll: &mut dyn FnMut(Option<&str>) -> bool,
     output: &mut dyn FnMut(&[u8]),
+    stdout_limit: Option<usize>,
 ) -> Result<CommandOutput, String> {
     cmd.current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(if stdout_limit.is_some() {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        });
     #[cfg(unix)]
     {
         // Own process group, so a timeout kills the whole pipeline.
@@ -524,13 +536,12 @@ pub(crate) fn command_output(
         .spawn()
         .map_err(|e| format!("could not start bash: {e}"))?;
     let (tx, rx) = std::sync::mpsc::channel();
-    for (mut pipe, stderr) in [
-        (
-            Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>,
-            false,
-        ),
-        (Box::new(child.stderr.take().unwrap()), split_stderr),
-    ] {
+    let stdout = Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>;
+    let stderr = child
+        .stderr
+        .take()
+        .map(|pipe| (Box::new(pipe) as Box<dyn Read + Send>, split_stderr));
+    for (mut pipe, stderr) in std::iter::once((stdout, false)).chain(stderr) {
         let tx = tx.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
@@ -566,6 +577,11 @@ pub(crate) fn command_output(
         let before = size;
         while let Ok((bytes, stderr)) = rx.try_recv() {
             size = collect(&mut run, bytes, stderr);
+            if stdout_limit.is_some_and(|limit| size > limit) {
+                kill(&mut child);
+                let _ = child.wait();
+                return Err("command output exceeded the limit".into());
+            }
         }
         if !split_stderr && size != before {
             line = newest_line(&run.stdout);
@@ -585,10 +601,19 @@ pub(crate) fn command_output(
     };
     // Background jobs can hold the pipes open; stop waiting once the shell is gone.
     let deadline = Instant::now() + Duration::from_millis(200);
-    while let Ok((bytes, stderr)) =
-        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-    {
-        collect(&mut run, bytes, stderr);
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok((bytes, stderr)) => {
+                let size = collect(&mut run, bytes, stderr);
+                if stdout_limit.is_some_and(|limit| size > limit) {
+                    return Err("command output exceeded the limit".into());
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if stdout_limit.is_some() => {
+                return Err("command did not close stdout".into());
+            }
+            Err(_) => break,
+        }
     }
     run.status = status;
     Ok(run)

@@ -293,8 +293,19 @@ read-only sub-agents are held to read-only by permission rules instead.
   `-c`. Export leaves these lines out.
 - **Compaction**: at 85% of the model's context window, the conversation is
   replaced by your recent requests (about 20k tokens, verbatim) and a summary
-  of everything else. `/compact` does it on
-  demand; `AXIO_CONTEXT_WINDOW` and `AXIO_COMPACT_AT` override the numbers.
+  of everything else. `/compact` does it on demand, and `/compact focus on
+  the parser` tells the summary what to keep (text only: over ACP, a
+  `/compact` with a file or image attached is refused);
+  `AXIO_CONTEXT_WINDOW` and `AXIO_COMPACT_AT` override the numbers.
+- **System prompt**: `--system-prompt <text|@file>` replaces axio's base
+  prompt, and `--append-system-prompt <text|@file>` adds to it, in `-p` and
+  in the terminal. A replaced prompt still has the rules for how AGENTS.md
+  files apply, the AGENTS.md files themselves, the skills list, the date and
+  the working directory. The settings `systemPrompt` and
+  `appendSystemPrompt` do the same, and a flag beats its setting. A flag's
+  `@file` is read relative to the working directory; a setting's relative to
+  its settings file's folder (`~/.axio/agent`, or a trusted project's root),
+  so a checkout never supplies the prompt for your own settings.
 
 ## In scripts
 
@@ -536,7 +547,8 @@ HTML, SVG, scripts and installers are excluded.
 
 `~/.axio/agent/settings.json` holds `model`, `effort` and `profile`, and
 `compactModel` (`fast`, `inherit` or a model) for the model that writes
-compaction summaries; it defaults to the main model.
+compaction summaries; it defaults to the main model. `systemPrompt` and
+`appendSystemPrompt` replace or add to the system prompt, as the flags do.
 
 Fast mode runs the same model up to 2.5x faster at a higher price, on the
 models that have it: Claude Opus 5.5 ($8 / $40 per million tokens), Fable 5.2
@@ -590,6 +602,15 @@ refuses a `.axio` folder or settings file that is a link, or a settings file
 that is not a regular file, so a project cannot point the write elsewhere.
 Options come before the command; the list itself always changes your own
 settings, so `--project` works with `get`, `set` and `list`.
+
+`"gitContext": true`, or `--git-context` for one run, adds a short git
+summary after the working directory in the system prompt. Axio collects it
+when you send the first prompt. It reads the branch or detached commit ID
+directly from Git metadata, including linked worktrees. In a trusted
+project, it also runs bounded Git commands for the number of modified and
+untracked files and the last three commit subjects. For an untrusted
+project, it includes recent commit subjects when available in the local
+reflog. The section is at most 300 bytes and stays off by default.
 
 ## First run and `axio setup`
 
@@ -757,21 +778,24 @@ the `mcp` section of `~/.axio/agent/auth.json`.
 | Key | Does |
 |---|---|
 | Enter | send |
-| Alt-Enter, or `\` then Enter | new line |
+| Alt-Enter, Shift-Enter, or `\` then Enter | new line (Shift-Enter where the terminal tells it from Enter) |
 | Up / Down | move between lines, then through history |
 | Esc or Ctrl-C | stop the running turn (a running command is killed) |
 | Enter while a turn runs | send what you typed to the model at its next step, or as the next prompt if the turn ends first |
+| Alt-Enter while a turn runs | queue what you typed as a follow-up: it starts as a turn of its own when this one ends (Shift-Enter still adds a line) |
+| Up while a turn runs, nothing typed | take the last follow-up back to edit |
 | Ctrl-C twice, or Ctrl-D, on an empty line | exit |
 | Ctrl-A / Ctrl-E, Alt-B / Alt-F, Ctrl-W, Ctrl-U, Ctrl-K | usual line editing |
 | `/` | open the command menu: type to filter, Up/Down to move, Enter runs, Tab completes, Esc closes |
 | `!` at the start of a line | shell mode: Enter runs the rest in your shell without the model, Esc stops it (see the commands below) |
 | Tab | complete a `/command`, or a path after `@` |
 | Ctrl-R | search prompt history (Enter takes the match, Esc cancels) |
+| Ctrl-V | paste an image from the clipboard as an `@` mention (`/paste` does the same) |
 
 `@path` in a prompt attaches that file (up to 256 KB), an image (PNG, JPEG,
 GIF or WebP, up to 3.7 MB) or a directory listing, so the model does not have
 to read it first. Dropping an image file on the terminal pastes its path as an
-`@` mention.
+`@` mention. `/paste`, or Ctrl-V, does the same with an image on the clipboard.
 
 Commands:
 
@@ -825,6 +849,13 @@ Commands:
   applies at once), or in settings.json, where an empty list hides the line:
   `"statusLine": {"underPrompt": ["model", "context", "cost"], "afterTurn":
   ["context", "output", "cache", "time", "speed", "first", "files", "stopped"]}`.
+- Code blocks in Rust, Python, JavaScript or TypeScript, Go, shell, JSON,
+  TOML, YAML and C show keywords, strings, comments and numbers in your
+  terminal's own 16 colours, so its palette decides the look. `"theme"` in
+  settings.json, or `/settings` → "Theme", picks `dark` (the
+  default), `light` or `none` (code in one colour). `NO_COLOR`,
+  `TERM=dumb` (or no `TERM`, outside Windows), or output that is not a
+  terminal prints everything without colour, and the markdown as written.
 - `/context` shows what fills the context window: a bar, then the system
   prompt, AGENTS.md, skills list, MCP guidance, built-in tools, the Agent
   tool, each MCP server's tools and the messages, with the free space and
@@ -856,7 +887,7 @@ Commands:
   or one of them; a file changed or replaced since the turn is refused and
   named; a file put back keeps its permissions but not its owner or
   group),
-  `/output` (the last tool call's full result), `/compact`, `/name`,
+  `/output` (the last tool call's full result), `/compact [focus]`, `/name`,
   `/sessions`, `/fork`, `/profile`, `/session`, `/help`, `/quit`, plus plugin
   commands and skills.
 
@@ -865,6 +896,18 @@ In both, Enter makes the choice the default for new sessions (saved as
 for this session only (`s` in the effort slider; in the browser Tab switches
 sides and typing filters).
 Keys typed while a turn runs are kept for the next prompt.
+
+Follow-ups queued with Alt-Enter run one by one, in order, each as its own
+turn, once the running turn ends (a line sent with Enter instead joins the
+running turn at its next step). Esc stops only the running turn: the queue
+stays, listed under the prompt with its count and the first line of each,
+and nothing in it starts until you press Enter, on an empty prompt to run
+it as it is or after a prompt of your own, which runs first (a `/` or `!`
+command leaves it waiting). A turn that fails holds the queue the same
+way, and so does Esc after Up took a follow-up back to edit: the text goes
+back in the queue. While the queue is shown, Up on an empty prompt takes
+the last follow-up back to edit, `/queue` lists it and `/queue clear`
+empties it; Esc twice still opens `/rewind`.
 
 ## Editors and Axio Atrium (ACP)
 

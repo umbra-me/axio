@@ -47,6 +47,8 @@ pub mod export;
 pub mod first_run;
 /// Blocking adapter callbacks for turn events and questions.
 pub mod front_end;
+/// Branch, recent commits and a dirty count for the system prompt.
+pub(crate) mod git;
 /// Hooks: commands run at fixed points, in the wire format other harnesses share.
 pub mod hooks;
 /// Offers from other harnesses: hooks, plugins, MCP servers and skills.

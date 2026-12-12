@@ -25,14 +25,50 @@ pub struct Settings {
     pub compact_model: Option<String>,
     /// Fast mode by default, on models that have it.
     pub fast_mode: Option<bool>,
-    /// `dark`, `light` or `none` (no colour).
+    /// Colours for code blocks in the terminal: `dark`, `light` or `none`.
     pub theme: Option<String>,
+    /// An unfocused terminal's notification mode, off when not set.
+    pub notify: Option<Notify>,
+    /// Replaces axio's base system prompt: text, or `@file`.
+    pub system_prompt: Option<String>,
+    /// Added to the system prompt: text, or `@file`.
+    pub append_system_prompt: Option<String>,
+    /// Add a short git summary to the system prompt. Off when unset.
+    pub git_context: Option<bool>,
     #[serde(default)]
     pub status_line: StatusLine,
     #[serde(default)]
     pub permissions: PermissionSettings,
     #[serde(default)]
     pub subagents: Subagents,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Notify {
+    #[default]
+    Off,
+    Bell,
+    Osc,
+}
+
+impl Notify {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "off" => Some(Self::Off),
+            "bell" => Some(Self::Bell),
+            "osc" => Some(Self::Osc),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Bell => "bell",
+            Self::Osc => "osc",
+        }
+    }
 }
 
 /// `"permissions"` in settings.json, as in Claude Code.
@@ -132,6 +168,10 @@ impl Settings {
             compact_model: over.compact_model.or(self.compact_model),
             fast_mode: over.fast_mode.or(self.fast_mode),
             theme: over.theme.or(self.theme),
+            notify: over.notify.or(self.notify),
+            system_prompt: over.system_prompt.or(self.system_prompt),
+            append_system_prompt: over.append_system_prompt.or(self.append_system_prompt),
+            git_context: over.git_context.or(self.git_context),
             permissions: PermissionSettings {
                 default_mode: over
                     .permissions
@@ -153,11 +193,13 @@ impl Settings {
     }
 
     pub fn load(home: &Path, project: Option<&Path>) -> Result<Settings, String> {
-        let mut files = vec![home.join("settings.json")];
-        if let Some(root) = project {
-            files.push(root.join(".axio/settings.json"));
-        }
-        Settings::from_files(&files)
+        let global = Settings::read(&home.join("settings.json"))?.anchor(home);
+        Ok(match project {
+            Some(root) => {
+                global.overlay(Settings::read(&root.join(".axio/settings.json"))?.anchor(root))
+            }
+            None => global,
+        })
     }
 
     /// `files` overlaid in order, as startup does.
@@ -165,6 +207,20 @@ impl Settings {
         files.iter().try_fold(Settings::default(), |all, f| {
             Ok(all.overlay(Settings::read(f)?))
         })
+    }
+
+    /// Prompt `@file`s made absolute from `dir`, so a relative one is read
+    /// beside its settings and never from whatever folder axio runs in.
+    fn anchor(mut self, dir: &Path) -> Settings {
+        for value in [&mut self.system_prompt, &mut self.append_system_prompt]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(name) = value.strip_prefix('@') {
+                *value = format!("@{}", crate::path::resolve(dir, name).display());
+            }
+        }
+        self
     }
 }
 
@@ -215,6 +271,10 @@ pub const KEYS: &[&str] = &[
     "fastMode",
     "theme",
     "compactModel",
+    "notify",
+    "systemPrompt",
+    "appendSystemPrompt",
+    "gitContext",
     "sandboxNetwork",
     "importFromOtherHarnesses",
     "statusLine",
@@ -712,6 +772,10 @@ mod tests {
             (s.effort.as_deref(), s.fast_mode),
             (Some("high"), Some(true))
         );
+        assert_eq!(s.git_context, None, "git context stays off unless set");
+        std::fs::write(home.join("settings.json"), r#"{"gitContext": true}"#).unwrap();
+        assert_eq!(Settings::load(&home, None).unwrap().git_context, Some(true));
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -740,20 +804,42 @@ mod tests {
     }
 
     #[test]
+    fn notifications_are_off_by_default_and_can_be_overridden() {
+        check_key("notify").unwrap();
+        assert_eq!(Settings::default().notify.unwrap_or_default(), Notify::Off);
+        for mode in [Notify::Off, Notify::Bell, Notify::Osc] {
+            let json = format!(r#"{{"notify":"{}"}}"#, mode.name());
+            let settings: Settings = serde_json::from_str(&json).unwrap();
+            assert_eq!(settings.notify, Some(mode));
+            assert_eq!(Notify::parse(mode.name()), Some(mode));
+            assert_eq!(
+                settings.clone().overlay(Settings::default()).notify,
+                Some(mode)
+            );
+            assert_eq!(Settings::default().overlay(settings).notify, Some(mode));
+        }
+        assert!(serde_json::from_str::<Settings>(r#"{"notify":"unknown"}"#).is_err());
+    }
+
+    #[test]
     fn project_settings_overlay_global_ones() {
         let home = tmp("home");
         let root = tmp("proj");
         std::fs::write(
             home.join("settings.json"),
-            r#"{"model": "anthropic/a", "effort": "high", "unknownKey": 1}"#,
+            r#"{"model": "anthropic/a", "effort": "high", "theme": "light", "unknownKey": 1}"#,
         )
         .unwrap();
         std::fs::create_dir_all(root.join(".axio")).unwrap();
-        std::fs::write(root.join(".axio/settings.json"), r#"{"model": "openai/b"}"#).unwrap();
+        std::fs::write(
+            root.join(".axio/settings.json"),
+            r#"{"model": "openai/b", "theme": "none"}"#,
+        )
+        .unwrap();
         let s = Settings::load(&home, Some(&root)).unwrap();
         assert_eq!(
-            (s.model.as_deref(), s.effort.as_deref()),
-            (Some("openai/b"), Some("high"))
+            (s.model.as_deref(), s.effort.as_deref(), s.theme.as_deref()),
+            (Some("openai/b"), Some("high"), Some("none"))
         );
         let s = Settings::load(&home, None).unwrap();
         assert_eq!(s.model.as_deref(), Some("anthropic/a"));
@@ -770,6 +856,9 @@ mod tests {
 
     #[test]
     fn dotted_keys_get_set_and_list() {
+        for (i, key) in KEYS.iter().enumerate() {
+            assert!(!KEYS[..i].contains(key), "duplicate setting {key}");
+        }
         let dir = tmp("dotted");
         let (user, project) = (dir.join("settings.json"), dir.join("project.json"));
         std::fs::write(
@@ -799,6 +888,26 @@ mod tests {
         assert_eq!(doc["subagents"]["roles"]["review"]["model"], "fast");
         assert_eq!(doc["effort"], "high");
         let files = [user.clone()];
+        write(&user, "theme", serde_json::json!("dark")).unwrap();
+        assert_eq!(
+            get(&files, "theme").unwrap(),
+            Some(serde_json::json!("dark"))
+        );
+        write(&user, "systemPrompt", serde_json::json!("use this")).unwrap();
+        assert_eq!(
+            get(&files, "systemPrompt").unwrap(),
+            Some(serde_json::json!("use this"))
+        );
+        write(&user, "appendSystemPrompt", serde_json::json!("extra")).unwrap();
+        assert_eq!(
+            get(&files, "appendSystemPrompt").unwrap(),
+            Some(serde_json::json!("extra"))
+        );
+        write(&user, "gitContext", serde_json::json!(true)).unwrap();
+        assert_eq!(
+            get(&files, "gitContext").unwrap(),
+            Some(serde_json::json!(true))
+        );
         assert_eq!(
             get(&files, "statusLine.afterTurn").unwrap(),
             Some(serde_json::json!(["context", "speed"]))

@@ -3,6 +3,7 @@
 //! for each tool call and a compact summary of its result.
 
 use crate::markdown::Markdown;
+use crate::message::Message;
 use crate::provider::{Stop, Usage};
 use crate::term;
 use axio_core::front_end::{Event, FrontEnd, InputWake, Permission};
@@ -91,6 +92,7 @@ pub struct Term {
     /// Colour and spinner on stderr.
     pub color: bool,
     pub keys: Option<term::Keys>,
+    pub notify: crate::settings::Notify,
     pub turn: Usage,
     pub turn_started: Instant,
     /// Live speed on the spinner. Off when settings.json sets `statusLine`,
@@ -118,6 +120,8 @@ pub struct Term {
     tool_previewed: bool,
     /// Lines the user sent during this turn, not yet given to the model.
     queued: Vec<String>,
+    /// Prompts queued with Alt+Enter, each run as its own turn.
+    pub follow_ups: crate::queue::Queue,
     /// Notes to print once the running tool's output is shown.
     held_notes: Vec<String>,
     /// The latest tool call's header and full result, for /output.
@@ -143,6 +147,7 @@ impl Term {
         Term {
             color: color_err,
             keys: None,
+            notify: crate::settings::Notify::Off,
             turn: Usage::default(),
             turn_started: Instant::now(),
             live_speed: true,
@@ -164,12 +169,18 @@ impl Term {
             tool_previewed: false,
             last_output: None,
             queued: Vec::new(),
+            follow_ups: Default::default(),
             held_notes: Vec::new(),
             writing: None,
             thought: String::new(),
             last: Shown::Nothing,
             reads: None,
         }
+    }
+
+    /// Colours code blocks as the `theme` setting names.
+    pub fn set_theme(&mut self, name: Option<&str>) {
+        self.md.theme = crate::highlight::theme(name);
     }
 
     pub fn paint(&self, code: &str, s: &str) -> String {
@@ -180,10 +191,28 @@ impl Term {
         self.paint(DIM, s)
     }
 
+    #[inline(never)]
+    pub fn dim_line(&self, text: &str) {
+        if self.color {
+            eprintln!("{DIM}{text}{RESET}");
+        } else {
+            eprintln!("{text}");
+        }
+    }
+
     /// Lines sent during the turn that the model never got to; they become
     /// the next prompt.
     pub fn take_queued(&mut self) -> Vec<String> {
         std::mem::take(&mut self.queued)
+    }
+
+    /// A notice now, or after the running tool's output.
+    fn note(&mut self, note: String) {
+        if self.tool.is_some() {
+            self.held_notes.push(note);
+        } else {
+            self.notice(&note);
+        }
     }
 
     pub fn begin_turn(&mut self) {
@@ -196,6 +225,9 @@ impl Term {
         self.reply_tokens = 0;
         self.reply_secs = 0.0;
         self.live_rate = None;
+        if let Some(k) = &mut self.keys {
+            k.queued = self.follow_ups.len();
+        }
         self.flush_reads();
     }
 
@@ -450,7 +482,7 @@ fn latest_line(text: &str, room: usize) -> Option<String> {
 }
 
 /// The start of `s` that fits in `cols` terminal columns.
-fn fit(s: &str, cols: usize) -> String {
+pub(crate) fn fit(s: &str, cols: usize) -> String {
     let mut used = 0;
     s.chars()
         .take_while(|c| {
@@ -478,10 +510,15 @@ fn fit_tail(s: &str, cols: usize) -> String {
     format!("…{}", tail.into_iter().collect::<String>())
 }
 
+#[inline(never)]
+pub(crate) fn assistant_text(message: &Message) -> Option<String> {
+    matches!(message, Message::Assistant { .. }).then(|| message.text())
+}
+
 /// Where a resumed session left off: the last prompt and the end of the
 /// last reply, as dim lines.
-pub fn recap(messages: &[crate::message::Message]) -> Vec<String> {
-    use crate::message::{Block, Message};
+pub fn recap(messages: &[Message]) -> Vec<String> {
+    use crate::message::Block;
     let prompt = messages.iter().rev().find_map(|m| match m {
         Message::User { content } => {
             fn typed(b: &Block) -> Option<&str> {
@@ -505,10 +542,10 @@ pub fn recap(messages: &[crate::message::Message]) -> Vec<String> {
         }
         Message::Assistant { .. } => None,
     });
-    let reply = messages.iter().rev().find_map(|m| match m {
-        Message::Assistant { .. } => Some(m.text()).filter(|t| !t.trim().is_empty()),
-        Message::User { .. } => None,
-    });
+    let reply = messages
+        .iter()
+        .rev()
+        .find_map(|message| assistant_text(message).filter(|text| !text.trim().is_empty()));
     let mut out = Vec::new();
     if let Some(p) = prompt {
         out.push(format!("› {}", clip(p.trim(), 100)));
@@ -714,7 +751,7 @@ impl Term {
         self.last_output = Some((format!("{title} {detail}").trim_end().to_string(), text));
         // Lines queued while the tool ran, shown after its output.
         for line in std::mem::take(&mut self.held_notes) {
-            eprintln!("{}", self.dim(&line));
+            eprintln!("{}", self.dim(&term::clean(&line)));
         }
     }
 
@@ -742,7 +779,7 @@ impl Term {
     fn notice(&mut self, text: &str) {
         self.flush_reads();
         self.settle();
-        eprintln!("{}", self.dim(&term::clean(text)));
+        self.dim_line(&term::clean(text));
     }
 
     fn agents_running(&mut self, line: &str) {
@@ -816,6 +853,11 @@ impl FrontEnd for Term {
             Event::ToolStart { id, name, input } => self.tool_start(id, name, input),
             Event::ToolEnd(result) => self.tool_end(result),
             Event::Stopped(stop) => self.stopped(stop),
+            // Before the error prints, so it does not take a colour the
+            // half-written line left on. Plain output opened none and keeps
+            // its partial line as it was.
+            Event::TurnError(_) if self.md.color => self.settle(),
+            Event::TurnError(_) => self.unspin(),
             Event::Usage(usage) => self.usage(usage),
             Event::CommandLine(Some(line)) => self.thought = line.into(),
             Event::Notice(text) => self.notice(text),
@@ -849,12 +891,42 @@ impl FrontEnd for Term {
                 "queued: {} (the model sees it at its next step)",
                 clip(&line, 80)
             );
-            if self.tool.is_some() {
-                self.held_notes.push(note);
-            } else {
-                self.notice(&note);
-            }
+            self.note(note);
             self.queued.push(line);
+        }
+        let (follow_ups, recalls) = self
+            .keys
+            .as_mut()
+            .map(|k| (k.take_follow_ups(), k.take_recalls()))
+            .unwrap_or_default();
+        for line in follow_ups {
+            let note = format!("{} (runs when this turn ends)", clip(&line, 80));
+            let n = self.follow_ups.push(line);
+            self.note(format!("follow-up {n}: {note}"));
+        }
+        for _ in 0..recalls {
+            let n = self.follow_ups.len();
+            if let Some(text) = self.follow_ups.pull_last() {
+                self.note(format!("follow-up {n} back to edit: {}", clip(&text, 80)));
+                if let Some(k) = &mut self.keys {
+                    k.recall(text);
+                }
+            }
+        }
+        if stop {
+            // Text taken back to edit goes back in the queue, which waits.
+            let back = self
+                .keys
+                .as_mut()
+                .map(|k| k.take_recalled())
+                .unwrap_or_default();
+            for text in back {
+                self.follow_ups.push(text);
+            }
+            self.follow_ups.hold();
+        }
+        if let Some(k) = &mut self.keys {
+            k.queued = self.follow_ups.len();
         }
         stop
     }
@@ -879,6 +951,11 @@ impl FrontEnd for Term {
         self.settle();
         let color = self.color;
         let title = format!("{} {question}", self.paint(YELLOW, "?"));
+        term::notify(
+            self.keys.as_mut(),
+            self.notify,
+            term::Notification::Permission,
+        );
         let keys = self.keys.as_mut()?;
         let choices = options
             .iter()
@@ -900,6 +977,11 @@ impl FrontEnd for Term {
         let question = term::clean(question);
         self.settle();
         let mark = self.paint(YELLOW, "?");
+        term::notify(
+            self.keys.as_mut(),
+            self.notify,
+            term::Notification::Question,
+        );
         let Some(keys) = &mut self.keys else {
             return false;
         };
@@ -916,6 +998,64 @@ mod tests {
     use super::*;
     use axio_core::tool_status::BASH_EXIT_CODE_PREFIX;
     use serde_json::json;
+
+    /// A turn's front end whose keys come from the returned channel, with
+    /// one follow-up queued.
+    fn turn_with_a_follow_up() -> (std::sync::mpsc::Sender<Vec<u8>>, Term) {
+        let (tx, keys) = term::Keys::for_test();
+        let mut t = Term::new(Path::new("/tmp"), false, false);
+        t.keys = Some(keys);
+        t.follow_ups.push("later".into());
+        t.begin_turn();
+        (tx, t)
+    }
+
+    #[test]
+    fn a_follow_up_taken_back_with_up_survives_a_later_esc() {
+        let (tx, mut t) = turn_with_a_follow_up();
+        tx.send(b"\x1b[A".to_vec()).unwrap();
+        assert!(!t.interrupted());
+        assert!(t.follow_ups.is_empty(), "Up took it back to edit");
+        tx.send(b"\x1b".to_vec()).unwrap();
+        assert!(t.interrupted(), "Esc on a later poll stops the turn");
+        assert_eq!(t.follow_ups.next().as_deref(), None, "held after the stop");
+        t.follow_ups.release();
+        assert_eq!(t.follow_ups.next().as_deref(), Some("later"));
+    }
+
+    #[test]
+    fn a_follow_up_taken_back_with_up_survives_a_permission_question() {
+        let (tx, mut t) = turn_with_a_follow_up();
+        tx.send(b"\x1b[A".to_vec()).unwrap();
+        assert!(!t.interrupted());
+        // Down then Enter answer "No", the second choice; Esc comes after.
+        // Every key is sent first, so a wrong reader ends instead of waiting.
+        tx.send(b"\x1b[B\r".to_vec()).unwrap();
+        tx.send(b"\x1b".to_vec()).unwrap();
+        drop(tx);
+        let options = ["Yes".to_string(), "No".to_string()];
+        let answer = t.permission(Permission {
+            prompt: "Run `ls`?",
+            options: &options,
+            tool: None,
+        });
+        assert_eq!(answer, Some(1), "the taken-back text did not answer it");
+        assert!(t.interrupted());
+        t.follow_ups.release();
+        assert_eq!(t.follow_ups.next().as_deref(), Some("later"));
+    }
+
+    /// A turn that fails mid-line, as in a string in a code block, closes
+    /// the colours it opened before the error prints, so neither the error
+    /// nor the shell after it comes out green.
+    #[test]
+    fn a_failed_turn_settles_the_markdown_before_the_error() {
+        let mut term = Term::new(&std::env::temp_dir(), false, true);
+        term.set_theme(None);
+        term.event(Event::Text("```rust\nlet s = \"open"));
+        term.event(Event::TurnError("provider error"));
+        assert_eq!(term.md.flush(), "", "settled when the turn failed");
+    }
 
     fn tool_lines(
         name: &str,
