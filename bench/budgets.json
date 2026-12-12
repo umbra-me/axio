@@ -143,6 +143,41 @@
         "slack": 1.0,
         "what": "axio --version, wall time from Python"
       },
+      "print.start_to_request": {
+        "level": "warn",
+        "unit": "ms",
+        "margin": 0.5,
+        "slack": 5.0,
+        "what": "print process launch to the complete HTTP request body at the stub"
+      },
+      "print.reply_to_first_token": {
+        "level": "warn",
+        "unit": "ms",
+        "margin": 0.5,
+        "slack": 2.0,
+        "what": "first SSE write to the print text event on stdout"
+      },
+      "tui.turn.enter_to_request": {
+        "level": "warn",
+        "unit": "ms",
+        "margin": 0.5,
+        "slack": 2.0,
+        "what": "Enter at an idle prompt to the complete HTTP request body at the stub"
+      },
+      "tui.turn.reply_to_first_token": {
+        "level": "warn",
+        "unit": "ms",
+        "margin": 0.5,
+        "slack": 2.0,
+        "what": "first SSE write to the reply token on the terminal"
+      },
+      "tui.idle_wakeups": {
+        "level": "block",
+        "unit": "wakeups/s",
+        "margin": 0.25,
+        "slack": 1.0,
+        "what": "idle TUI wakeups per second over a paired five-second window"
+      },
       "tui.first_frame.prompt_ready": {
         "level": "block",
         "unit": "ms",
@@ -260,14 +295,14 @@
         "unit": "s",
         "margin": 0.15,
         "slack": 5.0,
-        "what": "clean build, from run.py reports"
+        "what": "clean release build where enabled, or clean builds from run.py reports"
       },
       "incremental.*": {
         "level": "warn",
         "unit": "s",
         "margin": 0.25,
         "slack": 0.25,
-        "what": "incremental rebuild, from run.py reports"
+        "what": "one-line release rebuild, or incremental builds from run.py reports"
       },
       "test.workspace": {
         "level": "warn",
