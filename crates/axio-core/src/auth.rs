@@ -13,6 +13,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+#[cfg(windows)]
+mod windows;
+
 static PATH: OnceLock<PathBuf> = OnceLock::new();
 
 /// Uses `home/auth.json`, folding in an older `mcp-auth.json` once.
@@ -156,7 +159,7 @@ fn change_held<T>(
     Ok(out)
 }
 
-/// Writes the whole file with 0600 permissions, in a 0700 folder when new.
+/// Writes the whole file with 0600 on Unix or a protected DACL on Windows.
 /// It goes to a file beside it that then takes its name, so a reader sees
 /// the old file or the new one, never one half written. Callers hold the
 /// lock ([`update`]).
@@ -169,14 +172,21 @@ pub fn write(path: &Path, all: &Map<String, Value>) -> Result<(), String> {
         .unwrap_or("auth.json");
     let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let temp = path.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
+    #[cfg(not(windows))]
+    let options = {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options
+    };
     let written = (|| {
+        #[cfg(windows)]
+        let mut f = windows::create(&temp).map_err(|e| format!("{}: {e}", temp.display()))?;
+        #[cfg(not(windows))]
         let mut f = options
             .open(&temp)
             .map_err(|e| format!("{}: {e}", temp.display()))?;
