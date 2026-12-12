@@ -247,6 +247,7 @@ fn theme(term: &mut ui::Term, home: &Path) {
         serde_json::json!(name),
         &format!("theme: {name}"),
     );
+    term.set_theme(Some(name));
     if name == "none" {
         term.color = false;
     }

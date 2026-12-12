@@ -16,4 +16,4 @@
 {"message":{"content":[{"id":"call-6","is_error":false,"output":"<WORK>/summary.txt","type":"tool_result"}],"role":"user"},"type":"message"}
 {"message":{"content":[{"id":"call-7","input":{"command":"printf 'deliberate failure\\n' >&2; exit 7"},"name":"Bash","type":"tool_call"}],"role":"assistant"},"type":"message"}
 {"message":{"content":[{"id":"call-7","is_error":true,"output":"deliberate failure\n[exit code 7]","type":"tool_result"}],"role":"user"},"type":"message"}
-{"message":{"content":[{"text":"**Field notes updated.**\nThe check exited with code 7.\n","type":"text"}],"role":"assistant"},"type":"message"}
+{"message":{"content":[{"text":"**Field notes updated.**\n```rust\nlet code = 7; // from \"check\"\n```\nThe check exited with code 7.\n","type":"text"}],"role":"assistant"},"type":"message"}

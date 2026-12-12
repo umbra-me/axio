@@ -806,6 +806,8 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
             (term, raw, interactive::ModelCache::new())
         }
     };
+    // Live speed is part of the default status line only. A settings file
+    // that sets statusLine keeps the spinner it has today.
     term.live_speed = status_line.after_turn.is_none();
     agent.start(source, &mut term)?;
     eprintln!(
@@ -1055,6 +1057,7 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                 if let Ok(c) = settings::Settings::load(&home, project.as_deref()) {
                     status_line = c.status_line;
                     term.live_speed = status_line.after_turn.is_none();
+                    term.set_theme(c.theme.as_deref());
                 }
             }
             ("/rewind", _) => {
