@@ -695,6 +695,37 @@ struct Later {
 }
 
 impl Prepared {
+    /// Whether to echo input on the terminal while startup runs in a worker.
+    pub fn background_startup(&self) -> bool {
+        let Some(later) = &self.pending else {
+            return false;
+        };
+        // A worker leaves its stack and allocator pages resident after it exits.
+        // Keep the plain case on this thread, still after the first paint.
+        self.sources.project.is_some()
+            || !self.sources.imported.is_empty()
+            || later.client_mcp.is_some()
+            || [later.base.as_ref(), later.append.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|value| value.starts_with('@'))
+            || [
+                "skills",
+                "commands",
+                "plugins",
+                "agents",
+                "mcp.json",
+                "AGENTS.md",
+            ]
+            .iter()
+            .any(|path| self.sources.home.join(path).exists())
+            || self
+                .agent
+                .cwd
+                .ancestors()
+                .any(|dir| dir.join("AGENTS.md").exists() || dir.join("CLAUDE.md").exists())
+    }
+
     /// Loads the deferred startup context before accepting a prompt.
     pub fn finish(&mut self, host: &mut dyn SetupHost) -> Result<(), String> {
         if let Some(later) = self.pending.take() {
@@ -1295,6 +1326,35 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_prompt_does_not_need_a_startup_worker() {
+        let d = Dir::new("plain-prompt");
+        let (home, work) = (d.0.join("home"), d.0.join("work"));
+        std::fs::create_dir_all(&work).unwrap();
+        let open = |system_prompt| {
+            let options = Options {
+                interactive: true,
+                no_session: true,
+                system_prompt,
+                ..Options::default()
+            };
+            let Opened::Ready(p) = prepare(&home, &work, &options, &mut Script::default()).unwrap()
+            else {
+                panic!("ready");
+            };
+            p
+        };
+        let mut plain = open(Some("Keep it short.".into()));
+        assert!(!plain.background_startup());
+        assert!(plain.agent.system.is_empty());
+        plain.finish(&mut Script::default()).unwrap();
+        assert!(plain.agent.system.starts_with("Keep it short."));
+
+        assert!(open(Some("@prompt.md".into())).background_startup());
+        d.write("home/mcp.json", "{}");
+        assert!(open(None).background_startup());
+    }
+
+    #[test]
     fn an_interactive_open_leaves_instructions_and_skills_for_after_the_frame() {
         let d = Dir::new("defer-frame");
         let (home, work) = (d.0.join("home"), d.0.join("work"));
@@ -1343,6 +1403,7 @@ mod tests {
             p.library.skills.is_empty(),
             "skills wait until after the first frame"
         );
+        assert!(p.background_startup());
         let mut interactive = p;
         interactive.finish(&mut Script::default()).unwrap();
         assert!(interactive.agent.system.contains("Prioritise tests."));

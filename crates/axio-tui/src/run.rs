@@ -952,7 +952,7 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
         late.painted = true;
     }
     let mut initial_key = None;
-    let finished = if late.painted {
+    let finished = if late.painted && prepared.background_startup() {
         std::thread::scope(|scope| {
             let loading = scope.spawn(|| prepared.finish(&mut late));
             let keys = term.keys.as_mut().expect("keys");
