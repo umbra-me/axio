@@ -160,6 +160,7 @@ pub const COMMANDS: &[Command] = &[
     command_offered("agent", &[], &["--attached"], false),
     command("acp", &[], &["--profile", "--trust"]),
     command("update", &[], &["--check"]),
+    command("doctor", &[], &[]),
     command(
         "settings",
         &["get", "set", "list", "path"],
