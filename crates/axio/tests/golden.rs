@@ -426,6 +426,34 @@ fn golden_cli_session() {
         "\"created_ms\":0",
         1,
     );
+    // Edit and Write record the identity assigned by the local filesystem.
+    // Check the pair before replacing just its numbers in the byte snapshot.
+    let session: String = session
+        .split_inclusive('\n')
+        .map(|line| {
+            if !line.starts_with(r#"{"type":"change","#) {
+                return line.to_owned();
+            }
+            let change: Value = serde_json::from_str(line).unwrap();
+            let [device, inode]: [u64; 2] = serde_json::from_value(change["file"].clone()).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let name = change["path"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("<WORK>/")
+                    .unwrap();
+                let file = fs::metadata(work.join(name)).unwrap();
+                assert_eq!((device, inode), (file.dev(), file.ino()));
+            }
+            line.replacen(
+                &format!(r#""file":[{device},{inode}]"#),
+                r#""file":[0,0]"#,
+                1,
+            )
+        })
+        .collect();
     let stdout = normalize_json(
         &stdout.replace(&json_string_contents(path.to_str().unwrap()), "<SESSION>"),
         &home,

@@ -27,6 +27,8 @@ const DIFF_FILE_LIMIT: u64 = 1024 * 1024;
 const INVALID_PARAMS: i64 = -32602;
 const NOT_FOUND: i64 = -32601;
 const INTERNAL: i64 = -32603;
+/// ACP's "authentication required".
+const AUTH_REQUIRED: i64 = -32000;
 
 /// Builds a session's agent for a folder: the session id to continue, if
 /// any, and the client's MCP servers in `mcp.json` form.
@@ -475,7 +477,21 @@ impl Server {
         let Some(s) = self.sessions.get_mut(&sid) else {
             return reply(Err((INVALID_PARAMS, format!("no session {sid}"))));
         };
+        // The handshake and sessions need no sign-in, so a client can list
+        // and load them; a turn does.
+        if let Some(hint) = s.agent.sign_in_hint() {
+            return reply(Err((AUTH_REQUIRED, hint)));
+        }
         let (text, attached) = content(&params["prompt"]);
+        let (name, focus) = crate::skills::split_command(&text);
+        let compact = (name == "/compact").then(|| focus.to_string());
+        let blocks = params["prompt"].as_array().into_iter().flatten();
+        if compact.is_some() && blocks.clone().any(|b| b["type"] != "text") {
+            return reply(Err((
+                INVALID_PARAMS,
+                "/compact takes text only; attach files and images to a prompt".into(),
+            )));
+        }
         let mode = s.agent.permissions().mode;
         if let Ok(mut r) = peer.running.lock() {
             *r = Some(sid.clone());
@@ -504,8 +520,8 @@ impl Server {
             cost: s.agent.spent(),
             agents: HashMap::new(),
         };
-        let result = if text.trim() == "/compact" {
-            s.agent.compact("manual", &mut turn).map(|_| ())
+        let result = if let Some(focus) = compact {
+            s.agent.compact("manual", &focus, &mut turn).map(|_| ())
         } else {
             match crate::skills::command(&s.library, &text) {
                 Some(Err(e)) => Err(e),
@@ -858,7 +874,8 @@ fn set_option(a: &mut Agent, key: &str, value: &Value) -> Result<(), (i64, Strin
 /// Commands and invocable skills, and the built-in /compact.
 fn commands(lib: &Library) -> Value {
     let mut out = vec![json!({"name": "compact",
-        "description": "Summarise the conversation to free context"})];
+        "description": "Summarise the conversation to free context",
+        "input": {"hint": "what to focus on"}})];
     for c in &lib.commands {
         out.push(json!({"name": c.name, "description": c.description,
                         "input": {"hint": "arguments"}}));
@@ -1400,25 +1417,16 @@ fn list(home: &Path, params: &Value) -> Value {
     const PAGE: usize = 50;
     let dirs: Vec<PathBuf> = match params["cwd"].as_str() {
         Some(c) => vec![crate::session::dir_for(home, Path::new(c))],
-        None => std::fs::read_dir(home.join("sessions"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect(),
+        None => crate::session::folders(home),
     };
     let mut rows: Vec<(std::time::SystemTime, Value)> = Vec::new();
     for dir in dirs {
         for s in crate::session::recent(&dir, usize::MAX) {
-            let Some(cwd) = header_cwd(&s.path) else {
+            let Some(cwd) = s.cwd.clone() else {
                 continue;
             };
-            let title: String = s
-                .first_prompt
-                .lines()
-                .next()
-                .unwrap_or("")
+            let label = s.label();
+            let title: String = crate::session::plain(label.lines().next().unwrap_or(""))
                 .chars()
                 .take(80)
                 .collect();
@@ -1445,17 +1453,6 @@ fn list(home: &Path, params: &Value) -> Value {
         out["nextCursor"] = json!((start + PAGE).to_string());
     }
     out
-}
-
-/// The folder a session was started in, from its header line.
-fn header_cwd(path: &Path) -> Option<String> {
-    use std::io::BufRead;
-    let mut first = String::new();
-    std::io::BufReader::new(std::fs::File::open(path).ok()?)
-        .read_line(&mut first)
-        .ok()?;
-    let v: Value = serde_json::from_str(&first).ok()?;
-    Some(v["cwd"].as_str()?.to_string())
 }
 
 /// For hooks run outside a prompt (SessionStart, SessionEnd).
@@ -1703,6 +1700,57 @@ mod tests {
         );
         let said = c.updates("agent_message_chunk");
         assert_eq!(said.last().unwrap()["content"]["text"], "done");
+    }
+
+    /// What the compaction requests of `compact_takes_a_focus_and_text_only`
+    /// asked for.
+    static SUMMARIES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    #[test]
+    fn compact_takes_a_focus_and_text_only() {
+        let dir = temp("compact");
+        let mut c = Client::start(&dir, |req| {
+            if req.system.contains("compaction") {
+                SUMMARIES.lock().unwrap().push(req.messages[0].text());
+                return reply(Stop::EndTurn, vec![text("<summary>old work</summary>")]);
+            }
+            reply(Stop::EndTurn, vec![text("ok")])
+        });
+        let sid = c.new_session(&dir);
+        let prompt = |sid: &str, blocks: Value| json!({"sessionId": sid, "prompt": blocks});
+        c.call(
+            "session/prompt",
+            prompt(&sid, json!([{"type": "text", "text": "start"}])),
+        );
+        let r = c.call(
+            "session/prompt",
+            prompt(
+                &sid,
+                json!([{"type": "text", "text": "/compact\nfocus on the parser"}]),
+            ),
+        );
+        assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
+        let asked = SUMMARIES.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1, "a newline separates the focus: {asked:?}");
+        assert!(asked[0].contains("focus on the parser"), "{asked:?}");
+
+        c.call(
+            "session/prompt",
+            prompt(&sid, json!([{"type": "text", "text": "more"}])),
+        );
+        let r = c.call(
+            "session/prompt",
+            prompt(
+                &sid,
+                json!([
+                    {"type": "text", "text": "/compact keep this"},
+                    {"type": "image", "mimeType": "image/png", "data": "iVBORw=="}
+                ]),
+            ),
+        );
+        let error = r["error"]["message"].as_str().unwrap_or_default();
+        assert!(error.contains("/compact takes text only"), "{r}");
+        assert_eq!(SUMMARIES.lock().unwrap().len(), 1, "nothing compacted");
     }
 
     #[test]

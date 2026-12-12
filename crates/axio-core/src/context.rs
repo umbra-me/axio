@@ -1,9 +1,11 @@
 use crate::message::Block;
 use std::path::{Path, PathBuf};
 
-const BASE: &str = "You are a coding agent in axio, a minimal harness. Use Bash for ls, find, git, builds and tests. Prefer rg in Bash. Read before edits. Prefer Edit over Write on existing files. Don't reread after a successful edit. Claim done, fixed or tested only with tool evidence. Be brief and cite file paths.
+/// axio's role, which `--system-prompt` replaces.
+const ROLE: &str = "You are a coding agent in axio, a minimal harness. Use Bash for ls, find, git, builds and tests. Prefer rg in Bash. Read before edits. Prefer Edit over Write on existing files. Don't reread after a successful edit. Claim done, fixed or tested only with tool evidence. Be brief and cite file paths.";
 
-AGENTS.md or CLAUDE.md governs its tree. Files from filesystem root to cwd follow. When working elsewhere, check for AGENTS.md there. The user's direct requests win, then deeper files.";
+/// How AGENTS.md files apply, kept whatever replaces [`ROLE`].
+const RULES: &str = "AGENTS.md or CLAUDE.md governs its tree. Files from filesystem root to cwd follow. When working elsewhere, check for AGENTS.md there. The user's direct requests win, then deeper files.";
 
 /// The media type of an image file axio can attach, by its extension.
 pub fn image_type(path: &Path) -> Option<&'static str> {
@@ -156,7 +158,7 @@ pub fn home() -> PathBuf {
     )
 }
 
-fn user_home() -> Option<PathBuf> {
+pub(crate) fn user_home() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
@@ -215,8 +217,22 @@ pub fn files(cwd: &Path) -> Vec<(PathBuf, String)> {
 
 const SUB_AGENT: &str = "You are a sub-agent in axio, a minimal coding agent harness. Another agent gave you the task in the first message. You cannot ask it questions, so make reasonable choices and say what you assumed. Use only the tools you have. Only say something is done, fixed or tested when tool output shows it. Your final reply is all the other agent receives: answer the task completely and concisely, and name files by their paths.";
 
-pub fn system_prompt(cwd: &Path, skills: Option<&str>) -> String {
-    let mut prompt = BASE.to_string();
+/// The main agent's system prompt. `base` replaces axio's role and `append`
+/// follows the rules for AGENTS.md files; the rules, skills, project
+/// instructions and place always stay.
+pub fn system_prompt(
+    cwd: &Path,
+    skills: Option<&str>,
+    base: Option<&str>,
+    append: Option<&str>,
+) -> String {
+    let mut prompt = base.map_or(ROLE, str::trim).to_string();
+    prompt.push_str("\n\n");
+    prompt.push_str(RULES);
+    if let Some(append) = append {
+        prompt.push_str("\n\n");
+        prompt.push_str(append.trim());
+    }
     if let Some(skills) = skills {
         prompt.push_str("\n\n");
         prompt.push_str(skills);
@@ -225,6 +241,16 @@ pub fn system_prompt(cwd: &Path, skills: Option<&str>) -> String {
     prompt.push_str(&place(cwd));
     prompt
 }
+/// A `--system-prompt` value or its setting: the text, or the file `@path`
+/// names, relative to `cwd`.
+pub fn prompt_text(value: &str, cwd: &Path) -> Result<String, String> {
+    let Some(name) = value.strip_prefix('@') else {
+        return Ok(value.to_string());
+    };
+    let path = crate::path::resolve(cwd, name);
+    std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// `/init`: asks the model to write or improve the project's AGENTS.md.
 pub fn init_prompt(root: &Path, extra: &str) -> String {
     let mut p = format!(
@@ -454,6 +480,78 @@ mod tests {
             }
         );
         assert_eq!(got[0].1, "attached Screen shot.PNG · image, 1 KB");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The prompt for a folder holding an AGENTS.md, and where in the
+    /// default prompt the rules for AGENTS.md files and the project's own
+    /// instructions start.
+    fn prompts(name: &str) -> (PathBuf, String, usize, usize) {
+        let dir = std::env::temp_dir().join(format!("axio-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("AGENTS.md"), "Indent with tabs.").unwrap();
+        let default = system_prompt(&dir, None, None, None);
+        let rules = default
+            .find("AGENTS.md or CLAUDE.md governs its tree")
+            .unwrap();
+        let project = default.find("\n\n<project-instructions").unwrap();
+        (dir, default, rules, project)
+    }
+
+    #[test]
+    fn a_replaced_prompt_keeps_the_agents_md_rules_and_the_place() {
+        let (dir, default, rules, _) = prompts("replace");
+        assert!(default.starts_with("You are a coding agent in axio"));
+        let replaced = system_prompt(&dir, None, Some("You review code."), None);
+        assert_eq!(
+            replaced,
+            format!("You review code.\n\n{}", &default[rules..]),
+            "only the role changes"
+        );
+        assert!(replaced.contains("The user's direct requests win, then deeper files"));
+        assert!(replaced.contains("Indent with tabs."));
+        assert!(replaced.contains("\nDate: "));
+        assert!(replaced.contains(&format!("Working directory: {}", dir.display())));
+        let skills = system_prompt(&dir, Some("Skills: none"), Some("You review code."), None);
+        assert!(skills.contains("then deeper files.\n\nSkills: none\n\n<project-instructions"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_appended_prompt_follows_the_agents_md_rules() {
+        let (dir, default, rules, project) = prompts("append");
+        let appended = system_prompt(&dir, None, None, Some("Answer in French."));
+        assert_eq!(
+            appended,
+            format!(
+                "{}\n\nAnswer in French.{}",
+                &default[..project],
+                &default[project..]
+            )
+        );
+        let both = system_prompt(&dir, None, Some("You review code."), Some("Be brief."));
+        assert_eq!(
+            both,
+            format!(
+                "You review code.\n\n{}\n\nBe brief.{}",
+                &default[rules..project],
+                &default[project..]
+            )
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prompt_text_reads_an_at_file() {
+        let dir = std::env::temp_dir().join(format!("axio-prompt-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("role.md"), "You review code.\n").unwrap();
+        assert_eq!(prompt_text("@role.md", &dir).unwrap(), "You review code.\n");
+        assert_eq!(prompt_text("plain words", &dir).unwrap(), "plain words");
+        let missing = prompt_text("@gone.md", &dir).unwrap_err();
+        assert!(missing.contains("gone.md"), "{missing}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

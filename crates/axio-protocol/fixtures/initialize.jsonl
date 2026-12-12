@@ -1,0 +1,5 @@
+{"jsonrpc":"2.0","protocolVersion":1,"id":1,"method":"initialize","params":{"clientInfo":{"name":"axio-ios","version":"0.1.0"},"protocolVersion":1,"purpose":"remote"}}
+{"jsonrpc":"2.0","protocolVersion":1,"id":1,"result":{"_meta":{"axio":{"device":{"id":"d_8c41e0b29f7a1d35","name":"iPhone"},"host":{"id":"h_3f9a1c0e7b2d4a6f","name":"studio-mac"},"limits":{"maxFrame":1048576,"promptText":65536,"ringEvents":2000,"toolOutput":16384}}},"agentCapabilities":{"_meta":{"axio":{"history":true,"newSession":true,"projects":true,"steer":true}}},"agentInfo":{"name":"axio","title":"Axio","version":"0.15.0"},"authMethods":[],"protocolVersion":1}}
+{"jsonrpc":"2.0","protocolVersion":1,"id":2,"method":"_axio/ping","params":{}}
+{"jsonrpc":"2.0","protocolVersion":1,"id":2,"result":{}}
+{"jsonrpc":"2.0","protocolVersion":1,"id":3,"error":{"code":-32001,"message":"Unsupported protocol version","data":{"reason":"unsupported_version","supported":[1,1]}}}

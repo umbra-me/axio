@@ -51,7 +51,7 @@ pub fn start(cwd: &Path, input: &Value) -> Result<String, String> {
     // cannot write through it on Windows.
     let out = crate::private::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
     let err = out.try_clone().map_err(|e| e.to_string())?;
-    let mut cmd = crate::sandbox::bash(command);
+    let mut cmd = crate::sandbox::bash(command, cwd)?;
     cmd.current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(out)

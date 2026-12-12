@@ -69,6 +69,15 @@ impl Fixture {
         );
     }
 
+    /// A saved key, so a run with no prompt gets as far as finding none
+    /// instead of stopping at the sign-in hint. No request is made.
+    fn signed_in(&self) {
+        self.write(
+            "axio-home/auth.json",
+            r#"{"anthropic": {"apiKey": "never-sent"}}"#,
+        );
+    }
+
     fn command(&self) -> Command {
         let mut axio = Command::new(env!("CARGO_BIN_EXE_axio"));
         axio.current_dir(self.work())
@@ -143,6 +152,7 @@ impl Drop for Fixture {
 fn startup_notices_keep_their_order_and_bytes() {
     let f = Fixture::new("notices");
     f.noisy();
+    f.signed_in();
 
     // Trusted for this run: every notice, in startup's order, before the
     // prompt is found missing.
@@ -177,6 +187,86 @@ fn startup_notices_keep_their_order_and_bytes() {
         !f.home().join("trust.json").exists(),
         "a run that cannot ask records nothing"
     );
+}
+
+#[test]
+fn mcp_commands_round_trip_without_revealing_environment() {
+    let f = Fixture::new("mcp-config");
+    f.write(
+        "axio-home/mcp.json",
+        r#"{"extra":42,"mcpServers":{
+        "legacy":{"command":"old","enabled":false,"env":{"KEY":"literal-value"}}
+    }}"#,
+    );
+    let run = |args: &[&str]| {
+        let out = f.run(args, "");
+        assert!(out.status.success(), "{}", f.text(&out.stderr));
+        let text = f.text(&out.stdout);
+        assert!(!text.contains("literal-value") && !text.contains("${KEY}"));
+        text
+    };
+    let read =
+        |file| serde_json::from_slice::<Value>(&fs::read(f.root.join(file)).unwrap()).unwrap();
+    run(&[
+        "mcp",
+        "add",
+        "local",
+        "--env",
+        "KEY",
+        "--",
+        "stub",
+        "--flag",
+        "two words",
+    ]);
+    let user = read("axio-home/mcp.json");
+    assert_eq!(user["extra"], 42);
+    assert_eq!(
+        user["mcpServers"]["local"],
+        json!({
+            "command":"stub","args":["--flag","two words"],"env":{"KEY":"${KEY}"}
+        })
+    );
+    assert!(!f.work().join(".mcp.json").exists());
+
+    run(&["mcp", "add", "--project", "local", "--", "project-stub"]);
+    assert_eq!(
+        read("work/.mcp.json")["mcpServers"]["local"]["command"],
+        "project-stub"
+    );
+    assert_eq!(read("axio-home/mcp.json"), user);
+    run(&["mcp", "disable", "local"]);
+    assert!(run(&["mcp", "list"]).contains("local  disabled"));
+    assert!(run(&["mcp", "list", "--project"]).contains("local  project-stub"));
+    run(&["mcp", "enable", "local"]);
+    assert_eq!(
+        read("axio-home/mcp.json")["mcpServers"]["local"],
+        user["mcpServers"]["local"]
+    );
+    run(&["mcp", "enable", "legacy"]);
+    assert!(run(&["mcp", "list"]).contains("legacy  old"));
+    run(&["mcp", "remove", "--project", "local"]);
+    assert!(read("work/.mcp.json")["mcpServers"]["local"].is_null());
+    assert_eq!(
+        read("axio-home/mcp.json")["mcpServers"]["local"],
+        user["mcpServers"]["local"]
+    );
+}
+
+#[test]
+fn concurrent_mcp_adds_preserve_both_entries() {
+    let f = Fixture::new("mcp-concurrent");
+    std::thread::scope(|scope| {
+        for name in ["one", "two"] {
+            let f = &f;
+            scope.spawn(move || {
+                let out = f.run(&["mcp", "add", name, "--", "stub"], "");
+                assert!(out.status.success(), "{}", f.text(&out.stderr));
+            });
+        }
+    });
+    let out = f.run(&["mcp", "list"], "");
+    assert!(out.status.success(), "{}", f.text(&out.stderr));
+    assert_eq!(f.text(&out.stdout), "one  stub\ntwo  stub\n");
 }
 
 #[test]
@@ -284,6 +374,7 @@ fn saved_sessions(f: &Fixture) {
 #[test]
 fn the_session_picker_keeps_its_prompt_and_errors() {
     let f = Fixture::new("pick");
+    f.signed_in();
     let empty = f.run(&["-p", "-r", "--no-session"], "1\n");
     assert_eq!(
         f.text(&empty.stderr),

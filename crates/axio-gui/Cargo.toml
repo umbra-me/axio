@@ -18,6 +18,7 @@ axio-core = { path = "../axio-core", features = ["ordered-json"] }
 # features match GPUI's own examples.
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
+serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.149"
 
 [dev-dependencies]

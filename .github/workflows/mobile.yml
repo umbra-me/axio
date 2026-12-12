@@ -1,0 +1,53 @@
+name: mobile
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths: &mobile-paths
+      - "crates/axio-protocol/**"
+      - "crates/axio-remote/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/mobile.yml"
+  push:
+    branches: [main]
+    paths: *mobile-paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check-linux:
+    name: mobile check (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps: &check-steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: mobile
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo fmt -p axio-protocol -p axio-remote -- --check
+      - run: cargo clippy -p axio-protocol -p axio-remote --all-targets --all-features --locked -- -D warnings
+      - run: cargo test -p axio-protocol -p axio-remote --all-features --locked
+
+  check-macos:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'full-ci')
+    name: mobile check (macos-latest)
+    needs: check-linux
+    runs-on: macos-latest
+    steps: *check-steps
+
+  check-windows:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'full-ci')
+    name: mobile check (windows-latest)
+    runs-on: windows-latest
+    steps: *check-steps
