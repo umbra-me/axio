@@ -2,7 +2,7 @@ name: pull request artifacts
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
 
 permissions:
   contents: read
@@ -19,11 +19,14 @@ jobs:
   # builds every commit through dev-release. scripts/build-scope.sh holds
   # the list; this runs the base branch's copy, so a pull request cannot
   # change the rule for its own run. A label other than ci:build skips every
-  # job, so the run ends skipped and axd never picks it as a build.
+  # job, so the run ends skipped and axd never picks it as a build. A draft
+  # builds only with ci:build; it builds when marked ready.
   scope:
     if: >-
       github.repository == 'axio-sh/axio' &&
-      (github.event.action != 'labeled' || github.event.label.name == 'ci:build')
+      (github.event.action == 'labeled' && github.event.label.name == 'ci:build' ||
+       github.event.action != 'labeled' &&
+       (!github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'ci:build')))
     runs-on: ubuntu-latest
     outputs:
       build: ${{ steps.scope.outputs.build }}

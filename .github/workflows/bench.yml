@@ -1,12 +1,15 @@
 name: bench
 
-# The pull request against main on one runner, in one job: both are built in
-# release mode and measured in alternating rounds (bench/compare.py). Size,
-# start-up, memory and terminal latency block; build time only warns. Size and
-# memory are also held to bench/ratchet.json, which only goes down.
-# Docs- and config-only changes skip it, as in ci.yml.
+# One runner compares two release builds in alternating rounds, with a
+# shared five-second idle-wakeup sample in each round. A normal PR should
+# take 11–14 minutes, including four warm one-line rebuilds per tree.
+# Clean build times are reported on main, nightly, and for build-input changes.
+# New wall-time rows warn. Idle wakeups, the existing runtime budgets, and
+# bench/ratchet.json still gate the job.
+# Drafts run when marked ready or labelled full-ci.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths-ignore:
       - "*.md"
       - "docs/**"
@@ -15,34 +18,52 @@ on:
       - "NOTICE*"
       - ".github/ISSUE_TEMPLATE/**"
       - ".github/pull_request_template.md"
+  push:
+    branches: [main]
+    paths-ignore:
+      - "*.md"
+      - "docs/**"
+      - "cliff.toml"
+      - "LICENSE*"
+      - "NOTICE*"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".github/pull_request_template.md"
+  schedule:
+    - cron: "17 3 * * *"
   workflow_dispatch:
     inputs:
       base:
         description: Branch to compare the selected ref with
         default: main
       rounds:
-        description: Alternating rounds (about 32 s each)
+        description: Alternating runtime rounds (about 39 s each)
         default: "10"
 
 permissions:
   contents: read
 
 concurrency:
-  group: bench-${{ github.ref }}
-  cancel-in-progress: true
+  # Finish a running main comparison and keep just the newest pending push.
+  # Scheduled and manual samples each need their own run.
+  group: bench-${{ (github.event_name == 'pull_request' || github.event_name == 'push') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   compare:
     # Linux only: it runs every measure (the terminal ones need a pty, which
     # Windows lacks), and one job keeps the queue short. Hosted runners are
     # free for this public repository, macOS included.
+    if: >-
+      github.event_name != 'pull_request' ||
+      !github.event.pull_request.draft ||
+      contains(github.event.pull_request.labels.*.name, 'full-ci')
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The base comes from this history: the merge commit's first parent
-          # on a pull request, origin/<base> on a manual run.
+          # Compare with the first parent on PRs, main and nightly runs.
+          # A manual run can choose an origin branch.
           fetch-depth: 0
           persist-credentials: false
       # rust-toolchain.toml pins the compiler; rustup installs it here.
@@ -50,16 +71,25 @@ jobs:
       - run: python3 -m unittest discover -s bench
       - name: Check out the base
         env:
-          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || format('origin/{0}', inputs.base) }}
+          BASE: ${{ github.event_name == 'workflow_dispatch' && format('origin/{0}', inputs.base) || 'HEAD^1' }}
         run: |
           git worktree add --detach "$RUNNER_TEMP/base" "$BASE"
           git -C "$RUNNER_TEMP/base" log -1 --format='base: %h %s'
           git log -1 --format='head: %h %s'
-      # Both trees build into ./target, so the dependencies build once.
       - name: Compare
         env:
+          BASE: ${{ github.event_name == 'workflow_dispatch' && format('origin/{0}', inputs.base) || 'HEAD^1' }}
           ROUNDS: ${{ inputs.rounds || '10' }}
-        run: python3 bench/compare.py --base-tree "$RUNNER_TEMP/base" --head-tree . --rounds "$ROUNDS" --out "$RUNNER_TEMP/compare.json"
+          ON_MAIN: ${{ github.ref == 'refs/heads/main' }}
+        run: |
+          clean=()
+          if [[ "$ON_MAIN" == true ]] || ! git diff --quiet "$BASE" HEAD -- \
+            ':(glob)**/Cargo.toml' ':(glob)**/Cargo.lock' ':(glob)**/rust-toolchain' ':(glob)**/rust-toolchain.toml'; then
+            clean+=(--clean-release)
+          fi
+          python3 bench/compare.py --base-tree "$RUNNER_TEMP/base" --head-tree . \
+            --rounds "$ROUNDS" --build-runs 4 "${clean[@]}" \
+            --ratchet bench/ratchet.json --out "$RUNNER_TEMP/compare.json"
       # The head against bench/ratchet.json: size and memory may not grow
       # past what is held, and what is held only goes down without a reason.
       - name: Ratchets

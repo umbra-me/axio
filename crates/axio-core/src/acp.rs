@@ -27,6 +27,8 @@ const DIFF_FILE_LIMIT: u64 = 1024 * 1024;
 const INVALID_PARAMS: i64 = -32602;
 const NOT_FOUND: i64 = -32601;
 const INTERNAL: i64 = -32603;
+/// ACP's "authentication required".
+const AUTH_REQUIRED: i64 = -32000;
 
 /// Builds a session's agent for a folder: the session id to continue, if
 /// any, and the client's MCP servers in `mcp.json` form.
@@ -72,6 +74,8 @@ impl Peer {
     }
 
     fn send(&self, v: &Value) {
+        #[cfg(feature = "ordered-json")]
+        let v = crate::sorted_json(v);
         if let Ok(mut o) = self.out.lock()
             && writeln!(o, "{v}").and_then(|_| o.flush()).is_err()
         {
@@ -473,6 +477,11 @@ impl Server {
         let Some(s) = self.sessions.get_mut(&sid) else {
             return reply(Err((INVALID_PARAMS, format!("no session {sid}"))));
         };
+        // The handshake and sessions need no sign-in, so a client can list
+        // and load them; a turn does.
+        if let Some(hint) = s.agent.sign_in_hint() {
+            return reply(Err((AUTH_REQUIRED, hint)));
+        }
         let (text, attached) = content(&params["prompt"]);
         let mode = s.agent.permissions().mode;
         if let Ok(mut r) = peer.running.lock() {
@@ -1398,25 +1407,16 @@ fn list(home: &Path, params: &Value) -> Value {
     const PAGE: usize = 50;
     let dirs: Vec<PathBuf> = match params["cwd"].as_str() {
         Some(c) => vec![crate::session::dir_for(home, Path::new(c))],
-        None => std::fs::read_dir(home.join("sessions"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect(),
+        None => crate::session::folders(home),
     };
     let mut rows: Vec<(std::time::SystemTime, Value)> = Vec::new();
     for dir in dirs {
         for s in crate::session::recent(&dir, usize::MAX) {
-            let Some(cwd) = header_cwd(&s.path) else {
+            let Some(cwd) = s.cwd.clone() else {
                 continue;
             };
-            let title: String = s
-                .first_prompt
-                .lines()
-                .next()
-                .unwrap_or("")
+            let label = s.label();
+            let title: String = crate::session::plain(label.lines().next().unwrap_or(""))
                 .chars()
                 .take(80)
                 .collect();
@@ -1443,17 +1443,6 @@ fn list(home: &Path, params: &Value) -> Value {
         out["nextCursor"] = json!((start + PAGE).to_string());
     }
     out
-}
-
-/// The folder a session was started in, from its header line.
-fn header_cwd(path: &Path) -> Option<String> {
-    use std::io::BufRead;
-    let mut first = String::new();
-    std::io::BufReader::new(std::fs::File::open(path).ok()?)
-        .read_line(&mut first)
-        .ok()?;
-    let v: Value = serde_json::from_str(&first).ok()?;
-    Some(v["cwd"].as_str()?.to_string())
 }
 
 /// For hooks run outside a prompt (SessionStart, SessionEnd).
