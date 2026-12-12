@@ -24,6 +24,7 @@ mod interactive;
 mod markdown;
 mod menu;
 mod panels;
+mod queue;
 mod run;
 
 pub use run::builtin_slash_commands;
