@@ -395,6 +395,7 @@ fn read_prompt(
     queue: &mut Queue,
     cycle: &mut dyn FnMut(&mut Agent) -> String,
     agent: &mut Agent,
+    pastes: &std::path::Path,
     raw: &term::RawMode,
 ) -> Input {
     let mut status = std::mem::take(&mut editor.footer);
@@ -483,6 +484,18 @@ fn read_prompt(
                 status = cycle(agent);
                 editor.footer = with_queue(&status, queue);
             }
+            editor::Outcome::PasteImage => match crate::paste::from_clipboard(pastes) {
+                Ok(path) => {
+                    editor.handle(term::Key::Paste(path));
+                }
+                Err(note) => {
+                    print!("\r\x1b[J\x1b[2m{note}\x1b[0m\n");
+                    drawn = editor.layout(width);
+                    print!("{}", drawn.redraw(0));
+                    let _ = io::stdout().flush();
+                    continue;
+                }
+            },
             editor::Outcome::Compose if !keys.can_compose() => {}
             editor::Outcome::Redraw | editor::Outcome::Compose => {
                 if outcome == editor::Outcome::Compose {
@@ -610,6 +623,12 @@ const BUILTINS: &[(&str, &str, &str, &str)] = &[
         "Session",
     ),
     ("history", "", "pick a prompt you typed before", "Session"),
+    (
+        "paste",
+        "",
+        "paste a clipboard image (or Ctrl-V)",
+        "Session",
+    ),
     (
         "queue",
         "[clear]",
@@ -878,6 +897,7 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                 &mut term.follow_ups,
                 &mut cycle,
                 &mut agent,
+                &sessions,
                 &raw,
             ) {
                 Input::Line(line) => {
@@ -899,6 +919,15 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
             if let Some(command) = shell_command(input) {
                 let result = run_shell(command, &agent.cwd, &mut term);
                 shell_notes.push(tools::shell_note(command, &result));
+            }
+            continue;
+        }
+        if crate::paste::command(input) {
+            match crate::paste::from_clipboard(&sessions) {
+                Ok(path) => {
+                    editor.handle(term::Key::Paste(path));
+                }
+                Err(note) => eprintln!("{}", term.dim(note)),
             }
             continue;
         }
@@ -1476,5 +1505,17 @@ mod tests {
         assert_eq!(shell_command("!"), None, "nothing to run");
         assert_eq!(shell_command("!   "), None);
         assert_eq!(shell_command("why does !x fail"), None);
+    }
+
+    #[test]
+    fn paste_is_listed_with_the_commands() {
+        let about = command_list(&skills::Library::default())
+            .into_iter()
+            .find(|(name, _)| name == "paste")
+            .map(|(_, about)| about);
+        assert_eq!(
+            about.as_deref(),
+            Some("paste a clipboard image (or Ctrl-V)")
+        );
     }
 }
