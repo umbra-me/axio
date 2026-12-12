@@ -3,6 +3,7 @@
 
 use crate::agent::{self, Agent};
 use crate::provider::{self, Model};
+use crate::queue::Queue;
 use crate::{
     auth, authlog, background, chatgpt, context, cost, editor, interactive, mcp, message, panels,
     permissions, private, profile, session, settings, skills, term, tools, ui, workspace,
@@ -372,16 +373,40 @@ enum Input {
     Exit,
 }
 
+/// The status line with the follow-up queue under it.
+fn with_queue(status: &str, queue: &Queue) -> String {
+    let mut rows = queue.lines();
+    if !status.is_empty() {
+        rows.insert(0, status.to_string());
+    }
+    rows.join("\n")
+}
+
 /// Edits one prompt until Enter. Ctrl-C twice on an empty line, or Ctrl-D,
 /// exits.
 /// `cycle` is Shift+Tab: it moves to the next permission mode and returns
 /// the new status line.
+/// While follow-ups wait under the prompt, Up on an empty line takes the
+/// last one back to edit.
 fn read_prompt(
     editor: &mut editor::Editor,
     keys: &mut term::Keys,
+    queue: &mut Queue,
     cycle: &mut dyn FnMut(&mut Agent) -> String,
     agent: &mut Agent,
+    pastes: &std::path::Path,
 ) -> Input {
+    let mut status = std::mem::take(&mut editor.footer);
+    // Follow-ups taken back with Up during the turn continue here.
+    let mut back = keys.take_recalled();
+    if !back.is_empty() {
+        let typed = editor.text();
+        if !typed.is_empty() {
+            back.insert(0, typed);
+        }
+        editor.prefill(&back.join("\n"));
+    }
+    editor.footer = with_queue(&status, queue);
     let (boot, mut watch) = agent.poll_mcp();
     for line in boot {
         eprintln!("axio: {line}");
@@ -416,7 +441,16 @@ fn read_prompt(
             };
             key
         };
-        let outcome = editor.handle(key);
+        let outcome = match key {
+            term::Key::Up if !queue.is_empty() && editor.text().is_empty() => {
+                if let Some(text) = queue.pull_last() {
+                    editor.prefill(&text);
+                }
+                editor.footer = with_queue(&status, queue);
+                editor::Outcome::Editing
+            }
+            key => editor.handle(key),
+        };
         let previous = drawn.cursor_row;
         match outcome {
             editor::Outcome::Submit(text) => {
@@ -445,8 +479,21 @@ fn read_prompt(
                 continue;
             }
             editor::Outcome::CycleMode => {
-                editor.footer = cycle(agent);
+                status = cycle(agent);
+                editor.footer = with_queue(&status, queue);
             }
+            editor::Outcome::PasteImage => match crate::paste::from_clipboard(pastes) {
+                Ok(path) => {
+                    editor.handle(term::Key::Paste(path));
+                }
+                Err(note) => {
+                    print!("\r\x1b[J\x1b[2m{note}\x1b[0m\n");
+                    drawn = editor.layout(width);
+                    print!("{}", drawn.redraw(0));
+                    let _ = io::stdout().flush();
+                    continue;
+                }
+            },
             editor::Outcome::Redraw => {
                 width = term::width();
                 print!("\x1b[2J\x1b[H");
@@ -518,7 +565,7 @@ pub fn builtin_slash_commands() -> Vec<String> {
 
 /// Built-in commands: name, arguments, what each does and its section in
 /// /help.
-const BUILTINS: [(&str, &str, &str, &str); 33] = [
+const BUILTINS: &[(&str, &str, &str, &str)] = &[
     ("new", "", "start a new session", "Session"),
     ("resume", "", "pick a saved session to continue", "Session"),
     ("name", "<title>", "name this session", "Session"),
@@ -566,6 +613,18 @@ const BUILTINS: [(&str, &str, &str, &str); 33] = [
         "Session",
     ),
     ("history", "", "pick a prompt you typed before", "Session"),
+    (
+        "paste",
+        "",
+        "paste a clipboard image (or Ctrl-V)",
+        "Session",
+    ),
+    (
+        "queue",
+        "[clear]",
+        "follow-ups queued with Alt+Enter; clear drops them",
+        "Session",
+    ),
     (
         "init",
         "[notes]",
@@ -709,6 +768,9 @@ fn help(lib: &skills::Library) -> String {
     );
     s.push_str("\n  Enter sends · Alt-Enter or a trailing \\ adds a line · Esc stops a turn");
     s.push_str(
+        "\n  During a turn: Enter steers it · Alt-Enter queues a follow-up · Up takes one back",
+    );
+    s.push_str(
         "\n  !command runs in your shell without the model; the output goes with your next message",
     );
     s
@@ -806,6 +868,13 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
         }
     }
     loop {
+        if prompt.is_empty()
+            && let Some(next) = term.follow_ups.next()
+        {
+            println!();
+            println!("{}{}", editor::PROMPT, term::clean(&next));
+            prompt = next;
+        }
         if prompt.is_empty() {
             println!();
             editor.footer = footer(
@@ -818,9 +887,21 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                 agent.set_mode(agent.permissions().mode.next());
                 footer(agent, &items)
             };
-            match read_prompt(&mut editor, keys, &mut cycle, &mut agent) {
+            match read_prompt(
+                &mut editor,
+                keys,
+                &mut term.follow_ups,
+                &mut cycle,
+                &mut agent,
+                &sessions,
+            ) {
                 Input::Line(line) => {
                     save_history(&line);
+                    // A prompt the user sends, or Enter on an empty one, lets
+                    // follow-ups that Esc held run after it; a command does not.
+                    if !line.trim_start().starts_with(['/', '!']) {
+                        term.follow_ups.release();
+                    }
                     prompt = line;
                 }
                 Input::Exit => break,
@@ -835,8 +916,34 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
             }
             continue;
         }
+        if crate::paste::command(input) {
+            match crate::paste::from_clipboard(&sessions) {
+                Ok(path) => {
+                    editor.handle(term::Key::Paste(path));
+                }
+                Err(note) => eprintln!("{}", term.dim(note)),
+            }
+            continue;
+        }
         match axio_core::skills::split_command(input) {
             ("", _) => continue,
+            ("/queue", "") => {
+                let rows = term.follow_ups.lines();
+                if rows.is_empty() {
+                    eprintln!(
+                        "{}",
+                        term.dim("no follow-ups queued; Alt+Enter during a turn queues one")
+                    );
+                }
+                for row in rows {
+                    let row = ui::fit(&row, term::width().saturating_sub(1));
+                    eprintln!("{}", term.dim(&row));
+                }
+            }
+            ("/queue", "clear") => {
+                let n = term.follow_ups.clear();
+                eprintln!("{}", term.dim(&format!("cleared {n} queued")));
+            }
             ("/quit" | "/exit", _) => break,
             ("/model" | "/models", "") => {
                 interactive::pick_model(&mut agent, &mut term, &mut models, None);
@@ -1022,9 +1129,11 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                     Ok(()) => false,
                     Err(e) if e == agent::ABORTED => {
                         term.event(Event::Notice("stopped"));
+                        term.follow_ups.hold();
                         true
                     }
                     Err(e) => {
+                        term.follow_ups.hold();
                         term.event(Event::Notice(""));
                         let e = term::clean(&e);
                         eprintln!("{}", term.paint("\x1b[31m", &format!("axio: {e}")));
@@ -1046,7 +1155,7 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                 if !left.is_empty() {
                     prompt = left.join("\n");
                     println!();
-                    println!("{}{prompt}", editor::PROMPT);
+                    println!("{}{}", editor::PROMPT, term::clean(&prompt));
                 }
             }
         }
@@ -1386,5 +1495,17 @@ mod tests {
         assert_eq!(shell_command("!"), None, "nothing to run");
         assert_eq!(shell_command("!   "), None);
         assert_eq!(shell_command("why does !x fail"), None);
+    }
+
+    #[test]
+    fn paste_is_listed_with_the_commands() {
+        let about = command_list(&skills::Library::default())
+            .into_iter()
+            .find(|(name, _)| name == "paste")
+            .map(|(_, about)| about);
+        assert_eq!(
+            about.as_deref(),
+            Some("paste a clipboard image (or Ctrl-V)")
+        );
     }
 }

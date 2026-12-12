@@ -249,6 +249,8 @@ pub const SLASH_COMMANDS: &[&str] = &[
     "/context",
     "/rewind",
     "/history",
+    "/paste",
+    "/queue",
     "/init",
     "/session",
     "/model",
