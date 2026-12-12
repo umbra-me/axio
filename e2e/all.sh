@@ -87,6 +87,7 @@ awk '{ print NR, $0 }' > "$T/list" <<'LIST'
 60 name
 60 resize
 60 mention
+60 paste
 60 escapes
 60 compact
 60 pick

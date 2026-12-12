@@ -764,11 +764,12 @@ the `mcp` section of `~/.axio/agent/auth.json`.
 | `!` at the start of a line | shell mode: Enter runs the rest in your shell without the model, Esc stops it (see the commands below) |
 | Tab | complete a `/command`, or a path after `@` |
 | Ctrl-R | search prompt history (Enter takes the match, Esc cancels) |
+| Ctrl-V | paste an image from the clipboard as an `@` mention (`/paste` does the same) |
 
 `@path` in a prompt attaches that file (up to 256 KB), an image (PNG, JPEG,
 GIF or WebP, up to 3.7 MB) or a directory listing, so the model does not have
 to read it first. Dropping an image file on the terminal pastes its path as an
-`@` mention.
+`@` mention. `/paste`, or Ctrl-V, does the same with an image on the clipboard.
 
 Commands:
 
