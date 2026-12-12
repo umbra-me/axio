@@ -390,6 +390,7 @@ pub struct Prepared {
     pub status_line: settings::StatusLine,
     /// The `theme` setting, for the terminal's code blocks.
     pub theme: Option<String>,
+    pub notify: settings::Notify,
     pub servers: mcp::Config,
     pub mcp_failed: Vec<String>,
     pub role_list: Vec<roles::Role>,
@@ -666,6 +667,7 @@ pub(crate) fn prepare_with_session(
         profile,
         status_line,
         theme,
+        notify: config.notify.unwrap_or_default(),
         servers,
         mcp_failed,
         role_list,
