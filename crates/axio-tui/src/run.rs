@@ -12,6 +12,7 @@ use axio_core::front_end::{Event, FrontEnd};
 use axio_core::tool_status::STOPPED;
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
+use term::ProgramStatus;
 
 /// Branch name from `.git/HEAD`, including a worktree `gitdir:` file.
 /// No subprocess: a dirty mark would mean reading the index and the
@@ -909,6 +910,8 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
         mut prompt,
         prepared,
         terminal,
+        resume_token,
+        resume_flags,
     } = launch;
     let sessions = session::dir_for(&home, &cwd);
     // After setup, its terminal and key reader carry on, and its sign-in
@@ -918,12 +921,24 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
         Some(t) => (t.term, t.raw, t.models),
         None => {
             let mut term = crate::term_for(&cwd, prepared.theme.as_deref());
-            let raw = term::RawMode::enter().ok_or("could not configure the terminal")?;
+            let raw =
+                term::RawMode::enter(resume_token).ok_or("could not configure the terminal")?;
             term.keys = Some(term::Keys::spawn());
             (term, raw, interactive::ModelCache::new())
         }
     };
     let mut prepared = prepared;
+    term.reports = raw.reports;
+    term.report(ProgramStatus::Idle);
+    let report_resume = |agent: &Agent, profile: &str| {
+        raw.resume(
+            agent.session.as_ref().map(|s| s.path.as_path()),
+            &cwd,
+            profile,
+            &resume_flags,
+        );
+    };
+    report_resume(&prepared.agent, &prepared.profile.name);
     term.notify = prepared.notify;
     if term.notify != settings::Notify::Off {
         term::enable_focus_reporting();
@@ -971,7 +986,9 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
             "not signed in to {} yet",
             prepared.agent.model.provider
         ));
+        term.report(ProgramStatus::Auth);
         interactive::login(&mut prepared.agent, &mut term, &mut models, "");
+        term.report(ProgramStatus::Idle);
         if auth::missing_key(&prepared.agent.model.provider) {
             term.dim_line(
                 "still not signed in: /login signs in, and /model picks another provider's model",
@@ -1144,7 +1161,12 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
             ("/login", p) => interactive::login(&mut agent, &mut term, &mut models, p),
             ("/logout", p) => interactive::logout(&mut term, &mut models, p),
             ("/effort", "") => interactive::pick_effort(&mut agent, &mut term),
-            ("/resume", _) => interactive::resume(&mut agent, &mut term, &sessions),
+            ("/resume", _) => {
+                if interactive::resume(&mut agent, &mut term, &sessions) {
+                    term.report(ProgramStatus::Ready);
+                    report_resume(&agent, &profile.name);
+                }
+            }
             ("/name", title) => interactive::name(&mut agent, &term, title),
             ("/sessions", query) => interactive::sessions(&term, &sessions, query),
             ("/fork", _) => interactive::fork(&mut agent, &term, &home, &cwd),
@@ -1154,7 +1176,9 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                 agent.context = 0;
                 if agent.session.is_some() {
                     agent.session = Some(session::Session::create(&sessions, &cwd)?);
+                    report_resume(&agent, &profile.name);
                 }
+                term.report(ProgramStatus::Ready);
                 term.dim_line("new session");
             }
             ("/compact", focus) => match agent.compact("manual", focus, &mut term) {
@@ -1329,27 +1353,30 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                     None => input.to_string(),
                 };
                 term.begin_turn();
+                term.report(ProgramStatus::Working);
                 let notes = shell_notes
                     .drain(..)
                     .map(|text| message::Block::Text { text });
                 let result = agent.prompt_with(&text, notes.collect(), &mut term);
                 term::notify(term.keys.as_mut(), term.notify, term::Notification::Done);
-                let stopped = match result {
-                    Ok(()) => false,
+                let status = match result {
+                    Ok(()) => ProgramStatus::Done,
                     Err(e) if e == agent::ABORTED => {
                         term.event(Event::Notice("stopped"));
                         term.follow_ups.hold();
-                        true
+                        ProgramStatus::Ready
                     }
                     Err(e) => {
                         term.follow_ups.hold();
                         term.event(Event::Notice(""));
                         let e = term::clean(&e);
                         eprintln!("{}", term.paint("\x1b[31m", &format!("axio: {e}")));
-                        false
+                        ProgramStatus::Error
                     }
                 };
                 term.flush_reads();
+                let stopped = matches!(status, ProgramStatus::Ready);
+                term.report(status);
                 let line = turn_line(
                     &term,
                     &agent,

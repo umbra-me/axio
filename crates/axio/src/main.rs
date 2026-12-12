@@ -569,7 +569,17 @@ fn acp_main(flags: &[String]) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    match run() {
+    #[cfg(feature = "tui")]
+    let resume_token = std::env::var_os("OSC7577_TOKEN").and_then(|token| {
+        // SAFETY: main has not started any threads. Never let child commands
+        // inherit the capability to register a terminal resume command.
+        unsafe { std::env::remove_var("OSC7577_TOKEN") };
+        token.into_string().ok()
+    });
+    match run(
+        #[cfg(feature = "tui")]
+        resume_token,
+    ) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("axio: {}", axio_core::text::clean(&e));
@@ -628,7 +638,7 @@ fn wants_help(rest: &[String]) -> bool {
         .any(|a| a == "-h" || a == "--help")
 }
 
-fn run() -> Result<ExitCode, String> {
+fn run(#[cfg(feature = "tui")] resume_token: Option<String>) -> Result<ExitCode, String> {
     let all: Vec<String> = std::env::args().skip(1).collect();
     // Before anything touches the axio home, starts a program or reads stdin.
     if let [command, rest @ ..] = all.as_slice()
@@ -844,7 +854,12 @@ fn run() -> Result<ExitCode, String> {
             !axio_core::auth::missing_key(&workspace::configured_model(&home, &options).provider)
         };
         if first_run::needed(&home, usable) {
-            terminal = Some(axio_tui::first_run(&home, &cwd, usable())?);
+            terminal = Some(axio_tui::first_run(
+                &home,
+                &cwd,
+                usable(),
+                resume_token.clone(),
+            )?);
         }
     }
     #[cfg(feature = "tui")]
@@ -879,12 +894,20 @@ fn run() -> Result<ExitCode, String> {
     let mut prompt = args.prompt.join(" ");
     #[cfg(feature = "tui")]
     if interactive {
+        let resume_flags = [
+            Some("--permission-mode"),
+            Some(prepared.agent.permissions().mode.name()),
+            args.no_project_config.then_some("--no-project-config"),
+            args.no_import.then_some("--no-import"),
+        ];
         axio_tui::interactive(axio_tui::Launch {
             home,
             cwd,
             prompt,
             prepared,
             terminal,
+            resume_token,
+            resume_flags,
         })?;
         return Ok(ExitCode::SUCCESS);
     }

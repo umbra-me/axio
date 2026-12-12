@@ -43,6 +43,9 @@ pub struct Launch {
     pub cwd: PathBuf,
     pub prompt: String,
     pub prepared: Prepared,
+    pub resume_token: Option<String>,
+    /// Keep the launch restrictions when the terminal resumes a saved session.
+    pub resume_flags: [Option<&'static str>; 4],
     /// The terminal [`first_run`] set up, which the session goes on with.
     pub terminal: Option<Terminal>,
 }
@@ -71,10 +74,15 @@ impl Terminal {
 /// sign-in unless the model's provider is usable already (`signed_in`, as
 /// when setup resumes after it). Marked begun before the first question and
 /// finished after the last, so a run cut short resumes.
-pub fn first_run(home: &Path, cwd: &Path, signed_in: bool) -> Result<Terminal, String> {
+pub fn first_run(
+    home: &Path,
+    cwd: &Path,
+    signed_in: bool,
+    resume_token: Option<String>,
+) -> Result<Terminal, String> {
     let config = settings::Settings::load(home, None).unwrap_or_default();
     let mut term = term_for(cwd, config.theme.as_deref());
-    let raw = term::RawMode::enter().ok_or("could not configure the terminal")?;
+    let raw = term::RawMode::enter(resume_token).ok_or("could not configure the terminal")?;
     term.keys = Some(term::Keys::spawn());
     first_run::begin(home)?;
     eprintln!(
@@ -105,7 +113,7 @@ pub fn setup(home: &Path, cwd: &Path, steps: &[first_run::Step]) -> Result<(), S
         .ok()
         .and_then(|s| s.theme);
     let mut term = term_for(cwd, theme.as_deref());
-    let _raw = term::RawMode::enter().ok_or("could not configure the terminal")?;
+    let _raw = term::RawMode::enter(None).ok_or("could not configure the terminal")?;
     term.keys = Some(term::Keys::spawn());
     let mut models = interactive::ModelCache::new();
     setup::ask(steps, &mut term, home, &mut models);
@@ -122,7 +130,7 @@ pub fn settings(home: &Path, cwd: &Path) -> Result<(), String> {
         .ok()
         .and_then(|s| s.theme);
     let mut term = term_for(cwd, theme.as_deref());
-    let _raw = term::RawMode::enter().ok_or("could not configure the terminal")?;
+    let _raw = term::RawMode::enter(None).ok_or("could not configure the terminal")?;
     term.keys = Some(term::Keys::spawn());
     let mut models = interactive::ModelCache::new();
     while interactive::settings(None, &mut term, home, &mut models) {}

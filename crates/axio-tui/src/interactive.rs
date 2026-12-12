@@ -612,7 +612,7 @@ pub fn age(secs: u64) -> String {
 }
 
 /// `/resume`: continue a saved session from this directory.
-pub fn resume(agent: &mut Agent, term: &mut ui::Term, dir: &Path) {
+pub fn resume(agent: &mut Agent, term: &mut ui::Term, dir: &Path) -> bool {
     let recent = session::recent(dir, 50);
     let now = std::time::SystemTime::now();
     let current = agent.session.as_ref().map(|s| s.path.clone());
@@ -621,7 +621,8 @@ pub fn resume(agent: &mut Agent, term: &mut ui::Term, dir: &Path) {
         .filter(|s| Some(&s.path) != current.as_ref())
         .collect();
     if recent.is_empty() {
-        return note(term, "no other saved sessions here");
+        note(term, "no other saved sessions here");
+        return false;
     }
     let choices = recent
         .iter()
@@ -635,7 +636,7 @@ pub fn resume(agent: &mut Agent, term: &mut ui::Term, dir: &Path) {
         .collect();
     let keys = term.keys.as_mut().expect("keys");
     let Some(i) = menu::pick(keys, Picker::new("Resume", choices, Some(0)), term.color) else {
-        return;
+        return false;
     };
     let path = recent[i].path.clone();
     match agent.resume(path) {
@@ -645,8 +646,12 @@ pub fn resume(agent: &mut Agent, term: &mut ui::Term, dir: &Path) {
             for line in ui::recap(&agent.messages) {
                 note(term, &line);
             }
+            true
         }
-        Err(e) => note(term, &format!("axio: {e}")),
+        Err(e) => {
+            note(term, &format!("axio: {e}"));
+            false
+        }
     }
 }
 

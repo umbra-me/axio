@@ -5,6 +5,7 @@ pub use axio_core::text::{char_width, clean, clean_value, text_width};
 use axio_core::{front_end::InputWake, settings::Notify};
 use std::collections::VecDeque;
 use std::io::{self, IsTerminal, Read, Write};
+use std::path::Path;
 #[cfg(not(any(
     all(
         target_os = "linux",
@@ -635,29 +636,157 @@ pub(crate) fn write_stdout(parts: &[&str]) -> io::Result<()> {
     out.flush()
 }
 
-/// Character-at-a-time input with signals off, so Ctrl-C reaches the editor
-/// as a key. Output processing stays on, so `\n` still returns the carriage.
-pub struct RawMode;
+pub enum ProgramStatus {
+    Idle,
+    Ready,
+    Auth,
+    Working,
+    Permission,
+    Question,
+    Running,
+    Done,
+    Error,
+    Clear,
+}
+
+fn supports_reports(tty: bool, term: Option<&std::ffi::OsStr>) -> bool {
+    tty && term != Some(std::ffi::OsStr::new("dumb"))
+}
 
 #[cfg(windows)]
 use win as mode;
 
 static RAW_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+fn program_report(status: ProgramStatus) -> &'static str {
+    use ProgramStatus::*;
+    match status {
+        Idle => "\x1b]7501;state=idle:app=axio\x1b\\",
+        Ready => "\x1b]7501;state=idle:app=axio\x1b\\\x1b]9;4;0;0\x1b\\",
+        Auth => "\x1b]7501;state=blocked:app=axio:kind=auth\x1b\\",
+        Working => "\x1b]7501;state=working:app=axio\x1b\\\x1b]9;4;3;0\x1b\\",
+        Permission => "\x1b]7501;state=blocked:app=axio:kind=permission\x1b\\",
+        Question => "\x1b]7501;state=blocked:app=axio:kind=question\x1b\\",
+        Running => "\x1b]7501;state=working:app=axio\x1b\\",
+        Done => concat!("\x1b]7501;state=done:app=axio\x1b\\", "\x1b]9;4;0;0\x1b\\"),
+        Error => "\x1b]7501;state=error:app=axio\x1b\\\x1b]9;4;2;100\x1b\\",
+        Clear => concat!("\x1b]7501;state=clear\x1b\\", "\x1b]9;4;0;0\x1b\\"),
+    }
+}
+
+fn write_report(out: &mut impl Write, report: &str) {
+    let _ = out.write_all(b"\x1b[?2026h");
+    let _ = out.write_all(report.as_bytes());
+    let _ = out.write_all(b"\x1b[?2026l");
+    let _ = out.flush();
+}
+
+#[inline(never)]
+pub fn report_status(enabled: bool, status: ProgramStatus) {
+    if enabled {
+        write_report(&mut std::io::stdout().lock(), program_report(status));
+    }
+}
+
+#[inline(never)]
+fn sign_resume(pid: u32, time: u64, fields: &str, token: &str) -> String {
+    use axio_core::crypto::sha256;
+    const HEX: &[u8] = b"0123456789abcdef";
+    const PREFIX: &str = "\x1b]7577;";
+    let mut sequence = format!("{PREFIX}pid={pid}:time={time}:{fields}");
+    let len = sequence.len();
+    sequence.push(':');
+    sequence.push_str(token);
+    let digest = sha256(&sequence.as_bytes()[PREFIX.len()..]);
+    sequence.truncate(len);
+    sequence.push_str(":mac=");
+    for byte in digest {
+        sequence.push(HEX[(byte >> 4) as usize] as char);
+        sequence.push(HEX[(byte & 15) as usize] as char);
+    }
+    sequence.push_str("\x1b\\");
+    sequence
+}
+
+#[inline(never)]
+fn resume_text(text: &str) -> Option<String> {
+    if text.chars().any(char::is_control) {
+        return None;
+    }
+    Some(axio_core::crypto::base64(text.as_bytes()))
+}
+
+fn resume_fields(
+    exe: &Path,
+    cwd: &Path,
+    session: &Path,
+    profile: &str,
+    flags: &[Option<&str>],
+) -> Option<String> {
+    if !exe.is_absolute() || !cwd.is_absolute() {
+        return None;
+    }
+    let mut fields = String::from("argv=");
+    for arg in [
+        exe.to_str()?,
+        "--session",
+        session.to_str()?,
+        "--profile",
+        profile,
+    ]
+    .into_iter()
+    .chain(flags.iter().copied().flatten())
+    {
+        if fields.len() > "argv=".len() {
+            fields.push(',');
+        }
+        fields.push_str(&resume_text(arg)?);
+    }
+    fields.push_str(":cwd=");
+    fields.push_str(&resume_text(cwd.to_str()?)?);
+    Some(fields)
+}
+
+fn report_resume(token: &str, fields: &str) {
+    let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+        return;
+    };
+    let pid = std::process::id();
+    let time = now.as_secs();
+    let mut sequence = sign_resume(pid, time, fields, token);
+    if sequence.len() > 2048 {
+        sequence = sign_resume(pid, time, "clear=1", token);
+    }
+    write_report(&mut std::io::stdout().lock(), &sequence);
+}
+
+/// Character-at-a-time input with signals off, so Ctrl-C reaches the editor
+/// as a key. Output processing stays on, so newline still returns the carriage.
+pub struct RawMode {
+    pub reports: bool,
+    token: Option<String>,
+}
+
 impl RawMode {
-    pub fn enter() -> Option<RawMode> {
+    pub fn enter(token: Option<String>) -> Option<RawMode> {
         activate()?;
+        let reports = supports_reports(
+            std::io::stdout().is_terminal(),
+            std::env::var_os("TERM").as_deref(),
+        );
+        let token = token.filter(|value| reports && !value.is_empty());
+        let panic_token = token.clone();
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            restore();
+            restore(reports, panic_token.as_deref());
             previous(info);
         }));
-        Some(RawMode)
+        Some(RawMode { reports, token })
     }
 
     pub fn run_editor(&self, command: &mut Command) -> Result<Option<&'static str>, &'static str> {
         let focus = FOCUS_REPORTING.load(Ordering::Relaxed);
-        restore();
+        deactivate();
         let error = match editor_status(command) {
             Ok(status) if status.success() => None,
             Ok(_) => Some("editor exited unsuccessfully"),
@@ -669,6 +798,30 @@ impl RawMode {
         }
         Ok(error)
     }
+
+    #[inline(never)]
+    pub fn resume(
+        &self,
+        session: Option<&Path>,
+        cwd: &Path,
+        profile: &str,
+        flags: &[Option<&str>],
+    ) {
+        if let Some(token) = &self.token {
+            let fields = session.and_then(|session| {
+                resume_fields(&std::env::current_exe().ok()?, cwd, session, profile, flags)
+            });
+            report_resume(token, fields.as_deref().unwrap_or("clear=1"));
+        }
+    }
+}
+
+fn restore(reports: bool, token: Option<&str>) {
+    report_status(reports, ProgramStatus::Clear);
+    if let Some(token) = token {
+        report_resume(token, "clear=1");
+    }
+    deactivate();
 }
 
 static FOCUS_REPORTING: AtomicBool = AtomicBool::new(false);
@@ -733,7 +886,7 @@ fn activate() -> Option<()> {
 }
 
 #[inline(never)]
-fn restore() {
+fn deactivate() {
     if FOCUS_REPORTING.swap(false, Ordering::Relaxed) {
         let _ = std::io::stdout().write_all(b"\x1b[?1004l");
     }
@@ -905,7 +1058,7 @@ mod win {
 
 impl Drop for RawMode {
     fn drop(&mut self) {
-        restore();
+        restore(self.reports, self.token.as_deref());
     }
 }
 
@@ -1230,6 +1383,35 @@ pub(crate) fn raw_mode_round_trip(fd: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_frames_are_byte_exact() {
+        let mut frame = Vec::new();
+        write_report(&mut frame, program_report(ProgramStatus::Working));
+        assert_eq!(
+            frame,
+            b"\x1b[?2026h\x1b]7501;state=working:app=axio\x1b\\\x1b]9;4;3;0\x1b\\\x1b[?2026l",
+        );
+        assert_eq!(
+            program_report(ProgramStatus::Clear).as_bytes(),
+            b"\x1b]7501;state=clear\x1b\\\x1b]9;4;0;0\x1b\\",
+        );
+    }
+
+    #[test]
+    fn resume_clear_is_signed_without_exposing_the_token() {
+        assert_eq!(
+            sign_resume(42, 123, "clear=1", "fixture-token").as_bytes(),
+            b"\x1b]7577;pid=42:time=123:clear=1:mac=7dbea4915ed1c543a94fb74e05da24f1d534bcd57196c06774b5857372595a7c\x1b\\",
+        );
+    }
+
+    #[test]
+    fn reports_require_a_tty_and_skip_dumb_term() {
+        assert!(supports_reports(true, None));
+        assert!(!supports_reports(false, None));
+        assert!(!supports_reports(true, Some(std::ffi::OsStr::new("dumb"))));
+    }
 
     #[test]
     fn notification_bytes_and_terminal_gate() {
