@@ -161,6 +161,11 @@ pub const COMMANDS: &[Command] = &[
     command("acp", &[], &["--profile", "--trust"]),
     command("update", &[], &["--check"]),
     command("doctor", &[], &[]),
+    command(
+        "settings",
+        &["get", "set", "list", "path"],
+        &["--project", "--force", "--json"],
+    ),
     command("app", &[], &[]),
     command("gui", &[], &[]),
     command(

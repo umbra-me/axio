@@ -939,12 +939,22 @@ pub fn skills(term: &mut ui::Term, lib: &crate::skills::Library) -> Option<Strin
     None
 }
 
-/// `/settings`: every setting with its value; Enter changes one in
-/// `~/.axio/agent/settings.json`.
-pub fn settings(agent: &mut Agent, term: &mut ui::Term, home: &Path, models: &mut ModelCache) {
+/// `/settings`, and `axio settings` at a terminal: every setting with its
+/// value; Enter changes one in `~/.axio/agent/settings.json`. With no
+/// session (`agent` is `None`) the model is typed rather than listed, so
+/// nothing touches the network. Returns false when the list was left.
+pub fn settings(
+    agent: Option<&mut Agent>,
+    term: &mut ui::Term,
+    home: &Path,
+    models: &mut ModelCache,
+) -> bool {
     let current = match crate::settings::Settings::load(home, None) {
         Ok(s) => s,
-        Err(e) => return note(term, &format!("axio: {e}")),
+        Err(e) => {
+            note(term, &format!("axio: {e}"));
+            return false;
+        }
     };
     let rows = crate::panels::settings_rows(&current);
     let choices: Vec<Choice> = rows
@@ -953,9 +963,20 @@ pub fn settings(agent: &mut Agent, term: &mut ui::Term, home: &Path, models: &mu
         .collect();
     let keys = term.keys.as_mut().expect("keys");
     let Some(i) = menu::pick(keys, Picker::new("Settings", choices, None), term.color) else {
-        return;
+        return false;
     };
-    let row = &rows[i];
+    change_setting(agent, term, home, models, &current, &rows[i]);
+    true
+}
+
+fn change_setting(
+    agent: Option<&mut Agent>,
+    term: &mut ui::Term,
+    home: &Path,
+    models: &mut ModelCache,
+    current: &crate::settings::Settings,
+    row: &crate::panels::Setting,
+) {
     let pick_one = |term: &mut ui::Term, title: &str, options: &[&str]| -> Option<String> {
         let choices = options.iter().map(|o| Choice::new(*o, "")).collect();
         let keys = term.keys.as_mut().expect("keys");
@@ -1023,8 +1044,29 @@ pub fn settings(agent: &mut Agent, term: &mut ui::Term, home: &Path, models: &mu
             Some(v) => serde_json::json!(v),
             None => return,
         },
-        ["model"] => return pick_model(agent, term, models, None),
-        ["effort"] => return pick_effort(agent, term),
+        ["model"] => match agent {
+            Some(agent) => return pick_model(agent, term, models, None),
+            None => match ask(term, "Model for new sessions (provider/model): ") {
+                Some(m) => serde_json::json!(m.trim()),
+                None => return,
+            },
+        },
+        ["effort"] => match agent {
+            Some(agent) => return pick_effort(agent, term),
+            None => {
+                let model =
+                    Model::parse(current.model.as_deref().unwrap_or(provider::DEFAULT_MODEL));
+                let levels = model.efforts();
+                if levels.is_empty() {
+                    return note(term, &format!("{} has no effort setting", model.id));
+                }
+                let options: Vec<&str> = levels.iter().map(String::as_str).collect();
+                match pick_one(term, &format!("Effort · {}", model.id), &options) {
+                    Some(v) => serde_json::json!(v),
+                    None => return,
+                }
+            }
+        },
         ["profile"] => {
             let mut names: Vec<String> = ["minimal", "standard", "full"].map(String::from).to_vec();
             for e in std::fs::read_dir(home.join("profiles"))

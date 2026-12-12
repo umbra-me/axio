@@ -92,16 +92,20 @@ pub struct Held {
 }
 
 pub fn hold(path: &Path) -> Result<Held, String> {
-    make_dir(path)?;
-    let lock = std::fs::OpenOptions::new()
+    hold_at(&path.with_extension("lock"))
+}
+
+/// Holds the lock file `lock`, made when missing, until the guard drops.
+pub fn hold_at(lock: &Path) -> Result<Held, String> {
+    make_dir(lock)?;
+    let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(path.with_extension("lock"))
-        .map_err(|e| format!("could not lock the credential store: {e}"))?;
-    lock.lock()
-        .map_err(|e| format!("could not lock the credential store: {e}"))?;
-    Ok(Held { _lock: lock })
+        .open(lock)
+        .and_then(|f| f.lock().map(|()| f))
+        .map_err(|e| format!("could not lock {}: {e}", lock.display()))?;
+    Ok(Held { _lock: file })
 }
 
 /// Changes the file under its lock, starting from what it holds now.
