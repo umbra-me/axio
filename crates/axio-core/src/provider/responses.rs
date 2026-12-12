@@ -15,6 +15,8 @@ use std::sync::Mutex;
 
 pub const PROVIDER: &str = "responses";
 
+pub(crate) const CONFIG_HINT: &str =
+    "set RESPONSES_BASE_URL and RESPONSES_API_KEY together, or unset both to use auth.json";
 pub(super) const BASE_HINT: &str = "set RESPONSES_BASE_URL or responses.baseUrl in auth.json to the Responses API base (without /responses)";
 pub(super) const KEY_HINT: &str =
     "set RESPONSES_API_KEY or responses.apiKey in auth.json to a valid key for this endpoint";
@@ -108,7 +110,7 @@ fn connection() -> Result<Endpoint, String> {
                     .filter(|value| !value.is_empty())
             };
             let (Some(url), Some(key)) = (env_value(url), env_value(key)) else {
-                return Err("set RESPONSES_BASE_URL and RESPONSES_API_KEY together, or unset both to use auth.json".into());
+                return Err(CONFIG_HINT.into());
             };
             endpoint(&url, &key, false)
         }
@@ -156,38 +158,62 @@ pub fn complete(req: &Request, on: &mut dyn FnMut(Delta)) -> Result<Reply, Strin
         let reader = post_stream(
             &format!("{}/responses", endpoint.base),
             &endpoint.headers(),
-            &body(req),
+            &wire_body(req),
             ErrorDetails::Responses,
         )
         .map_err(|error| endpoint.redact(error))?;
         return parse_stream(reader, req, on).map_err(|error| endpoint.redact(error));
     }
-    let explained = |e: String| crate::chatgpt::explain(&e).unwrap_or(e);
-    let url = format!("{}/responses", crate::chatgpt::API);
-    let body = body(req);
-    let send = |token: &str| {
-        post_stream(
-            &url,
-            &[("authorization", format!("Bearer {token}"))],
-            &body,
-            ErrorDetails::ChatGpt,
-        )
-    };
-    let reader = crate::chatgpt::with_retry(
-        "api-401",
-        crate::chatgpt::bearer()?,
-        &send,
+    complete_at(
+        crate::chatgpt::API,
+        crate::chatgpt::bearer,
         crate::chatgpt::bearer_after_rejection,
+        req,
+        on,
     )
+}
+
+/// [`complete`] against `api`, with the token `bearer` gives, and the one
+/// `again` gives when the API refuses it.
+pub(crate) fn complete_at(
+    api: &str,
+    bearer: impl FnOnce() -> Result<String, String>,
+    again: impl FnOnce(&str) -> Result<String, String>,
+    req: &Request,
+    on: &mut dyn FnMut(Delta),
+) -> Result<Reply, String> {
+    let explained = |e: String| crate::chatgpt::explain(&e).unwrap_or(e);
+    let url = format!("{api}/responses");
+    // The body lives for the send and its retry, not the reply.
+    let reader = {
+        let body = wire_body(req);
+        let send = |token: &str| {
+            post_stream(
+                &url,
+                &[("authorization", format!("Bearer {token}"))],
+                &body,
+                ErrorDetails::ChatGpt,
+            )
+        };
+        crate::chatgpt::with_retry("api-401", bearer()?, &send, again)
+    }
     .map_err(explained)?;
     parse_stream(reader, req, on).map_err(explained)
 }
 
-fn body(req: &Request) -> Value {
-    let mut input = Vec::new();
-    for m in req.messages {
-        push_input(&mut input, m, &req.model.provider);
+/// The request body, its input written one message at a time.
+pub(crate) fn wire_body(req: &Request) -> Vec<u8> {
+    let each = |m: &Message, out: &mut Vec<Value>| push_input(out, m, &req.model.provider);
+    super::Lazy {
+        head: body(req),
+        key: "input",
+        messages: req.messages,
+        each: &each,
     }
+    .into_bytes()
+}
+
+fn body(req: &Request) -> Value {
     let tools: Vec<Value> = req
         .tools
         .iter()
@@ -203,7 +229,8 @@ fn body(req: &Request) -> Value {
     let mut body = request_object! {
         "model": req.model.id.as_str(),
         "instructions": req.system,
-        "input": input,
+        // Its place; `wire_body` writes the input there.
+        "input": Value::Null,
         "tools": tools,
         "tool_choice": "auto",
         "stream": true,
@@ -438,12 +465,74 @@ mod tests {
 
     #[test]
     fn minimal_request_wire_bytes() {
-        let body = super::super::with_model("chatgpt/fixture", body);
+        let body = super::super::with_model("chatgpt/fixture", wire_body);
         let expected: Value = serde_json::from_str(
             r#"{"model":"fixture","instructions":"","input":[],"tools":[],"tool_choice":"auto","stream":true,"store":false,"include":["reasoning.encrypted_content"],"reasoning":{"summary":"auto"}}"#,
         )
         .unwrap();
-        assert_eq!(body.to_string(), expected.to_string());
+        assert_eq!(body, serde_json::to_vec_pretty(&expected).unwrap());
+    }
+
+    /// A long history's request is not held while its reply is read, on
+    /// the first try or after a refused token.
+    #[test]
+    fn the_request_is_freed_before_the_reply_is_read() {
+        use crate::testserve::serve;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let http = |status: &str, body: &str| {
+            format!(
+                "HTTP/1.1 {status}\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let stream = [
+            json!({"type": "response.output_text.delta", "delta": "hi"}),
+            json!({"type": "response.output_item.done", "item": {"type": "message", "content": [{"type": "output_text", "text": "hi"}]}}),
+            json!({"type": "response.completed", "response": {"usage": {}}}),
+        ]
+        .iter()
+        .map(|e| format!("data: {e}\n\n"))
+        .collect::<String>();
+        let model = super::super::Model::parse("chatgpt/gpt-5.5");
+        let messages = [Message::user_text("x".repeat(4 << 20))];
+        let cancel = AtomicBool::new(false);
+        let req = Request {
+            model: &model,
+            system: "",
+            messages: &messages,
+            tools: &[],
+            effort: None,
+            fast: false,
+            web_search: false,
+            cancel: &cancel,
+        };
+        for refused in [false, true] {
+            let mut replies = vec![http("200 OK", &stream)];
+            if refused {
+                replies.insert(0, http("401 Unauthorized", "{}"));
+            }
+            let n = AtomicUsize::new(0);
+            let server = serve(move |_| replies[n.fetch_add(1, Ordering::Relaxed)].clone());
+            let before = crate::testalloc::live();
+            let mut held = None;
+            complete_at(
+                &server.base,
+                || Ok("t1".into()),
+                |_| Ok("t2".into()),
+                &req,
+                &mut |d| {
+                    if let Delta::Text(_) = d {
+                        held.get_or_insert(crate::testalloc::live() - before);
+                    }
+                },
+            )
+            .unwrap();
+            let held = held.expect("the reply's text was read");
+            assert!(
+                held < 1 << 20,
+                "{held} bytes held while reading the reply (refused first: {refused})"
+            );
+        }
     }
 
     #[test]
@@ -480,7 +569,7 @@ mod tests {
                     effort: Some("max"),
                     ..*req
                 };
-                let request = body(&req);
+                let request: Value = serde_json::from_slice(&wire_body(&req)).unwrap();
                 assert_eq!(request["reasoning"], reasoning);
                 assert_eq!(request.get("include").is_some(), provider == "chatgpt");
             });
