@@ -29,8 +29,8 @@ serde_json = "1.0.149"
 # Use size optimization for the core, but keep JSON parsing at 3:
 # opt-level s everywhere slowed the 1,000-turn resume (#232).
 # ryu is not in this tree; zmij is the formatter serde_json uses, and
-# serde_core is where serde's derive runtime lives. Esc is the TUI path,
-# so axio-tui stays at 3 as well.
+# serde_core is where serde's derive runtime lives. Build axio-tui at 2 to reduce
+# release size while keeping the terminal paths optimized.
 opt-level = "s"
 lto = true
 codegen-units = 1
@@ -41,7 +41,7 @@ panic = "abort"
 opt-level = "s"
 
 [profile.release.package.axio-tui]
-opt-level = 3
+opt-level = 2
 
 [profile.release.package.serde]
 opt-level = 3
