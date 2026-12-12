@@ -1,4 +1,4 @@
-{"cwd":"<WORK>","model":"golden/fixture","session":null,"tools":["Read","Write","Edit","Bash","Grep","Glob"],"type":"start"}
+{"cwd":"<WORK>","model":"golden/fixture","session":"<SESSION>","tools":["Read","Write","Edit","Bash","Grep","Glob"],"type":"start"}
 {"input":{"command":"printf 'cedar\\nriver\\n' > notes.txt; printf 'seeded\\n'"},"name":"Bash","type":"tool"}
 {"ok":true,"text":"seeded","type":"tool_end"}
 {"input":{"file_path":"notes.txt"},"name":"Read","type":"tool"}
@@ -15,4 +15,4 @@
 {"ok":false,"text":"deliberate failure\n[exit code 7]","type":"tool_end"}
 {"text":"**Field notes updated.**\n","type":"text"}
 {"text":"The check exited with code 7.\n","type":"text"}
-{"model":"golden/fixture","refused":[],"session":null,"spend":{"onPlan":false,"unpricedTokens":1560,"usd":0.0},"text":"**Field notes updated.**\nThe check exited with code 7.\n","type":"result","usage":{"cacheRead":0,"cacheWrite":0,"input":1520,"output":40}}
+{"model":"golden/fixture","refused":[],"session":"<SESSION>","spend":{"onPlan":false,"unpricedTokens":1560,"usd":0.0},"text":"**Field notes updated.**\nThe check exited with code 7.\n","type":"result","usage":{"cacheRead":0,"cacheWrite":0,"input":1520,"output":40}}

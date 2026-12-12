@@ -47,7 +47,19 @@ env = dict(os.environ, AXIO_HOME=HOME, AXIO_MODEL='stub/test', NO_COLOR='1',
            STUB_BASE_URL=f'http://127.0.0.1:{server.server_port}', TERM='xterm', COLUMNS='80')
 pid, fd = pty.fork()
 if pid == 0:
-    os.execve('/bin/sh', ['sh', '-c', f'stty -g > {HOME}/before; "{BIN}" --no-session; stty -g > {HOME}/after'], env)
+    # A line of canonical input settles Darwin's pending-input flag before
+    # stty measures every bit of the restored terminal state.
+    command = '''
+        stty -g > "$2/before"
+        "$1" --no-session
+        result=$?
+        printf 'shell ready for terminal probe\n'
+        IFS= read -r line
+        stty -g > "$2/after"
+        [ "$line" = "terminal probe" ] && exit "$result"
+        exit 1
+    '''
+    os.execve('/bin/sh', ['sh', '-c', command, 'sh', BIN, HOME], env)
 
 out = b''
 
@@ -105,6 +117,8 @@ send('\x1b[A')
 checks['history recalls the last prompt'] = read_until('› again', 2.0)
 send('\x15')  # Ctrl-U clears
 send('\x04')  # Ctrl-D exits
+checks['returns to the shell'] = read_until('shell ready for terminal probe')
+send('terminal probe\r')
 end = time.time() + 5
 status = None
 while time.time() < end:

@@ -8,7 +8,9 @@ With trees it builds both in release mode with one target folder, then
 measures. The runtime measures run in rounds, base and head alternating
 (A B, B A, ...), so drift on the machine falls on both. Prints a markdown
 table, appends it to $GITHUB_STEP_SUMMARY when set, and exits 1 only when a
-blocking measure is over budget. Python 3.9+ standard library only.
+blocking measure is over budget. With --ratchet, a size over its held value
+in bench/ratchet.json exits 1 before the timed rounds, which then cannot
+change the verdict. Python 3.9+ standard library only.
 """
 import argparse
 import fnmatch
@@ -23,6 +25,7 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ratchet  # noqa: E402
 import run as bench  # noqa: E402
 
 BUDGETS = Path(__file__).resolve().parent / "budgets.json"
@@ -111,6 +114,9 @@ def measure_round(exe, into, a):
         root = Path(raw).resolve()
         frame = bench.bench_first_frame(root, a.frame_runs, exe)
         add(into, "tui.first_frame.prompt_ready", frame["prompt_ready"]["samples"])
+        heavy = bench.bench_heavy_frame(root, a.frame_runs, exe)
+        add(into, "tui.first_frame_heavy.prompt_ready", heavy["prompt_ready"]["samples"])
+        add(into, "tui.first_frame_heavy.key_echo", heavy["key_echo"]["samples"])
         mcp_frame = bench.bench_configured_frame(root, a.frame_runs, exe)
         add(into, "tui.first_frame_mcp.prompt_ready", mcp_frame["prompt_ready"]["samples"])
         typing = bench.bench_typing(root, a.queue_samples, a.tokens, exe)
@@ -125,9 +131,18 @@ def measure_round(exe, into, a):
                 add(into, f"memory.{name}.{k}", mem[name][k]["samples"])
 
 
+def sizes(exe):
+    return {"size.release_bytes": [exe.stat().st_size]}
+
+
+def over_held(measures, head):
+    """ratchet.py's verdict on the measures taken so far: the rows that fail."""
+    rows = ratchet.check({k: m for k, m in measures.items() if k in head}, head)
+    return [r for r in rows if r["status"] == "fail"]
+
+
 def measure(base_exe, head_exe, a):
-    base = {"size.release_bytes": [base_exe.stat().st_size]}
-    head = {"size.release_bytes": [head_exe.stat().st_size]}
+    base, head = sizes(base_exe), sizes(head_exe)
     for r in range(a.rounds):
         order = [(base_exe, base, "base"), (head_exe, head, "head")]
         for exe, into, name in order if r % 2 == 0 else reversed(order):
@@ -210,10 +225,12 @@ def main(argv=None):
     ap.add_argument("--esc-runs", type=int, default=5, help="Esc-to-stopped samples per round")
     ap.add_argument("--session-turns", type=int, default=1000, help="turns in the long session")
     ap.add_argument("--budgets", type=Path, default=BUDGETS)
+    ap.add_argument("--ratchet", type=Path, help="bench/ratchet.json: a size over held fails before the rounds")
     ap.add_argument("--out", type=Path, help="also write the samples as JSON")
     a = ap.parse_args(argv)
     rules = load_rules(a.budgets)
     notes = []
+    stopped = None
     if a.base_report or a.head_report:
         if not (a.base_report and a.head_report):
             ap.error("--base-report and --head-report go together")
@@ -233,10 +250,19 @@ def main(argv=None):
                 ap.error(f"{exe}: not a file named axio{bench.EXE}")
         if a.base.read_bytes() == a.head.read_bytes():
             notes.append("Base and head are the same binary, byte for byte.")
-        base, head = measure(a.base.resolve(), a.head.resolve(), a)
+        over = over_held(json.loads(a.ratchet.read_text())["measures"], sizes(a.head)) if a.ratchet else []
+        if over:
+            stopped = "size over held"
+            base, head = sizes(a.base), sizes(a.head)
+            for r in over:
+                notes.append(f"**`{r['key']}` is over held** in bench/ratchet.json: head "
+                             f"{ratchet.fmt(r['head'], r['unit'])}, held {ratchet.fmt(r['held'], r['unit'])}. "
+                             "The timed rounds did not run.")
+        else:
+            base, head = measure(a.base.resolve(), a.head.resolve(), a)
         if times:
             base["build.release_workspace"], head["build.release_workspace"] = [times["base"]], [times["head"]]
-        if not bench.HAS_PTY:
+        if not bench.HAS_PTY and not stopped:
             notes.append("Skipped tui and memory: they need a POSIX pseudo-terminal.")
     rows = compare(rules, base, head)
     text = table(rows, notes)
@@ -245,8 +271,11 @@ def main(argv=None):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
             f.write("## Speed and size: head against base\n\n" + text)
     if a.out:
-        a.out.write_text(json.dumps({"base": base, "head": head, "rows": rows}, indent=2) + "\n")
-    return 1 if any(r["status"] == "fail" for r in rows) else 0
+        report = {"base": base, "head": head, "rows": rows}
+        if stopped:
+            report["stopped"] = stopped
+        a.out.write_text(json.dumps(report, indent=2) + "\n")
+    return 1 if stopped or any(r["status"] == "fail" for r in rows) else 0
 
 
 if __name__ == "__main__":

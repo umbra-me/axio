@@ -1,0 +1,13 @@
+[package]
+name = "axio-dictate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Dictation messages and local transcript cleanup"
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.149"

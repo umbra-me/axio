@@ -3,6 +3,7 @@ import http.server, json, os, pty, re, select, sys, threading, time
 import loopback  # noqa: F401  (skips a 35 s reverse lookup on macOS)
 BIN, HOME = sys.argv[1], sys.argv[2]
 n = [0]
+progress_drawn = threading.Event()
 class Stub(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.0'
     def log_message(self, *a): pass
@@ -16,6 +17,9 @@ class Stub(http.server.BaseHTTPRequestHandler):
             ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'c1', 'function': {'name': 'Write', 'arguments': ''}}]}}]})
             for i in range(0, len(args), 12):
                 ev({'choices': [{'delta': {'tool_calls': [{'index': 0, 'function': {'arguments': args[i:i+12]}}]}}]}); time.sleep(0.05)
+            # Finishing the call removes the spinner. Let the terminal draw
+            # the last chunk first, even if it coalesced several updates.
+            progress_drawn.wait(timeout=2)
             ev({'choices': [{'delta': {}, 'finish_reason': 'tool_calls'}]})
         else:
             ev({'choices': [{'delta': {'content': 'ok'}, 'finish_reason': 'stop'}]})
@@ -29,8 +33,24 @@ pid, fd = pty.fork()
 if pid == 0:
     os.chdir(HOME); os.execve(BIN, [BIN, '--no-session', '--trust'], env)
 out = b''
+# A busy runner can still be streaming or handling the previous command
+# when the next key arrives. Look for a fresh, empty prompt or model picker.
 def pump(t):
+    start = len(out)
+    deadline = time.monotonic() + t + 4
+    while time.monotonic() < deadline:
+        read_for(0.05)
+        fresh = out[start:]
+        if '› \r\n'.encode() in fresh or b'Tab providers' in fresh:
+            return
+        if b'Tab providers' in out[:start]:
+            return  # final Ctrl-D
+
+def read_for(t):
     global out
+    # A trailing newline can put the cursor on line 41.
+    if b' 40 lines' in out or b' 41 lines' in out:
+        progress_drawn.set()
     end = time.time() + t
     while time.time() < end:
         r, _, _ = select.select([fd], [], [], 0.05)

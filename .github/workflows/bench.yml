@@ -65,7 +65,7 @@ jobs:
       - name: Compare
         env:
           ROUNDS: ${{ inputs.rounds || '10' }}
-        run: python3 bench/compare.py --base-tree "$RUNNER_TEMP/base" --head-tree . --rounds "$ROUNDS" --out "$RUNNER_TEMP/compare.json"
+        run: python3 bench/compare.py --base-tree "$RUNNER_TEMP/base" --head-tree . --rounds "$ROUNDS" --ratchet bench/ratchet.json --out "$RUNNER_TEMP/compare.json"
       # The head against bench/ratchet.json: size and memory may not grow
       # past what is held, and what is held only goes down without a reason.
       - name: Ratchets

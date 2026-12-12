@@ -123,7 +123,7 @@ fn normalize_json(text: &str, home: &Path, work: &Path) -> String {
     let mut text = text.to_owned();
     // Only the two absolute fixture paths (including Windows drive/path separators)
     // and the system prompt's UTC calendar date vary across runs. The tools use
-    // relative filenames. --no-session keeps generated session IDs out of both runs.
+    // relative filenames.
     for (path, marker) in [(home, "<AXIO_HOME>"), (work, "<WORK>")] {
         let native = path.to_str().unwrap();
         let escaped = json_string_contents(native);
@@ -389,7 +389,6 @@ fn golden_cli_session() {
 
     let mut axio = fixture_command(root, &home, &work, port);
     axio.args([
-        "--no-session",
         "--no-project-config",
         "--profile",
         "golden",
@@ -416,20 +415,63 @@ fn golden_cli_session() {
     );
 
     let requests = normalize_json(&server.join().expect("model server"), &home, &work);
-    let stdout = normalize_json(&stdout, &home, &work);
-    let mut files = serde_json::Map::new();
+    let start: Value = serde_json::from_str(stdout.lines().next().unwrap()).unwrap();
+    let path = Path::new(start["session"].as_str().expect("saved session"));
+    let session = fs::read_to_string(path).unwrap();
+    let (header, _) = session.split_once('\n').expect("session header");
+    let header: Value = serde_json::from_str(header).unwrap();
+    let created = header["created_ms"].as_u64().expect("session timestamp");
+    let session = normalize_json(&session, &home, &work).replacen(
+        &format!("\"created_ms\":{created}"),
+        "\"created_ms\":0",
+        1,
+    );
+    // Edit and Write record the identity assigned by the local filesystem.
+    // Check the pair before replacing just its numbers in the byte snapshot.
+    let session: String = session
+        .split_inclusive('\n')
+        .map(|line| {
+            if !line.starts_with(r#"{"type":"change","#) {
+                return line.to_owned();
+            }
+            let change: Value = serde_json::from_str(line).unwrap();
+            let [device, inode]: [u64; 2] = serde_json::from_value(change["file"].clone()).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let name = change["path"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("<WORK>/")
+                    .unwrap();
+                let file = fs::metadata(work.join(name)).unwrap();
+                assert_eq!((device, inode), (file.dev(), file.ino()));
+            }
+            line.replacen(
+                &format!(r#""file":[{device},{inode}]"#),
+                r#""file":[0,0]"#,
+                1,
+            )
+        })
+        .collect();
+    let stdout = normalize_json(
+        &stdout.replace(&json_string_contents(path.to_str().unwrap()), "<SESSION>"),
+        &home,
+        &work,
+    );
+    let mut files = std::collections::BTreeMap::new();
     for entry in fs::read_dir(work).unwrap() {
         let entry = entry.unwrap();
         files.insert(
             entry.file_name().into_string().unwrap(),
-            json!(fs::read_to_string(entry.path()).unwrap_or_else(|e| {
-                panic!("read workspace file {}: {e}", entry.path().display())
-            })),
+            fs::read_to_string(entry.path())
+                .unwrap_or_else(|e| panic!("read workspace file {}: {e}", entry.path().display())),
         );
     }
     let files = serde_json::to_string_pretty(&files).unwrap() + "\n";
     let update = std::env::var("GOLDEN_UPDATE").as_deref() == Ok("1");
     snapshot("requests.txt", &requests, update);
+    snapshot("session.jsonl", &session, update);
     snapshot("stream.jsonl", &stdout, update);
     snapshot("files.json", &files, update);
 }

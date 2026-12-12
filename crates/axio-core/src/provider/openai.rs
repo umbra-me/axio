@@ -157,6 +157,9 @@ fn push_message(out: &mut Vec<Value>, m: &Message) {
                         "id": id, "type": "function",
                         "function": {"name": name, "arguments": match input {
                             Value::String(raw) => raw.clone(),
+                            #[cfg(feature = "ordered-json")]
+                            other => crate::sorted_json(other).to_string(),
+                            #[cfg(not(feature = "ordered-json"))]
                             other => other.to_string(),
                         }},
                     })),

@@ -49,6 +49,12 @@ struct Lines<'a> {
 
 impl Lines<'_> {
     fn emit(&mut self, v: Value) {
+        #[cfg(feature = "ordered-json")]
+        let v = {
+            let mut v = v;
+            v.sort_all_objects();
+            v
+        };
         if writeln!(self.out, "{v}")
             .and_then(|_| self.out.flush())
             .is_err()

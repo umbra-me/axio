@@ -1027,11 +1027,16 @@ fn denies(rule: &Rule, tool: &str, input: &Value, cwd: &Path) -> bool {
 /// `permissions.json` rather than the repository, so a cloned project cannot
 /// grant itself permissions.
 pub fn project_rules(home: &Path, root: &Path) -> Vec<Rule> {
+    // A path that isn't UTF-8 has no exact key: its lossy form is shared
+    // with other paths, so it gets no project rules at all.
+    let Some(key) = root.to_str() else {
+        return Vec::new();
+    };
     let doc: Value = std::fs::read_to_string(home.join("permissions.json"))
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
-    doc["projects"][root.display().to_string()]
+    doc["projects"][key]
         .as_array()
         .into_iter()
         .flatten()
@@ -1040,6 +1045,12 @@ pub fn project_rules(home: &Path, root: &Path) -> Vec<Rule> {
 }
 
 pub fn save_project_rule(home: &Path, root: &Path, rule: &Rule) -> Result<(), String> {
+    let Some(key) = root.to_str() else {
+        return Err(format!(
+            "{} is not valid UTF-8, so a rule for it can't be kept apart from other projects",
+            root.display()
+        ));
+    };
     let path = home.join("permissions.json");
     // A file that is there but doesn't read is someone's saved rules with a
     // typo in them: writing over it would lose every rule, so say so instead.
@@ -1053,19 +1064,23 @@ pub fn save_project_rule(home: &Path, root: &Path, rule: &Rule) -> Result<(), St
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({"projects": {}}),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
+    // Valid JSON of another shape is still someone's file: indexing it to
+    // add a rule would abort, and replacing it would lose what is there.
+    if !doc.is_object() {
+        return Err(format!(
+            "{} is not a JSON object; fix it and the rule will be saved",
+            path.display()
+        ));
+    }
     if !doc["projects"].is_object() {
         doc["projects"] = serde_json::json!({});
     }
-    let key = root.display().to_string();
-    let list = doc["projects"][&key]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let list = doc["projects"][key].as_array().cloned().unwrap_or_default();
     let text = rule.to_string();
     if !list.iter().any(|v| v.as_str() == Some(&text)) {
         let mut list = list;
         list.push(Value::String(text));
-        doc["projects"][&key] = Value::Array(list);
+        doc["projects"][key] = Value::Array(list);
     }
     crate::private::dir(home).map_err(|e| e.to_string())?;
     crate::private::write(&path, format!("{doc:#}\n").as_bytes())
@@ -1788,6 +1803,56 @@ mod tests {
         save_project_rule(&home, root, &rule("Bash(cargo test:*)")).unwrap();
         assert_eq!(project_rules(&home, root), [rule("Bash(cargo test:*)")]);
         assert!(project_rules(&home, Path::new("/other")).is_empty());
+    }
+
+    #[test]
+    fn a_permissions_file_that_is_not_an_object_is_never_overwritten() {
+        // JSON, but not the object axio writes: indexing it to add a rule
+        // used to abort the process.
+        for (i, body) in ["[]\n", "\"rules\"\n", "3\n", "null\n"].iter().enumerate() {
+            let home =
+                std::env::temp_dir().join(format!("axio-perm-shape-{}-{i}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::write(home.join("permissions.json"), body).unwrap();
+            let err =
+                save_project_rule(&home, Path::new("/work/app"), &rule("Bash(ls:*)")).unwrap_err();
+            assert!(err.contains("permissions.json"), "{err}");
+            assert_eq!(
+                std::fs::read_to_string(home.join("permissions.json")).unwrap(),
+                *body,
+                "the file is left exactly as it was"
+            );
+            let _ = std::fs::remove_dir_all(&home);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_project_path_that_is_not_utf8_never_shares_another_projects_rules() {
+        use std::os::unix::ffi::OsStrExt;
+        // Both paths print as "/work/�"; keyed by that, a rule saved for one
+        // would be applied to the other.
+        let one = Path::new(std::ffi::OsStr::from_bytes(b"/work/\x80"));
+        let other = Path::new(std::ffi::OsStr::from_bytes(b"/work/\x81"));
+        let home = std::env::temp_dir().join(format!("axio-perm-utf8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let saved = save_project_rule(&home, one, &rule("Bash(cargo test:*)"));
+        assert!(
+            saved.is_err(),
+            "a rule for a path that can't be keyed exactly is refused"
+        );
+        assert!(project_rules(&home, other).is_empty());
+        // A file that already holds the lossy key is not read for either path.
+        std::fs::write(
+            home.join("permissions.json"),
+            "{\"projects\": {\"/work/\u{fffd}\": [\"Bash(cargo test:*)\"]}}\n",
+        )
+        .unwrap();
+        assert!(project_rules(&home, one).is_empty());
+        assert!(project_rules(&home, other).is_empty());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

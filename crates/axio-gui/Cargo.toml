@@ -12,12 +12,13 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-axio-core = { path = "../axio-core" }
+axio-core = { path = "../axio-core", features = ["ordered-json"] }
 # GPUI and its platform layer are one project at one version; the owner
 # approved GPUI for this crate only (README, dependencies). The platform
 # features match GPUI's own examples.
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
+serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.149"
 
 [dev-dependencies]

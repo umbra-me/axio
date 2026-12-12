@@ -83,6 +83,7 @@ awk '{ print NR, $0 }' > "$T/list" <<'LIST'
 60 liveout
 60 undo
 60 resume
+60 name
 60 resize
 60 mention
 60 escapes
@@ -108,7 +109,20 @@ awk '{ print NR, $0 }' > "$T/list" <<'LIST'
 90 mcp_prompt
 LIST
 cases=$(wc -l < "$T/list" | tr -d ' ')
-xargs -L 1 -P "$jobs" sh "$D/all.sh" --one < "$T/list"
+# Start the long PTY cases first. Keep their original indices so reporting
+# and the missing-worker check still use the complete, ordered manifest.
+awk '
+  $3 == "permissions" { print; next }
+  $3 == "panels" || $3 == "settings_context" || $3 == "fast_mode" || $3 == "pick" {
+    longcase[++m] = $0; next
+  }
+  { rest[++n] = $0 }
+  END {
+    for (i = 1; i <= m; i++) print longcase[i]
+    for (i = 1; i <= n; i++) print rest[i]
+  }
+' "$T/list" > "$T/queue" || exit 1
+xargs -L 1 -P "$jobs" sh "$D/all.sh" --one < "$T/queue"
 status=$?
 
 # s.<n> is written last, so a script without one did not finish: its worker

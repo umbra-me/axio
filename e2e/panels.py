@@ -1,5 +1,5 @@
 """/help, /mcp, /skills, /agents, /hooks, /plugins and /status in a terminal."""
-import http.server, json, os, pty, select, sys, threading, time
+import http.server, json, os, pty, select, subprocess, sys, threading, time
 import loopback  # noqa: F401  (skips a 35 s reverse lookup on macOS)
 BIN, HOME = sys.argv[1], sys.argv[2]
 PLUGINS = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'examples', 'plugins')
@@ -18,7 +18,9 @@ srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Stub)
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 def write(p, t):
     p = os.path.join(HOME, p); os.makedirs(os.path.dirname(p), exist_ok=True); open(p, 'w').write(t)
-mcp_server = '''import json, sys
+mcp_server = '''import json, os, sys
+if os.environ.get('AXIO_PANELS_STUB_ENV') != 'fixture-marker':
+    raise SystemExit(1)
 for line in sys.stdin:
     m = json.loads(line)
     if 'id' not in m: continue
@@ -27,7 +29,6 @@ for line in sys.stdin:
     print(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': r}), flush=True)
 '''
 write('notes_mcp.py', mcp_server)
-write('mcp.json', json.dumps({'mcpServers': {'notes': {'command': 'python3', 'args': [os.path.join(HOME, 'notes_mcp.py')]}}}))
 write('skills/deploy/SKILL.md', '---\nname: deploy\ndescription: Ship the current branch\nuser-invocable: true\n---\nDEPLOY-STEPS')
 write('skills/pdf/SKILL.md', '---\nname: pdf\ndescription: Read PDF files\n---\n')
 write('settings.json', json.dumps({'hooks': {'SessionStart': [{'hooks': [{'type': 'command', 'command': 'true'}]}]}}))
@@ -35,7 +36,11 @@ os.makedirs(os.path.join(HOME, 'plugins'), exist_ok=True)
 os.symlink(os.path.join(PLUGINS, 'guard'), os.path.join(HOME, 'plugins', 'guard'))
 os.makedirs(os.path.join(HOME, 'work'), exist_ok=True)
 env = dict(os.environ, AXIO_HOME=HOME, AXIO_MODEL='stub/m', STUB_BASE_URL=f'http://127.0.0.1:{srv.server_port}/v1',
-           STUB_API_KEY='k', NO_COLOR='1', TERM='xterm', COLUMNS='120')
+           STUB_API_KEY='k', NO_COLOR='1', TERM='xterm', COLUMNS='120',
+           AXIO_PANELS_STUB_ENV='fixture-marker')
+subprocess.run([BIN, 'mcp', 'add', 'notes', '--env', 'AXIO_PANELS_STUB_ENV',
+                '--', 'python3', os.path.join(HOME, 'notes_mcp.py')],
+               cwd=os.path.join(HOME, 'work'), env=env, check=True)
 pid, fd = pty.fork()
 if pid == 0:
     os.chdir(os.path.join(HOME, 'work')); os.execve(BIN, [BIN, '--no-session'], env)
@@ -59,6 +64,10 @@ help_ = step([b'/help\r'])
 menu = step([b'/mc'], 0.5); step([b'\x15'], 0.3)  # Ctrl-U clears the line
 mcp_list = step([b'/mcp\r'], 1)
 mcp_tools = step([b'\r'], 1)
+mcp_disable = step([b'/mcp disable notes\r'])
+mcp_disabled = step([b'/mcp\r'])
+step([b'\r'], 0.3)
+mcp_enable = step([b'/mcp enable notes\r'])
 skills = step([b'/skills\r'], 1)
 ran = step([b'\r'], 2)
 agents = step([b'/agents\r'], 1)
@@ -72,6 +81,9 @@ checks = [
     ('the slash menu offers /mcp', '/mcp' in menu and 'MCP servers' in menu),
     ('/mcp shows each server and its tools', 'notes' in mcp_list and '1 tool · stdio' in mcp_list),
     ('choosing a server lists its tools', 'mcp__notes__jot' in mcp_tools and 'Writes a note down' in mcp_tools),
+    ('/mcp disables a server in this session', 'disabled for this session' in mcp_disable and 'disabled' in mcp_disabled),
+    ('/mcp can re-enable the server', 'enabled for this session' in mcp_enable),
+    ('/mcp keeps the saved server enabled', 'disabled' not in json.load(open(os.path.join(HOME, 'mcp.json')))['mcpServers']['notes']),
     ('/skills lists runnable ones first', '/deploy' in skills and 'skill · Ship the current branch' in skills and 'pdf' in skills),
     ('Enter on a runnable skill runs it', any('Use the deploy skill' in a for a in asked)),
     ('/agents lists roles', 'explore' in agents and 'review' in agents),

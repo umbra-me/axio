@@ -86,6 +86,51 @@ class Report(unittest.TestCase):
         self.assertIn("**FAIL: over**", text)
 
 
+class StopsOverTheSizeRatchet(unittest.TestCase):
+    """A size over bench/ratchet.json fails before the timed rounds."""
+
+    def run_main(self, held, rounds_ran):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            exes = []
+            for name, size in (("base", 1000), ("head", 2000)):
+                exe = d / name / f"axio{compare.bench.EXE}"
+                exe.parent.mkdir()
+                exe.write_bytes(bytes([len(name)]) * size)
+                exes.append(str(exe))
+            (d / "budgets.json").write_text(json.dumps({"compare": {"measures": RULES}}))
+            (d / "ratchet.json").write_text(json.dumps({"schema": 1, "measures": {
+                "size.release_bytes": {"unit": "bytes", "held": held, "slack": 0, "source": "bench"},
+                "memory.idle_rss": {"unit": "MiB", "held": 4.0, "slack": 0.25, "source": "bench"},
+            }}))
+            out, summary = io.StringIO(), d / "summary.md"
+            with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}), \
+                    mock.patch("sys.stdout", out), \
+                    mock.patch.object(compare, "measure_round", side_effect=lambda *a: rounds_ran.append(a)):
+                code = compare.main(["--base", exes[0], "--head", exes[1], "--rounds", "1",
+                                     "--budgets", str(d / "budgets.json"), "--ratchet", str(d / "ratchet.json"),
+                                     "--out", str(d / "compare.json")])
+            return code, out.getvalue(), summary.read_text(), json.loads((d / "compare.json").read_text())
+
+    def test_a_size_over_held_stops_before_the_rounds(self):
+        rounds = []
+        code, text, summary, report = self.run_main(held=1500, rounds_ran=rounds)
+        self.assertEqual(code, 1)
+        self.assertEqual(rounds, [])
+        # The size row keeps today's format, base bytes to head bytes with the bucket.
+        self.assertIn("| `size.release_bytes` | block | 1,000 B (1) | 2,000 B (1) | +1,000 B (+100.0%) |", text)
+        self.assertIn("over held", text)
+        self.assertIn(text.strip(), summary)
+        self.assertEqual(report["stopped"], "size over held")
+        self.assertEqual(report["head"], {"size.release_bytes": [2000]})
+
+    def test_a_size_within_held_runs_the_rounds(self):
+        rounds = []
+        _, _, _, report = self.run_main(held=2000, rounds_ran=rounds)
+        self.assertEqual(len(rounds), 2)  # base and head, one round
+        self.assertNotIn("stopped", report)
+
+
 class Budgets(unittest.TestCase):
     def test_existing_compare_rules_keep_their_level_and_slack(self):
         rules = compare.load_rules()
@@ -104,6 +149,14 @@ class Budgets(unittest.TestCase):
         self.assertEqual(added["unit"], "ms")
         self.assertEqual(added["margin"], 0.5)
         self.assertEqual(added["slack"], 5.0)
+        heavy = rules["tui.first_frame_heavy.prompt_ready"]
+        self.assertEqual(heavy["level"], "block")
+        self.assertEqual(heavy["unit"], "ms")
+        self.assertEqual(heavy["margin"], 0.5)
+        self.assertEqual(heavy["slack"], 5.0)
+        echo = rules["tui.first_frame_heavy.key_echo"]
+        self.assertEqual(echo["level"], "block")
+        self.assertEqual(echo["unit"], "ms")
 
     def test_the_delayed_mcp_stub_answers_initialize(self):
         import run

@@ -313,6 +313,8 @@ class Model(http.server.BaseHTTPRequestHandler):
         srv = self.server
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
         srv.requests.append({"bytes": int(self.headers["content-length"]), "messages": len(body["messages"])})
+        if getattr(srv, "record_text", False):
+            srv.texts.append(json.dumps(body["messages"]))
         last = json.dumps(body["messages"][-1])
         self.send_response(200)
         self.send_header("content-type", "text/event-stream")
@@ -606,6 +608,129 @@ def bench_configured_frame(root, runs, exe=RELEASE_BIN, delay=0.3):
     }
 
 
+HEAVY_STDIO = r"""
+import json, sys, time
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    if "id" not in msg:
+        continue
+    method = msg.get("method")
+    if method == "initialize":
+        time.sleep(0.3)
+        result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "heavy"}}
+    elif method == "tools/list":
+        result = {"tools": [{"name": "ping", "description": "Ping.",
+                             "inputSchema": {"type": "object"}}]}
+    else:
+        continue
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}) + "\n")
+    sys.stdout.flush()
+"""
+
+# About 50 KB. The heavy frame reads this from the working directory, plus
+# shorter instruction files in the parent directories and the agent home.
+HEAVY_RULES = "Keep changes small and match the surrounding code. " * 1000
+
+
+def bench_heavy_frame(root, runs, exe=RELEASE_BIN):
+    """Prompt time with 50 skills, 5 plugins, 5 slow MCP connectors and nested instructions."""
+    model = stub()
+    script = root / "heavy_mcp.py"
+    script.write_text(HEAVY_STDIO)
+    project = root / "proj" / "a" / "b" / "c"
+
+    def configure(home, cwd, _env):
+        axio = home / "axio"
+        for i in range(50):
+            d = axio / "skills" / f"skill-{i:02d}"
+            d.mkdir(parents=True)
+            (d / "SKILL.md").write_text(
+                f"---\nname: skill-{i:02d}\ndescription: Do task {i} for the project.\n---\nFollow the file.\n"
+            )
+        servers = {}
+        for i in range(5):
+            plug = axio / "plugins" / f"plug-{i}"
+            (plug / ".claude-plugin").mkdir(parents=True)
+            (plug / ".claude-plugin" / "plugin.json").write_text(
+                json.dumps({"name": f"plug-{i}", "version": "1.0.0"})
+            )
+            (plug / "hooks").mkdir()
+            (plug / "hooks" / "hooks.json").write_text('{"hooks":{}}\n')
+            if i == 0:
+                skill = plug / "skills" / "plug-skill"
+                skill.mkdir(parents=True)
+                (skill / "SKILL.md").write_text(
+                    "---\nname: plug-skill\ndescription: From a plugin.\n---\nUse the plugin skill.\n"
+                )
+            if i == 1:
+                (plug / "agents").mkdir()
+                (plug / "agents" / "helper.md").write_text(
+                    "---\nname: helper\ndescription: From a plugin.\n---\nHelp.\n"
+                )
+            if i == 2:
+                (plug / ".mcp.json").write_text(
+                    json.dumps({"mcpServers": {"plug": {"command": sys.executable, "args": [str(script)]}}})
+                )
+            servers[f"stub-{i}"] = {"command": sys.executable, "args": [str(script)]}
+        (axio / "mcp.json").write_text(json.dumps({"mcpServers": servers}))
+        (axio / "AGENTS.md").write_text("Global instructions.\n")
+        levels = [cwd.parents[2], cwd.parents[1], cwd.parents[0], cwd]
+        texts = [
+            "Short instructions at the project root.\n" * 8,
+            "Nested instructions, one directory down.\n" * 8,
+            "Nested instructions, two directories down.\n" * 8,
+            HEAVY_RULES,
+        ]
+        for d, text in zip(levels, texts):
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "AGENTS.md").write_text(text)
+
+    model.record_text = True
+    model.texts = []
+    ready, echo = [], []
+    for i in range(runs + 2):
+        tui = Tui(root, model, ["--no-session"], cwd=project, exe=exe, configure=configure)
+        t, ready_at = tui.wait_for(READY)
+        if i == 0:
+            del model.requests[:]
+            model.texts.clear()
+            tui.send("hi\r")
+            tui.wait_for("ok", ready_at, timeout=30)
+            text = "\n".join(model.texts)
+            skills = sum(f"skill-{i:02d}" in text for i in range(50))
+            instructions = text.count("<project-instructions ")
+            if skills != 50 or "plug-skill" not in text or instructions != 5:
+                raise RuntimeError(
+                    f"the heavy home was not loaded: {skills} skills, "
+                    f"{instructions} instruction files"
+                )
+        if i >= 2:
+            ready.append((t - tui.t0) * 1000)
+            mark = len(tui.out)
+            t_key = tui.send("zq")
+            seen, _ = tui.wait_for("zq", mark, timeout=30)
+            echo.append((seen - t_key) * 1000)
+        tui.close()
+    model.shutdown()
+    return {
+        "prompt_ready": stats(ready, "ms", {
+            "what": "fork to the prompt with 50 skills, 5 plugins, 5 stdio MCP "
+                    "connectors that wait 0.3s on initialize, a 50 KB AGENTS.md "
+                    "and nested instruction files",
+        }),
+        "key_echo": stats(echo, "ms", {
+            "what": "a character typed as soon as the heavy prompt is drawn, until it is echoed",
+        }),
+    }
+
+
 def bench_typing(root, samples, tokens, exe=RELEASE_BIN):
     """Keys sent while a long reply streams. axio does not echo the prompt
     editor during a turn, so per sample this types a word and presses Enter,
@@ -755,6 +880,7 @@ def bench_tui(runs, samples, tokens):
         root = Path(raw).resolve()
         return {
             "first_frame": bench_first_frame(root, runs),
+            "first_frame_heavy": bench_heavy_frame(root, runs),
             "first_frame_mcp": bench_configured_frame(root, runs),
             "typing_while_streaming": bench_typing(root, samples, tokens),
             "esc_to_stopped": bench_esc(root, max(5, runs // 2)),

@@ -331,6 +331,8 @@ pub(crate) fn post_stream(
     for (k, v) in headers {
         req = req.header(*k, v);
     }
+    #[cfg(feature = "ordered-json")]
+    let body = &crate::sorted_json(body);
     let resp = req
         .send_json(body)
         .map_err(|e| format!("request to {url} failed: {e}"))?;

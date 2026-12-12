@@ -25,6 +25,8 @@ mod markdown;
 mod menu;
 mod panels;
 mod run;
+
+pub use run::builtin_slash_commands;
 mod term;
 mod ui;
 

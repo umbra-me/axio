@@ -96,9 +96,45 @@ pub fn char_width(c: char) -> usize {
     }
 }
 
-/// Columns `s` takes in a terminal.
+/// Columns `s` takes in a terminal. CSI and OSC sequences, including OSC 8
+/// hyperlinks, add nothing: only the characters that stay on screen count.
 pub fn text_width(s: &str) -> usize {
-    s.chars().map(char_width).sum()
+    let mut width = 0;
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\u{1b}' {
+            match it.next() {
+                Some('[') => {
+                    for n in it.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&n) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    let mut esc = false;
+                    for n in it.by_ref() {
+                        if n == '\u{7}' || (esc && n == '\\') {
+                            break;
+                        }
+                        esc = n == '\u{1b}';
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if c == '\u{9b}' {
+            for n in it.by_ref() {
+                if ('\u{40}'..='\u{7e}').contains(&n) {
+                    break;
+                }
+            }
+            continue;
+        }
+        width += char_width(c);
+    }
+    width
 }
 
 /// `clean` applied to every string inside a JSON value.
