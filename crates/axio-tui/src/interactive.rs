@@ -622,11 +622,8 @@ pub fn resume(agent: &mut Agent, term: &mut ui::Term, dir: &Path) {
         return;
     };
     let path = recent[i].path.clone();
-    let loaded = session::load(&path).and_then(|m| Ok((m, session::Session::open(path)?)));
-    match loaded {
-        Ok((messages, s)) => {
-            agent.messages = messages;
-            agent.session = Some(s);
+    match agent.resume(path) {
+        Ok(()) => {
             agent.context = agent.estimated_context();
             note(term, &format!("resumed {} messages", agent.messages.len()));
             for line in ui::recap(&agent.messages) {
@@ -728,25 +725,39 @@ fn panel(term: &ui::Term, title: &str, lines: &[String]) {
 
 /// `/mcp`: the configured servers and what each is doing; choosing one
 /// lists its tools, and HTTP servers can be signed in to or out of.
-pub fn mcp(
-    agent: &Agent,
-    term: &mut ui::Term,
-    configured: &[crate::mcp::ServerConfig],
-    failed: &[String],
-) {
-    if configured.is_empty() {
+#[cold]
+pub fn mcp(agent: &Agent, term: &mut ui::Term, config: &crate::mcp::Config) {
+    if config.servers.is_empty() && config.disabled.is_empty() {
         return note(
             term,
             "no MCP servers are configured; add them to ~/.axio/agent/mcp.json or a project's .mcp.json",
         );
     }
     let running = agent.mcp().servers();
-    let rows = crate::panels::mcp_rows(configured, &running, failed, &crate::oauth::signed_in);
+    let mut rows = crate::panels::mcp_rows(
+        &config.servers,
+        &running,
+        &agent.mcp().failed,
+        &crate::oauth::signed_in,
+    );
+    rows.extend(
+        config
+            .disabled
+            .iter()
+            .map(|server| Choice::new(&server.name, "disabled")),
+    );
+
     let keys = term.keys.as_mut().expect("keys");
-    let Some(i) = menu::pick(keys, Picker::new("MCP servers", rows, None), term.color) else {
+    let Some(i) = menu::pick(
+        keys,
+        Picker::new("MCP servers · /mcp enable|disable <name>", rows, None),
+        term.color,
+    ) else {
         return;
     };
-    let server = &configured[i];
+    let Some(server) = config.servers.get(i) else {
+        return;
+    };
     let tools: Vec<&crate::tools::ToolSpec> = running
         .iter()
         .find(|r| r.name == server.name)
@@ -796,6 +807,33 @@ pub fn mcp(
         },
         _ => {}
     }
+}
+
+#[cold]
+pub fn toggle_mcp(agent: &mut Agent, term: &ui::Term, config: &mut crate::mcp::Config, args: &str) {
+    let Some((action, name)) = args.split_once(' ') else {
+        return note(term, "usage: /mcp enable|disable <name>");
+    };
+    let (from, into, enabled) = match action {
+        "enable" => (&mut config.disabled, &mut config.servers, true),
+        "disable" => (&mut config.servers, &mut config.disabled, false),
+        _ => return note(term, "usage: /mcp enable|disable <name>"),
+    };
+    let Some(i) = from.iter().position(|server| server.name == name.trim()) else {
+        return note(term, "no MCP server to change with that name; see /mcp");
+    };
+    if let Err(e) = agent.set_mcp_enabled(&from[i], enabled) {
+        return note(term, &e);
+    }
+    into.push(from.remove(i));
+    note(
+        term,
+        if enabled {
+            "MCP server enabled for this session"
+        } else {
+            "MCP server disabled for this session"
+        },
+    );
 }
 
 fn show_tools(term: &ui::Term, server: &str, tools: &[&crate::tools::ToolSpec]) {

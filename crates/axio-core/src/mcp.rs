@@ -67,6 +67,16 @@ pub struct ServerConfig {
     pub sse: bool,
 }
 
+impl ServerConfig {
+    pub fn transport(&self) -> &'static str {
+        match (&self.url, self.sse) {
+            (Some(_), true) => "sse",
+            (Some(_), false) => "http",
+            (None, _) => "stdio",
+        }
+    }
+}
+
 /// `${VAR}` from the environment, so tokens stay out of config files.
 fn expand_env(text: &str) -> String {
     let mut out = String::new();
@@ -89,12 +99,11 @@ fn expand_env(text: &str) -> String {
     out
 }
 
-/// Servers from `{"mcpServers": {...}}` documents. Entries axio cannot run
-/// yet (HTTP and SSE transports) or that are disabled are reported, not
-/// started.
+/// Enabled and disabled servers from `{"mcpServers": {...}}` documents.
 #[derive(Debug, Default)]
 pub struct Config {
     pub servers: Vec<ServerConfig>,
+    pub disabled: Vec<ServerConfig>,
     pub skipped: Vec<String>,
 }
 
@@ -110,6 +119,7 @@ fn expand(text: &str, root: Option<&Path>) -> String {
 }
 
 impl Config {
+    #[inline(never)]
     pub fn add(&mut self, doc: &Value, root: Option<&Path>, source: &Path) {
         let Some(servers) = doc.get("mcpServers").and_then(Value::as_object) else {
             return;
@@ -122,9 +132,6 @@ impl Config {
             entries
         };
         for (name, s) in servers {
-            if s["disabled"] == true || s["enabled"] == false {
-                continue;
-            }
             let kind = s["type"].as_str().unwrap_or(if s.get("url").is_some() {
                 "http"
             } else {
@@ -154,14 +161,24 @@ impl Config {
                     .push(format!("{}: {name}: it has no command", source.display()));
                 continue;
             }
-            if self.servers.iter().any(|x| &x.name == name) {
+            if self
+                .servers
+                .iter()
+                .chain(&self.disabled)
+                .any(|x| &x.name == name)
+            {
                 self.skipped.push(format!(
                     "{}: {name}: a server with this name is already configured",
                     source.display()
                 ));
                 continue;
             }
-            self.servers.push(ServerConfig {
+            let servers = if s["disabled"] == true || s["enabled"] == false {
+                &mut self.disabled
+            } else {
+                &mut self.servers
+            };
+            servers.push(ServerConfig {
                 name: name.clone(),
                 command: expand(command, root),
                 args: s["args"]
@@ -205,6 +222,50 @@ impl Config {
     }
 }
 
+pub enum ConfigEdit {
+    Add(Value),
+    Remove,
+    Enabled(bool),
+}
+
+/// Changes only the named entry, preserving config fields Axio does not use.
+#[cold]
+pub fn edit_config(path: &Path, name: &str, edit: ConfigEdit) -> Result<(), String> {
+    let _held = crate::auth::hold(path)?;
+    let mut doc = crate::auth::read_whole(path)?;
+    let servers = doc
+        .entry("mcpServers")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()))
+        .as_object_mut()
+        .ok_or("mcpServers must be an object")?;
+    match edit {
+        ConfigEdit::Add(entry) => {
+            if servers.contains_key(name) {
+                return Err("an MCP server with that name is already configured".into());
+            }
+            servers.insert(name.into(), entry);
+        }
+        ConfigEdit::Remove => {
+            servers.remove(name).ok_or("no MCP server with that name")?;
+        }
+        ConfigEdit::Enabled(enabled) => {
+            let server = servers
+                .get_mut(name)
+                .and_then(Value::as_object_mut)
+                .ok_or("no MCP server object with that name")?;
+            if enabled {
+                server.remove("disabled");
+                if server.get("enabled") == Some(&Value::Bool(false)) {
+                    server.insert("enabled".into(), Value::Bool(true));
+                }
+            } else {
+                server.insert("disabled".into(), Value::Bool(true));
+            }
+        }
+    }
+    crate::auth::write(path, &doc)
+}
+
 type Pending = Arc<Mutex<HashMap<u64, Sender<Result<Value, String>>>>>;
 type Changed = Arc<AtomicBool>;
 
@@ -235,7 +296,16 @@ impl StdioConn {
     fn spawn(cfg: &ServerConfig, cwd: &Path, changed: Changed) -> Result<StdioConn, String> {
         let mut child = Command::new(&cfg.command)
             .args(&cfg.args)
-            .envs(cfg.env.iter().map(|(k, v)| (k, v)))
+            // A name saved by `mcp add --env` keeps its inherited value.
+            .envs(
+                cfg.env
+                    .iter()
+                    .filter(|(key, value)| {
+                        value.strip_prefix("${").and_then(|s| s.strip_suffix('}'))
+                            != Some(key.as_str())
+                    })
+                    .map(|(key, value)| (key, value)),
+            )
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -921,6 +991,7 @@ pub struct ServerInfo {
 
 #[derive(Default)]
 pub struct Mcp {
+    suspended: HashMap<String, Vec<(String, String)>>,
     servers: Vec<Mutex<Server>>,
     pub specs: Vec<ToolSpec>,
     /// Servers that failed to start, with the reason.
@@ -957,10 +1028,10 @@ fn tool_name(server: &str, tool: &str, taken: &[String]) -> String {
 }
 
 impl Mcp {
-    pub fn start(config: &Config, cwd: &Path) -> Mcp {
+    fn connect_servers(&mut self, servers: &[ServerConfig]) {
+        let cwd = &self.cwd;
         let started: Vec<(Server, Result<Vec<Value>, String>)> = std::thread::scope(|s| {
-            let handles: Vec<_> = config
-                .servers
+            let handles: Vec<_> = servers
                 .iter()
                 .map(|c| {
                     s.spawn(move || {
@@ -972,10 +1043,43 @@ impl Mcp {
                 .collect();
             handles.into_iter().filter_map(|h| h.join().ok()).collect()
         });
-        let mut mcp = Mcp::rooted(cwd);
-        for (server, result) in started {
-            absorb(&mut mcp, server, result);
+        for (mut server, result) in started {
+            if result.is_ok()
+                && let Some(tools) = self.suspended.remove(&server.config.name)
+            {
+                self.retired
+                    .retain(|name| !tools.iter().any(|(tool, _)| tool == name));
+                server.tools = tools;
+            }
+            absorb(self, server, result);
         }
+    }
+
+    #[cold]
+    pub(crate) fn set_enabled(&mut self, config: &ServerConfig, enabled: bool) {
+        let name = &config.name;
+        let prefix = format!("{name}: ");
+        self.failed.retain(|line| !line.starts_with(&prefix));
+        if enabled {
+            self.connect_servers(std::slice::from_ref(config));
+        } else if let Some(index) = self.servers.iter_mut().position(|server| {
+            server
+                .get_mut()
+                .is_ok_and(|server| &server.config.name == name)
+        }) && let Ok(server) = self.servers.remove(index).into_inner()
+        {
+            self.specs
+                .retain(|spec| !server.tools.iter().any(|(tool, _)| tool == &spec.name));
+            // A suspended tool's name must not change owners while it is off.
+            self.retired
+                .extend(server.tools.iter().map(|(name, _)| name.clone()));
+            self.suspended.insert(name.clone(), server.tools);
+        }
+    }
+
+    pub fn start(config: &Config, cwd: &Path) -> Mcp {
+        let mut mcp = Mcp::rooted(cwd);
+        mcp.connect_servers(&config.servers);
         mcp
     }
 
@@ -1098,6 +1202,10 @@ impl Connecting {
         !self.left.is_empty()
     }
 
+    pub(crate) fn cancel(&mut self, name: &str) {
+        self.left.retain(|pending| pending != name);
+    }
+
     /// Takes servers that have finished. `cap` is how long to wait for the
     /// ones that have not; `None` does not block. `on_wait` runs once, before
     /// that wait, when at least one server is still out.
@@ -1150,7 +1258,10 @@ impl Connecting {
             Started::Up(up) => up.0.config.name.clone(),
             Started::Down { name, .. } => name.clone(),
         };
-        self.left.retain(|n| n != &name);
+        if !self.left.contains(&name) {
+            return;
+        }
+        self.cancel(&name);
         match started {
             Started::Up(up) => {
                 let (server, tools) = *up;
@@ -1806,6 +1917,27 @@ mod tests {
             mcp.prompt_section(Some(&["mcp__other__x".to_string()])),
             None
         );
+    }
+
+    #[test]
+    fn suspended_tools_keep_their_names_across_a_collision() {
+        let server = config()
+            .servers
+            .into_iter()
+            .find(|s| s.name == "stub server")
+            .unwrap();
+        let mut other = server.clone();
+        other.name = "stub_server".into();
+        let mut mcp = Mcp::rooted(&std::env::temp_dir());
+        mcp.set_enabled(&server, true);
+        let original = mcp.servers()[0].tools.clone();
+        assert!(!original.is_empty());
+        mcp.set_enabled(&server, false);
+        mcp.set_enabled(&other, true);
+        assert!(mcp.servers()[0].tools.iter().all(|n| !original.contains(n)));
+        mcp.set_enabled(&server, true);
+        assert_eq!(mcp.servers()[1].tools, original);
+        assert_eq!(mcp.specs.len(), 2 * original.len());
     }
 
     #[test]

@@ -98,7 +98,7 @@ fn status_lines(
     profile: &profile::Profile,
     project: Option<&std::path::Path>,
     term: &ui::Term,
-    servers: &[mcp::ServerConfig],
+    servers: usize,
     failed: &[String],
 ) -> Vec<String> {
     let fast = match (agent.model.fast_mode(), agent.fast) {
@@ -114,7 +114,7 @@ fn status_lines(
     let modules = agent.modules.names().join(", ");
     let running = agent.mcp().servers().len();
     let needs = failed.iter().filter(|f| f.contains(mcp::SIGN_IN)).count();
-    let mcp = match (servers.len(), needs) {
+    let mcp = match (servers, needs) {
         (0, _) => "none configured".to_string(),
         (n, 0) => format!("{running} of {n} running"),
         (n, k) => format!("{running} of {n} running, {k} need sign-in (/mcp)"),
@@ -508,6 +508,14 @@ fn run_shell(command: &str, cwd: &std::path::Path, term: &mut ui::Term) -> Resul
     result
 }
 
+/// Slash commands the terminal understands, including aliases.
+pub fn builtin_slash_commands() -> Vec<String> {
+    BUILTINS
+        .iter()
+        .map(|(name, ..)| format!("/{name}"))
+        .collect()
+}
+
 /// Built-in commands: name, arguments, what each does and its section in
 /// /help.
 const BUILTINS: [(&str, &str, &str, &str); 33] = [
@@ -529,8 +537,8 @@ const BUILTINS: [(&str, &str, &str, &str); 33] = [
     ("compact", "", "summarize the conversation now", "Session"),
     (
         "undo",
-        "",
-        "put back the files the last turn wrote or edited",
+        "[path]",
+        "put back the files the last turn wrote or edited, or one",
         "Session",
     ),
     (
@@ -595,7 +603,7 @@ const BUILTINS: [(&str, &str, &str, &str); 33] = [
     (
         "mcp",
         "",
-        "MCP servers: status, tools, sign-in",
+        "MCP servers: status, tools, session controls, sign-in",
         "Extensions",
     ),
     (
@@ -715,7 +723,7 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
         project,
         profile,
         mut status_line,
-        servers,
+        mut servers,
         mcp_failed: _,
         role_list,
         resumed,
@@ -723,6 +731,9 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
     } = prepared;
     let sessions = session::dir_for(&home, &cwd);
     let mut term = crate::term_for(&cwd);
+    // Live speed is part of the default status line only. A settings file
+    // that sets statusLine keeps the spinner it has today.
+    term.live_speed = status_line.after_turn.is_none();
 
     let _raw = term::RawMode::enter().ok_or("could not configure the terminal")?;
     term.keys = Some(term::Keys::spawn());
@@ -849,22 +860,20 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                 }
                 None => eprintln!("{}", term.dim("no tool has run yet")),
             },
-            ("/undo", _) => match agent.undo() {
-                Ok(done) => {
-                    for (path, restored) in done {
-                        let what = if restored { "restored" } else { "removed" };
-                        let path = ui::short_path(&path.display().to_string(), &cwd);
-                        eprintln!("{}", term.dim(&format!("{what} {path}")));
-                    }
+            ("/undo", path) => {
+                for line in undo(&mut agent, path, &cwd) {
+                    eprintln!("{}", term.dim(&line));
                 }
-                Err(e) => eprintln!("{}", term.dim(&e)),
-            },
+            }
             ("/fast", _) => eprintln!("{}", term.dim(&toggle_fast(&mut agent))),
             ("/ultra", _) => eprintln!("{}", term.dim(&toggle_ultra(&mut agent))),
-            ("/mcp", _) => {
+            ("/mcp", args) => {
                 agent.join_mcp(&mut term);
-                let failed = agent.mcp().failed.clone();
-                interactive::mcp(&agent, &mut term, &servers.servers, &failed);
+                if args.is_empty() {
+                    interactive::mcp(&agent, &mut term, &servers);
+                } else {
+                    interactive::toggle_mcp(&mut agent, &term, &mut servers, args);
+                }
             }
             ("/skills", _) => {
                 if let Some(run) = interactive::skills(&mut term, &library) {
@@ -931,6 +940,7 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                 // Status line changes apply at once.
                 if let Ok(c) = settings::Settings::load(&home, project.as_deref()) {
                     status_line = c.status_line;
+                    term.live_speed = status_line.after_turn.is_none();
                 }
             }
             ("/rewind", _) => {
@@ -958,7 +968,7 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                     &profile,
                     project.as_deref(),
                     &term,
-                    &servers.servers,
+                    servers.servers.len() + servers.disabled.len(),
                     &failed,
                 ) {
                     eprintln!("  {l}");
@@ -1012,6 +1022,7 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                         false
                     }
                 };
+                term.flush_reads();
                 let line = turn_line(
                     &term,
                     &agent,
@@ -1040,9 +1051,50 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
     Ok(())
 }
 
+/// `/undo [path]`: what was put back, or why not.
+fn undo(agent: &mut Agent, path: &str, cwd: &std::path::Path) -> Vec<String> {
+    let only = (!path.is_empty()).then(|| tools::resolve(cwd, path));
+    match agent.undo(only.as_deref()) {
+        Ok(done) => done
+            .into_iter()
+            .map(|(path, restored)| {
+                let what = if restored { "restored" } else { "removed" };
+                format!(
+                    "{what} {}",
+                    ui::short_path(&path.display().to_string(), cwd)
+                )
+            })
+            .collect(),
+        Err(e) => vec![e],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `/undo src/a.rs` asks for that file, found from the working folder.
+    /// e2e/undo.py runs it after a turn: that file alone is put back, and
+    /// refused once the user has changed it.
+    #[test]
+    fn undo_with_a_path_asks_for_that_file() {
+        let dir = std::env::temp_dir();
+        let mut agent = Agent::new(Model::parse("claude-test"), dir.clone(), String::new());
+        assert_eq!(
+            undo(&mut agent, "", &dir),
+            ["nothing to undo: the last turn wrote or edited no files"]
+        );
+        let asked = undo(&mut agent, "src/a.rs", &dir);
+        let want = tools::resolve(&dir, "src/a.rs");
+        assert_eq!(
+            asked,
+            [format!(
+                "nothing to undo: the last turn did not write or edit {}",
+                want.display()
+            )]
+        );
+        assert!(want.starts_with(&dir));
+    }
 
     #[test]
     fn dev_builds_tag_the_header() {
@@ -1140,11 +1192,11 @@ mod tests {
         let profile = profile::load(&tmp, "standard").unwrap();
         let mut term = ui::Term::new(&tmp, false, false);
         term.turns = 1;
-        let lines = status_lines(&a, &profile, None, &term, &[], &[]);
+        let lines = status_lines(&a, &profile, None, &term, 0, &[]);
         let run = lines.iter().find(|l| l.starts_with("this run")).unwrap();
         assert!(run.contains("1 turn ·"), "{run}");
         term.turns = 2;
-        let lines = status_lines(&a, &profile, None, &term, &[], &[]);
+        let lines = status_lines(&a, &profile, None, &term, 0, &[]);
         assert!(lines.iter().any(|l| l.contains("2 turns ·")));
     }
 
@@ -1194,7 +1246,7 @@ mod tests {
         let _ = std::fs::remove_file(&log);
         let entry = r#"{"time":"2026-12-11T06:24:09Z","version":"0.13.1","launch":"tui","what":"refresh","status":400,"error":"invalid_grant"}"#;
         std::fs::write(&log, entry).unwrap();
-        let lines = status_lines(&a, &profile, None, &term, &[], &[]);
+        let lines = status_lines(&a, &profile, None, &term, 0, &[]);
         let sign_in = lines.iter().find(|l| l.starts_with("sign-in")).unwrap();
         assert!(
             sign_in.contains(
@@ -1210,7 +1262,7 @@ mod tests {
             "error_description": "fixture-description"
         });
         std::fs::write(&log, legacy.to_string()).unwrap();
-        let legacy_lines = status_lines(&a, &profile, None, &term, &[], &[]);
+        let legacy_lines = status_lines(&a, &profile, None, &term, 0, &[]);
         std::fs::write(&log, entry).unwrap();
         // Other models never show it, and without a log nothing is added.
         let other = Agent::new(
@@ -1219,13 +1271,13 @@ mod tests {
             String::new(),
         );
         assert!(
-            status_lines(&other, &profile, None, &term, &[], &[])
+            status_lines(&other, &profile, None, &term, 0, &[])
                 .iter()
                 .all(|l| !l.starts_with("sign-in"))
         );
         let _ = std::fs::remove_file(&log);
         assert!(
-            status_lines(&a, &profile, None, &term, &[], &[])
+            status_lines(&a, &profile, None, &term, 0, &[])
                 .iter()
                 .all(|l| !l.starts_with("sign-in")),
             "no log, no line"

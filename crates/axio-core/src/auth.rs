@@ -47,7 +47,7 @@ pub fn path() -> Option<&'static PathBuf> {
 /// The file as a change starts from it: missing is empty, but a file that
 /// cannot be read or parsed is an error, since writing over it would lose
 /// every key it holds.
-fn read_whole(path: &Path) -> Result<Map<String, Value>, String> {
+pub(crate) fn read_whole(path: &Path) -> Result<Map<String, Value>, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),

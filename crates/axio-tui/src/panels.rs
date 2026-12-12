@@ -35,11 +35,7 @@ pub fn mcp_rows(
     configured
         .iter()
         .map(|c| {
-            let transport = match (&c.url, c.sse) {
-                (Some(_), true) => "sse",
-                (Some(_), false) => "http",
-                (None, _) => "stdio",
-            };
+            let transport = c.transport();
             let detail = if let Some(r) = running.iter().find(|r| r.name == c.name) {
                 let mut d = format!("{} · {transport}", plural(r.tools.len(), "tool"));
                 if r.url.as_deref().is_some_and(signed_in) {
