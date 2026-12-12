@@ -22,7 +22,7 @@ def seen(t, timeout=5):
 
 ok('opens the settings list', seen('Settings') and seen('Under the prompt') and seen('Fast mode by default'))
 ok('asks for no sign-in', b'not signed in' not in out and b'Sign in to' not in out)
-term.send(b'\x1b[B' * 5 + b'\r')
+term.send(b'fast mode by' + b'\r')
 ok('says what changed', seen('Fast mode by default: on'))
 path = os.path.join(HOME, 'settings.json')
 ok('saved as it was made', os.path.exists(path) and json.load(open(path)) == {'fastMode': True})
