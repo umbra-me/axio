@@ -5,10 +5,10 @@
 //! stream from its own address.
 
 use super::anthropic::parse_input;
-use super::{Delta, Reply, Request, Stop, Usage, post_stream};
+use super::{Delta, Reply, Request, Stop, Usage, post_stream, request_object, tool_arguments};
 use crate::message::{Block, Message};
 use crate::sse;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::io::BufRead;
 
 /// The endpoint's base, without a trailing slash, and its auth header.
@@ -91,7 +91,7 @@ pub fn models(provider: &str) -> Result<Vec<String>, String> {
 }
 
 pub(crate) fn body(req: &Request) -> Value {
-    let mut messages = vec![json!({"role": "system", "content": req.system})];
+    let mut messages = vec![request_object! { "role": "system", "content": req.system }];
     for m in req.messages {
         push_message(&mut messages, m);
     }
@@ -99,20 +99,25 @@ pub(crate) fn body(req: &Request) -> Value {
         .tools
         .iter()
         .map(|t| {
-            json!({"type": "function", "function": {
-                "name": t.name, "description": t.description, "parameters": t.schema,
-            }})
+            request_object! {
+                "type": "function",
+                "function": request_object! {
+                    "name": t.name.as_str(),
+                    "description": t.description.as_str(),
+                    "parameters": t.schema.clone(),
+                },
+            }
         })
         .collect();
-    let mut body = json!({
-        "model": req.model.id,
+    let mut body = request_object! {
+        "model": req.model.id.as_str(),
         "stream": true,
-        "stream_options": {"include_usage": true},
+        "stream_options": request_object! { "include_usage": true },
         "messages": messages,
         "tools": tools,
-    });
+    };
     if let Some(effort) = req.effort {
-        body["reasoning_effort"] = json!(effort);
+        body["reasoning_effort"] = Value::from(effort);
     }
     body
 }
@@ -130,22 +135,24 @@ fn push_message(out: &mut Vec<Value>, m: &Message) {
                         }
                         text.push_str(t)
                     }
-                    Block::ToolResult { id, output, .. } => out.push(json!({
-                        "role": "tool", "tool_call_id": id, "content": output,
-                    })),
-                    Block::Image { media_type, data } => images.push(json!({
+                    Block::ToolResult { id, output, .. } => out.push(request_object! {
+                        "role": "tool", "tool_call_id": id.as_str(), "content": output.as_str(),
+                    }),
+                    Block::Image { media_type, data } => images.push(request_object! {
                         "type": "image_url",
-                        "image_url": {"url": format!("data:{media_type};base64,{data}")},
-                    })),
+                        "image_url": request_object! {
+                            "url": format!("data:{media_type};base64,{data}"),
+                        },
+                    }),
                     _ => {}
                 }
             }
             if !images.is_empty() {
-                let mut parts = vec![json!({"type": "text", "text": text})];
+                let mut parts = vec![request_object! { "type": "text", "text": text }];
                 parts.extend(images);
-                out.push(json!({"role": "user", "content": parts}));
+                out.push(request_object! { "role": "user", "content": parts });
             } else if !text.is_empty() {
-                out.push(json!({"role": "user", "content": text}));
+                out.push(request_object! { "role": "user", "content": text });
             }
         }
         Message::Assistant { content } => {
@@ -153,25 +160,23 @@ fn push_message(out: &mut Vec<Value>, m: &Message) {
             let calls: Vec<Value> = content
                 .iter()
                 .filter_map(|b| match b {
-                    Block::ToolCall { id, name, input } => Some(json!({
-                        "id": id, "type": "function",
-                        "function": {"name": name, "arguments": match input {
-                            Value::String(raw) => raw.clone(),
-                            #[cfg(feature = "ordered-json")]
-                            other => crate::sorted_json(other).to_string(),
-                            #[cfg(not(feature = "ordered-json"))]
-                            other => other.to_string(),
-                        }},
-                    })),
+                    Block::ToolCall { id, name, input } => Some(request_object! {
+                        "id": id.as_str(),
+                        "type": "function",
+                        "function": request_object! {
+                            "name": name.as_str(),
+                            "arguments": tool_arguments(input),
+                        },
+                    }),
                     _ => None,
                 })
                 .collect();
-            let mut msg = json!({
+            let mut msg = request_object! {
                 "role": "assistant",
-                "content": if text.is_empty() { Value::Null } else { json!(text) },
-            });
+                "content": if text.is_empty() { Value::Null } else { Value::String(text) },
+            };
             if !calls.is_empty() {
-                msg["tool_calls"] = json!(calls);
+                msg["tool_calls"] = Value::Array(calls);
             }
             out.push(msg);
         }
@@ -284,6 +289,7 @@ pub(crate) fn parse_stream<R: BufRead>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn assembles_text_and_split_tool_calls() {

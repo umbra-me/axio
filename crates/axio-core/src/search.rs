@@ -3,7 +3,7 @@
 //! fall back to a built-in walk (Glob) or the system grep (Grep). The
 //! terminal's `@` picker lists and ranks files with the same walk.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -15,10 +15,10 @@ const SKIP: &[&str] = &[".git", "node_modules", "target", ".venv", "__pycache__"
 
 pub fn specs() -> Vec<crate::tool_types::ToolSpec> {
     vec![
-        crate::tool_types::ToolSpec {
-            name: "Grep".into(),
-            description: "Search file contents with a regular expression (ripgrep syntax). Prefer this over grep or rg in Bash. output_mode is files_with_matches (default), content or count.".into(),
-            schema: json!({
+        crate::tool_types::ToolSpec::with_schema(
+            "Grep",
+            "Search file contents with a regular expression (ripgrep syntax). Prefer this over grep or rg in Bash. output_mode is files_with_matches (default), content or count.",
+            r#"{
                 "type": "object",
                 "properties": {
                     "pattern": {"type": "string"},
@@ -32,12 +32,12 @@ pub fn specs() -> Vec<crate::tool_types::ToolSpec> {
                 },
                 "required": ["pattern"],
                 "additionalProperties": false
-            }),
-        },
-        crate::tool_types::ToolSpec {
-            name: "Glob".into(),
-            description: "Find files by name pattern, such as **/*.rs or src/**/test_*.py. Returns paths, most recently changed first.".into(),
-            schema: json!({
+            }"#,
+        ),
+        crate::tool_types::ToolSpec::with_schema(
+            "Glob",
+            "Find files by name pattern, such as **/*.rs or src/**/test_*.py. Returns paths, most recently changed first.",
+            r#"{
                 "type": "object",
                 "properties": {
                     "pattern": {"type": "string"},
@@ -45,8 +45,8 @@ pub fn specs() -> Vec<crate::tool_types::ToolSpec> {
                 },
                 "required": ["pattern"],
                 "additionalProperties": false
-            }),
-        },
+            }"#,
+        ),
     ]
 }
 
@@ -378,6 +378,7 @@ fn place(s: &[char], q: &[char]) -> Option<Vec<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn ranked(paths: &[&str], query: &str) -> Vec<String> {
         let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();

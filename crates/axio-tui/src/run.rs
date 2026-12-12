@@ -631,7 +631,12 @@ const BUILTINS: &[(&str, &str, &str, &str)] = &[
         "copy this session so far and continue in the copy",
         "Session",
     ),
-    ("compact", "", "summarize the conversation now", "Session"),
+    (
+        "compact",
+        "[focus]",
+        "summarize the conversation now, on what you name",
+        "Session",
+    ),
     (
         "undo",
         "[path]",
@@ -749,6 +754,12 @@ const BUILTINS: &[(&str, &str, &str, &str)] = &[
     ),
     ("help", "", "list the commands", "Help"),
     ("quit", "", "exit (or Ctrl-D)", "Help"),
+    (
+        "notify",
+        "[off|bell|osc]",
+        "notify when unfocused",
+        "Session",
+    ),
     ("exit", "", "exit (or Ctrl-D)", "Help"),
     ("clear", "", "start a new session", "Session"),
     ("models", "", "pick the model", "Model"),
@@ -844,6 +855,7 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
         profile,
         mut status_line,
         theme,
+        notify,
         mut servers,
         mcp_failed: _,
         role_list,
@@ -866,6 +878,10 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
     // Live speed is part of the default status line only. A settings file
     // that sets statusLine keeps the spinner it has today.
     term.live_speed = status_line.after_turn.is_none();
+    term.notify = notify;
+    if notify != settings::Notify::Off {
+        term::enable_focus_reporting();
+    }
     agent.start(source, &mut term)?;
     eprintln!(
         "{} {}",
@@ -974,10 +990,7 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
             }
             continue;
         }
-        match input
-            .split_once(' ')
-            .map_or((input, ""), |(c, r)| (c, r.trim()))
-        {
+        match axio_core::skills::split_command(input) {
             ("", _) => continue,
             ("/queue", "") => {
                 let rows = term.follow_ups.lines();
@@ -1016,7 +1029,7 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                 }
                 term.dim_line("new session");
             }
-            ("/compact", _) => match agent.compact("manual", &mut term) {
+            ("/compact", focus) => match agent.compact("manual", focus, &mut term) {
                 Ok(true) => {}
                 Ok(false) => term.dim_line("nothing older to compact"),
                 Err(e) => eprintln!("axio: {}", term::clean(&e)),
@@ -1079,6 +1092,18 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                         ))
                     );
                 }
+            }
+            ("/notify", value) => {
+                if let Some(mode) = settings::Notify::parse(value) {
+                    term.notify = mode;
+                    if mode != settings::Notify::Off {
+                        term::enable_focus_reporting();
+                    }
+                } else if !value.is_empty() {
+                    eprintln!("usage: /notify [off|bell|osc]");
+                    continue;
+                }
+                eprintln!("notifications: {}", term.notify.name());
             }
             ("/permissions", _) => {
                 let p = agent.permissions();
@@ -1179,7 +1204,9 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                 let notes = shell_notes
                     .drain(..)
                     .map(|text| message::Block::Text { text });
-                let stopped = match agent.prompt_with(&text, notes.collect(), &mut term) {
+                let result = agent.prompt_with(&text, notes.collect(), &mut term);
+                term::notify(term.keys.as_mut(), term.notify, term::Notification::Done);
+                let stopped = match result {
                     Ok(()) => false,
                     Err(e) if e == agent::ABORTED => {
                         term.event(Event::Notice("stopped"));
