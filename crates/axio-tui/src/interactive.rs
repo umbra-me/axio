@@ -1054,6 +1054,10 @@ fn change_setting(
             Some(v) => serde_json::json!(v),
             None => return,
         },
+        ["theme"] => match pick_one(term, "Theme", &crate::highlight::THEMES) {
+            Some(v) => serde_json::json!(v),
+            None => return,
+        },
         ["model"] => match agent {
             Some(agent) => return pick_model(agent, term, models, None),
             None => match ask(term, "Model for new sessions (provider/model): ") {
@@ -1115,10 +1119,6 @@ fn change_setting(
                 },
             }
         }
-        ["theme"] => match pick_one(term, "Theme", &["dark", "light", "none"]) {
-            Some(v) => serde_json::json!(v),
-            None => return,
-        },
         ["importFromOtherHarnesses"] => {
             match pick_one(term, "Import from other harnesses", &["ask", "off"]) {
                 Some(v) => serde_json::json!(v),
@@ -1166,7 +1166,7 @@ fn change_setting(
         v => v.to_string(),
     };
     let when = match row.path {
-        ["statusLine", _] => " (now and for new sessions)",
+        ["statusLine", _] | ["theme"] => " (now and for new sessions)",
         ["fastMode"] => " for new sessions; /fast changes this session",
         _ => " for new sessions",
     };

@@ -14,5 +14,7 @@
 {"input":{"command":"printf 'deliberate failure\\n' >&2; exit 7"},"name":"Bash","type":"tool"}
 {"ok":false,"text":"deliberate failure\n[exit code 7]","type":"tool_end"}
 {"text":"**Field notes updated.**\n","type":"text"}
+{"text":"```rust\nlet code = 7; // fr","type":"text"}
+{"text":"om \"check\"\n```\n","type":"text"}
 {"text":"The check exited with code 7.\n","type":"text"}
-{"model":"golden/fixture","refused":[],"session":"<SESSION>","spend":{"onPlan":false,"unpricedTokens":1560,"usd":0.0},"text":"**Field notes updated.**\nThe check exited with code 7.\n","type":"result","usage":{"cacheRead":0,"cacheWrite":0,"input":1520,"output":40}}
+{"model":"golden/fixture","refused":[],"session":"<SESSION>","spend":{"onPlan":false,"unpricedTokens":1560,"usd":0.0},"text":"**Field notes updated.**\n```rust\nlet code = 7; // from \"check\"\n```\nThe check exited with code 7.\n","type":"result","usage":{"cacheRead":0,"cacheWrite":0,"input":1520,"output":40}}

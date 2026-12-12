@@ -764,11 +764,12 @@ the `mcp` section of `~/.axio/agent/auth.json`.
 | `!` at the start of a line | shell mode: Enter runs the rest in your shell without the model, Esc stops it (see the commands below) |
 | Tab | complete a `/command`, or a path after `@` |
 | Ctrl-R | search prompt history (Enter takes the match, Esc cancels) |
+| Ctrl-V | paste an image from the clipboard as an `@` mention (`/paste` does the same) |
 
 `@path` in a prompt attaches that file (up to 256 KB), an image (PNG, JPEG,
 GIF or WebP, up to 3.7 MB) or a directory listing, so the model does not have
 to read it first. Dropping an image file on the terminal pastes its path as an
-`@` mention.
+`@` mention. `/paste`, or Ctrl-V, does the same with an image on the clipboard.
 
 Commands:
 
@@ -822,6 +823,13 @@ Commands:
   applies at once), or in settings.json, where an empty list hides the line:
   `"statusLine": {"underPrompt": ["model", "context", "cost"], "afterTurn":
   ["context", "output", "cache", "time", "speed", "first", "files", "stopped"]}`.
+- Code blocks in Rust, Python, JavaScript or TypeScript, Go, shell, JSON,
+  TOML, YAML and C show keywords, strings, comments and numbers in your
+  terminal's own 16 colours, so its palette decides the look. `"theme"` in
+  settings.json, or `/settings` → "Theme", picks `dark` (the
+  default), `light` or `none` (code in one colour). `NO_COLOR`,
+  `TERM=dumb` (or no `TERM`, outside Windows), or output that is not a
+  terminal prints everything without colour, and the markdown as written.
 - `/context` shows what fills the context window: a bar, then the system
   prompt, AGENTS.md, skills list, MCP guidance, built-in tools, the Agent
   tool, each MCP server's tools and the messages, with the free space and
