@@ -3,6 +3,7 @@
 //! for each tool call and a compact summary of its result.
 
 use crate::markdown::Markdown;
+use crate::message::Message;
 use crate::provider::{Stop, Usage};
 use crate::term;
 use axio_core::front_end::{Event, FrontEnd, InputWake, Permission};
@@ -91,6 +92,7 @@ pub struct Term {
     /// Colour and spinner on stderr.
     pub color: bool,
     pub keys: Option<term::Keys>,
+    pub notify: crate::settings::Notify,
     pub turn: Usage,
     pub turn_started: Instant,
     /// Live speed on the spinner. Off when settings.json sets `statusLine`,
@@ -144,6 +146,7 @@ impl Term {
         Term {
             color: color_err,
             keys: None,
+            notify: crate::settings::Notify::Off,
             turn: Usage::default(),
             turn_started: Instant::now(),
             live_speed: true,
@@ -184,6 +187,15 @@ impl Term {
 
     pub fn dim(&self, s: &str) -> String {
         self.paint(DIM, s)
+    }
+
+    #[inline(never)]
+    pub fn dim_line(&self, text: &str) {
+        if self.color {
+            eprintln!("{DIM}{text}{RESET}");
+        } else {
+            eprintln!("{text}");
+        }
     }
 
     /// Lines sent during the turn that the model never got to; they become
@@ -496,10 +508,15 @@ fn fit_tail(s: &str, cols: usize) -> String {
     format!("…{}", tail.into_iter().collect::<String>())
 }
 
+#[inline(never)]
+pub(crate) fn assistant_text(message: &Message) -> Option<String> {
+    matches!(message, Message::Assistant { .. }).then(|| message.text())
+}
+
 /// Where a resumed session left off: the last prompt and the end of the
 /// last reply, as dim lines.
-pub fn recap(messages: &[crate::message::Message]) -> Vec<String> {
-    use crate::message::{Block, Message};
+pub fn recap(messages: &[Message]) -> Vec<String> {
+    use crate::message::Block;
     let prompt = messages.iter().rev().find_map(|m| match m {
         Message::User { content } => {
             fn typed(b: &Block) -> Option<&str> {
@@ -523,10 +540,10 @@ pub fn recap(messages: &[crate::message::Message]) -> Vec<String> {
         }
         Message::Assistant { .. } => None,
     });
-    let reply = messages.iter().rev().find_map(|m| match m {
-        Message::Assistant { .. } => Some(m.text()).filter(|t| !t.trim().is_empty()),
-        Message::User { .. } => None,
-    });
+    let reply = messages
+        .iter()
+        .rev()
+        .find_map(|message| assistant_text(message).filter(|text| !text.trim().is_empty()));
     let mut out = Vec::new();
     if let Some(p) = prompt {
         out.push(format!("› {}", clip(p.trim(), 100)));
@@ -757,7 +774,7 @@ impl Term {
     fn notice(&mut self, text: &str) {
         self.flush_reads();
         self.settle();
-        eprintln!("{}", self.dim(&term::clean(text)));
+        self.dim_line(&term::clean(text));
     }
 
     fn agents_running(&mut self, line: &str) {
@@ -925,6 +942,11 @@ impl FrontEnd for Term {
         self.settle();
         let color = self.color;
         let title = format!("{} {question}", self.paint(YELLOW, "?"));
+        term::notify(
+            self.keys.as_mut(),
+            self.notify,
+            term::Notification::Permission,
+        );
         let keys = self.keys.as_mut()?;
         let choices = options
             .iter()
@@ -949,6 +971,11 @@ impl FrontEnd for Term {
         let question = term::clean(question);
         self.settle();
         let mark = self.paint(YELLOW, "?");
+        term::notify(
+            self.keys.as_mut(),
+            self.notify,
+            term::Notification::Question,
+        );
         let Some(keys) = &mut self.keys else {
             return false;
         };

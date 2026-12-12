@@ -1,10 +1,10 @@
 //! Terminal input without a terminal library: termios switches modes, a thread
 //! reads raw bytes, and `parse` turns them into keys.
 
-use axio_core::front_end::InputWake;
 pub use axio_core::text::{char_width, clean, clean_value, text_width};
+use axio_core::{front_end::InputWake, settings::Notify};
 use std::collections::VecDeque;
-use std::io::{Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 #[cfg(not(any(
     all(
         target_os = "linux",
@@ -19,7 +19,8 @@ use std::io::{Read, Write};
     target_os = "macos",
     windows
 )))]
-use std::process::{Command, Stdio};
+use std::process::Stdio;
+use std::process::{Command, ExitStatus};
 #[cfg(not(any(
     all(
         target_os = "linux",
@@ -35,8 +36,10 @@ use std::process::{Command, Stdio};
     windows
 )))]
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
+use std::thread::{self, Thread};
 use std::time::Duration;
 
 /// How long a lone Escape waits for the rest of an escape sequence.
@@ -67,6 +70,7 @@ pub enum Key {
     Tab,
     /// Shift+Tab.
     BackTab,
+    Focus(bool),
     /// A sequence axio has no use for, such as an F-key.
     Other,
 }
@@ -166,7 +170,9 @@ fn csi(next: &mut dyn FnMut(Option<Duration>) -> Option<u8>) -> Key {
         ("200", b'~') => paste(next),
         ("", b'Z') => Key::BackTab,
         (params, b'u') => kitty_key(params),
-        // F-keys, Shift-Tab, focus events and the like: never a stop.
+        ("", b'I') => Key::Focus(true),
+        ("", b'O') => Key::Focus(false),
+        // F-keys and the like: never a stop.
         _ => Key::Other,
     }
 }
@@ -237,11 +243,45 @@ fn paste(next: &mut dyn FnMut(Option<Duration>) -> Option<u8>) -> Key {
     )
 }
 
+/// Recognize the legacy and kitty Ctrl-G terminators before the next read.
+fn compose_in(bytes: &[u8], prefix: &mut usize) -> bool {
+    const KITTY: &[u8] = b"\x1b[103;";
+    let mut found = false;
+    for &b in bytes {
+        match (*prefix, b) {
+            (_, 0x07) => {
+                found = true;
+                *prefix = 0;
+            }
+            (2, b'0' | b'+') => {}
+            (i, b' '..=b'?') if i == KITTY.len() => {}
+            (i, b'u') if i == KITTY.len() => {
+                found = true;
+                *prefix = 0;
+            }
+            (i, b) if KITTY.get(i) == Some(&b) => *prefix += 1,
+            (_, b'\x1b') => *prefix = 1,
+            _ => *prefix = 0,
+        }
+    }
+    found
+}
+
+const READING: usize = usize::MAX;
+const STOP: usize = usize::MAX - 1;
+
+fn next_chunk(chunk: usize) -> usize {
+    (chunk + 1) & (usize::MAX >> 1)
+}
+
 /// Keys from the terminal, read by a background thread so a running turn can
 /// still notice Escape and Ctrl-C.
 pub struct Keys {
     rx: Receiver<Vec<u8>>,
+    reader: Option<(Thread, Arc<AtomicUsize>)>,
+    chunk: usize,
     pending: VecDeque<u8>,
+    focused: bool,
     wake: Arc<Mutex<Option<InputWake>>>,
     /// Keys typed during a turn, replayed into the next prompt.
     typed_ahead: VecDeque<Key>,
@@ -264,26 +304,54 @@ impl Keys {
         let (tx, rx) = channel();
         let wake = Arc::new(Mutex::new(None::<InputWake>));
         let reader_wake = wake.clone();
-        std::thread::spawn(move || {
-            let mut stdin = std::io::stdin();
+        let parked_at = Arc::new(AtomicUsize::new(READING));
+        let reader_parked_at = parked_at.clone();
+        let reader = thread::spawn(move || {
+            let mut stdin = io::stdin();
             let mut buf = [0u8; 256];
+            let mut prefix = 0;
+            let mut chunk = 0;
             while let Ok(n) = stdin.read(&mut buf) {
-                // Publish the whole read before Escape can be interpreted.
-                if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                let bytes = &buf[..n];
+                chunk = next_chunk(chunk);
+                let paused = compose_in(bytes, &mut prefix);
+                // Earlier chunks can still be queued. Only the consumer of
+                // this chunk can hand stdin to the editor or resume the reader.
+                if paused
+                    && reader_parked_at
+                        .compare_exchange(READING, chunk, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_err()
+                {
                     break;
                 }
-                if buf[..n]
-                    .iter()
-                    .any(|b| matches!(b, b'\r' | b'\n' | 0x1b | 0x03))
+                if n == 0 || tx.send(bytes.to_vec()).is_err() {
+                    break;
+                }
+                if (paused
+                    || bytes
+                        .iter()
+                        .any(|b| matches!(b, b'\r' | b'\n' | 0x1b | 0x03)))
                     && let Some(wake) = &*reader_wake.lock().unwrap()
                 {
                     wake();
+                }
+                if paused {
+                    loop {
+                        match reader_parked_at.load(Ordering::Relaxed) {
+                            STOP => return,
+                            READING => break,
+                            _ => thread::park(),
+                        }
+                    }
                 }
             }
         });
         Keys {
             rx,
+            reader: Some((reader.thread().clone(), parked_at)),
+            chunk: 0,
             pending: VecDeque::new(),
+            focused: true,
             wake,
             typed_ahead: VecDeque::new(),
             steered: Vec::new(),
@@ -298,14 +366,36 @@ impl Keys {
         *self.wake.lock().unwrap() = wake;
     }
 
+    #[inline(never)]
+    fn resume_reader(&self) {
+        if let Some((thread, parked_at)) = &self.reader
+            && parked_at.load(Ordering::Relaxed) == self.chunk
+        {
+            parked_at.store(READING, Ordering::Relaxed);
+            thread.unpark();
+        }
+    }
+
+    pub fn can_compose(&self) -> bool {
+        self.reader
+            .as_ref()
+            .is_some_and(|(_, parked_at)| parked_at.load(Ordering::Relaxed) == self.chunk)
+    }
+
+    fn received(&mut self, bytes: Vec<u8>) {
+        self.chunk = next_chunk(self.chunk);
+        self.pending = bytes.into();
+    }
+
     fn refill(&mut self, wait: Option<Duration>) -> Option<()> {
         if self.pending.is_empty() {
+            self.resume_reader();
             let bytes = match wait {
                 None => self.rx.recv().ok(),
                 Some(d) if d.is_zero() => self.rx.try_recv().ok(),
                 Some(d) => self.rx.recv_timeout(d).ok(),
             }?;
-            self.pending = bytes.into();
+            self.received(bytes);
         }
         Some(())
     }
@@ -315,6 +405,28 @@ impl Keys {
         self.pending.pop_front()
     }
 
+    fn read_key(&mut self, wait: Duration) -> Option<Key> {
+        let key = parse(&mut |w| self.byte(w), wait)?;
+        if let Key::Focus(focused) = key {
+            self.focused = focused;
+            return Some(Key::Other);
+        }
+        Some(key)
+    }
+
+    /// Apply focus events already queued by the reader before sending a notice.
+    /// Save other input for the prompt or dialog that will receive it.
+    pub fn unfocused(&mut self) -> bool {
+        while self.refill(Some(Duration::ZERO)).is_some() {
+            if let Some(key) = self.read_key(ESC_WAIT)
+                && key != Key::Other
+            {
+                self.typed_ahead.push_back(key);
+            }
+        }
+        !self.focused
+    }
+
     /// The next key, or `Some(None)` if none arrives within `wait`. `None`
     /// means stdin closed.
     pub fn next_for(&mut self, wait: Duration) -> Option<Option<Key>> {
@@ -322,13 +434,14 @@ impl Keys {
             return Some(Some(k));
         }
         if self.pending.is_empty() {
+            self.resume_reader();
             match self.rx.recv_timeout(wait) {
-                Ok(bytes) => self.pending = bytes.into(),
+                Ok(bytes) => self.received(bytes),
                 Err(RecvTimeoutError::Timeout) => return Some(None),
                 Err(RecvTimeoutError::Disconnected) => return None,
             }
         }
-        Some(parse(&mut |w| self.byte(w), ESC_WAIT))
+        Some(self.read_key(ESC_WAIT))
     }
 
     /// Blocks for the next key, typed-ahead keys first; `None` when stdin closed.
@@ -336,7 +449,7 @@ impl Keys {
         if let Some(k) = self.typed_ahead.pop_front() {
             return Some(k);
         }
-        parse(&mut |w| self.byte(w), ESC_WAIT)
+        self.read_key(ESC_WAIT)
     }
 
     /// The next key if one arrives within `wait`.
@@ -345,7 +458,7 @@ impl Keys {
             return Some(k);
         }
         self.refill(Some(wait))?;
-        parse(&mut |w| self.byte(w), ESC_WAIT)
+        self.read_key(ESC_WAIT)
     }
 
     /// During a turn: whether Esc or Ctrl-C was pressed. Other keys are kept
@@ -355,7 +468,7 @@ impl Keys {
         // covered by the PTY suite. CSI, SS3 and paste still wait for their tails.
         let esc_wait = if cfg!(unix) { Duration::ZERO } else { ESC_WAIT };
         while self.refill(Some(Duration::ZERO)).is_some() {
-            match parse(&mut |w| self.byte(w), esc_wait) {
+            match self.read_key(esc_wait) {
                 Some(Key::Esc | Key::Ctrl('c')) => {
                     self.typed_ahead.clear();
                     return true;
@@ -377,11 +490,23 @@ impl Keys {
                 {
                     self.recalls += 1
                 }
+                // Once the turn polls again, a read may be in flight. Only
+                // Ctrl-G pressed at the prompt can hand stdin to the editor.
+                Some(Key::Ctrl('g')) => {}
                 Some(k) => self.typed_ahead.push_back(k),
                 None => return false,
             }
         }
         false
+    }
+}
+
+impl Drop for Keys {
+    fn drop(&mut self) {
+        if let Some((thread, parked_at)) = &self.reader {
+            parked_at.store(STOP, Ordering::Relaxed);
+            thread.unpark();
+        }
     }
 }
 
@@ -425,6 +550,9 @@ impl Keys {
         let (tx, rx) = channel();
         let keys = Keys {
             rx,
+            reader: None,
+            chunk: 0,
+            focused: true,
             pending: VecDeque::new(),
             wake: Arc::default(),
             typed_ahead: VecDeque::new(),
@@ -497,48 +625,150 @@ fn stty(args: &[&str]) -> Option<String> {
 )))]
 static SAVED: OnceLock<String> = OnceLock::new();
 
+/// Write one terminal message and flush it while holding the same output lock.
+#[inline(never)]
+pub(crate) fn write_stdout(parts: &[&str]) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    for part in parts {
+        out.write_all(part.as_bytes())?;
+    }
+    out.flush()
+}
+
 /// Character-at-a-time input with signals off, so Ctrl-C reaches the editor
 /// as a key. Output processing stays on, so `\n` still returns the carriage.
 pub struct RawMode;
 
+#[cfg(windows)]
+use win as mode;
+
+static RAW_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 impl RawMode {
-    #[cfg(windows)]
     pub fn enter() -> Option<RawMode> {
-        win::enter()?;
+        activate()?;
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             restore();
             previous(info);
         }));
-        print!("\x1b[?2004h\x1b[>1u");
-        let _ = std::io::stdout().flush();
         Some(RawMode)
     }
 
-    #[cfg(not(windows))]
-    pub fn enter() -> Option<RawMode> {
-        mode::enter()?;
-        let previous = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            restore();
-            previous(info);
-        }));
-        print!("\x1b[?2004h\x1b[>1u");
-        let _ = std::io::stdout().flush();
-        Some(RawMode)
+    pub fn run_editor(&self, command: &mut Command) -> Result<Option<&'static str>, &'static str> {
+        let focus = FOCUS_REPORTING.load(Ordering::Relaxed);
+        restore();
+        let error = match editor_status(command) {
+            Ok(status) if status.success() => None,
+            Ok(_) => Some("editor exited unsuccessfully"),
+            Err(_) => Some("could not start the editor"),
+        };
+        activate().ok_or("could not restore raw terminal mode after the editor")?;
+        if focus {
+            enable_focus_reporting();
+        }
+        Ok(error)
     }
 }
 
+static FOCUS_REPORTING: AtomicBool = AtomicBool::new(false);
+
+fn can_report_focus(tty: bool, term: Option<&std::ffi::OsStr>) -> bool {
+    tty && term != Some(std::ffi::OsStr::new("dumb"))
+}
+
+#[inline(never)]
+pub fn enable_focus_reporting() {
+    if !FOCUS_REPORTING.load(Ordering::Relaxed)
+        && can_report_focus(
+            std::io::stdout().is_terminal(),
+            std::env::var_os("TERM").as_deref(),
+        )
+    {
+        FOCUS_REPORTING.store(true, Ordering::Relaxed);
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(b"\x1b[?1004h");
+        let _ = out.flush();
+    }
+}
+
+pub enum Notification {
+    Done,
+    Permission,
+    Question,
+}
+
+fn notification(mode: Notify, event: Notification) -> &'static [u8] {
+    match (mode, event) {
+        (Notify::Off, _) => b"",
+        (Notify::Bell, _) => b"\x07",
+        (Notify::Osc, Notification::Done) => b"\x1b]777;notify;Axio;Turn finished\x1b\\",
+        (Notify::Osc, Notification::Permission) => {
+            b"\x1b]777;notify;Axio;Waiting for permission\x1b\\"
+        }
+        (Notify::Osc, Notification::Question) => {
+            b"\x1b]777;notify;Axio;Waiting for an answer\x1b\\"
+        }
+    }
+}
+
+#[inline(never)]
+pub fn notify(keys: Option<&mut Keys>, mode: Notify, event: Notification) {
+    if mode != Notify::Off
+        && FOCUS_REPORTING.load(Ordering::Relaxed)
+        && keys.is_some_and(Keys::unfocused)
+    {
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(notification(mode, event));
+        let _ = out.flush();
+    }
+}
+
+#[inline(never)]
+fn activate() -> Option<()> {
+    mode::enter()?;
+    RAW_ACTIVE.store(true, Ordering::Relaxed);
+    let _ = write_stdout(&["\x1b[?2004h\x1b[>1u"]);
+    Some(())
+}
+
+#[inline(never)]
 fn restore() {
-    // Pop the kitty keyboard flags pushed in `enter`. Terminals that never
-    // saw the push ignore the pop.
-    print!("\x1b[?2004l\x1b[<u");
-    let _ = std::io::stdout().flush();
-    #[cfg(windows)]
-    win::restore();
-    #[cfg(unix)]
-    mode::restore();
+    if FOCUS_REPORTING.swap(false, Ordering::Relaxed) {
+        let _ = std::io::stdout().write_all(b"\x1b[?1004l");
+    }
+    if RAW_ACTIVE.swap(false, Ordering::Relaxed) {
+        // Pop the kitty keyboard flags pushed in activate.
+        let _ = write_stdout(&["\x1b[?2004l\x1b[<u"]);
+        mode::restore();
+    }
 }
+
+#[cfg(unix)]
+fn editor_status(command: &mut Command) -> io::Result<ExitStatus> {
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+    extern "C" fn ignore(_: i32) {}
+    const SIGINT: i32 = 2;
+    const SIGQUIT: i32 = 3;
+    // The terminal sends these signals to the foreground process group.
+    // Caught handlers are reset on exec, so only axio ignores them.
+    let signals = [SIGINT, SIGQUIT];
+    // SAFETY: ignore has the signal handler ABI and does no work.
+    let old = signals.map(|sig| unsafe { signal(sig, ignore as *const () as usize) });
+    let result = command.status();
+    for (sig, handler) in signals.into_iter().zip(old) {
+        if handler != usize::MAX {
+            // SAFETY: signal returned this handler for the same signal.
+            unsafe { signal(sig, handler) };
+        }
+    }
+    result
+}
+
+#[cfg(windows)]
+use win::editor_status;
 
 /// The Windows console through kernel32, without a crate: virtual-terminal
 /// input and output (Windows 10 and later) make the console speak the same
@@ -594,6 +824,7 @@ mod win {
         fn GetConsoleOutputCP() -> u32;
         fn GetConsoleCP() -> u32;
         fn GetConsoleScreenBufferInfo(console: Handle, info: *mut BufferInfo) -> i32;
+        fn SetConsoleCtrlHandler(handler: extern "system" fn(u32) -> i32, add: i32) -> i32;
     }
 
     /// The modes and code pages before axio changed them.
@@ -613,8 +844,17 @@ mod win {
                 GetStdHandle(STD_INPUT_HANDLE),
                 GetStdHandle(STD_OUTPUT_HANDLE),
             );
-            let (in_mode, out_mode) = (mode(input)?, mode(output)?);
-            let _ = SAVED.set((in_mode, out_mode, GetConsoleCP(), GetConsoleOutputCP()));
+            let saved = match SAVED.get() {
+                Some(saved) => *saved,
+                None => (
+                    mode(input)?,
+                    mode(output)?,
+                    GetConsoleCP(),
+                    GetConsoleOutputCP(),
+                ),
+            };
+            let (in_mode, out_mode, ..) = saved;
+            let _ = SAVED.set(saved);
             let raw_in = (in_mode
                 & !(ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT))
                 | ENABLE_VIRTUAL_TERMINAL_INPUT;
@@ -641,6 +881,17 @@ mod win {
                 SetConsoleOutputCP(out_cp);
             }
         }
+    }
+
+    pub fn editor_status(command: &mut super::Command) -> super::io::Result<super::ExitStatus> {
+        extern "system" fn ignore(event: u32) -> i32 {
+            i32::from(matches!(event, 0 | 1)) // Ctrl-C and Ctrl-Break
+        }
+        // SAFETY: ignore has the required ABI and remains valid until removed.
+        unsafe { SetConsoleCtrlHandler(ignore, 1) };
+        let result = command.status();
+        unsafe { SetConsoleCtrlHandler(ignore, 0) };
+        result
     }
 
     pub fn width() -> Option<usize> {
@@ -860,7 +1111,7 @@ mod mode {
     static SAVED: OnceLock<Termios> = OnceLock::new();
 
     pub fn enter() -> Option<()> {
-        let original = get(0)?;
+        let original = SAVED.get().copied().or_else(|| get(0))?;
         let mut raw = original;
         apply_raw(&mut raw);
         if !set(0, &raw) {
@@ -933,11 +1184,19 @@ mod mode {
     use super::{SAVED, stty};
 
     pub fn enter() -> Option<()> {
-        let saved = stty(&["-g"])?;
+        let saved = match SAVED.get() {
+            Some(saved) => {
+                stty(&[saved])?;
+                None
+            }
+            None => Some(stty(&["-g"])?),
+        };
         stty(&[
             "-icanon", "-echo", "-isig", "-ixon", "-iexten", "min", "1", "time", "0",
         ])?;
-        let _ = SAVED.set(saved);
+        if let Some(saved) = saved {
+            let _ = SAVED.set(saved);
+        }
         Some(())
     }
 
@@ -971,6 +1230,42 @@ pub(crate) fn raw_mode_round_trip(fd: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notification_bytes_and_terminal_gate() {
+        assert_eq!(notification(Notify::Off, Notification::Done), b"");
+        assert_eq!(notification(Notify::Bell, Notification::Done), b"\x07");
+        assert_eq!(
+            notification(Notify::Osc, Notification::Done),
+            b"\x1b]777;notify;Axio;Turn finished\x1b\\"
+        );
+        assert_eq!(
+            notification(Notify::Osc, Notification::Permission),
+            b"\x1b]777;notify;Axio;Waiting for permission\x1b\\"
+        );
+        assert_eq!(
+            notification(Notify::Osc, Notification::Question),
+            b"\x1b]777;notify;Axio;Waiting for an answer\x1b\\"
+        );
+        assert!(can_report_focus(true, None));
+        assert!(!can_report_focus(false, None));
+        assert!(!can_report_focus(true, Some(std::ffi::OsStr::new("dumb"))));
+    }
+
+    #[test]
+    fn focus_reports_update_state_without_eating_text() {
+        let (tx, mut keys) = input();
+        assert!(!keys.unfocused());
+        tx.send(b"\x1b".to_vec()).unwrap();
+        tx.send(b"[Oa".to_vec()).unwrap();
+        assert!(keys.unfocused());
+        assert_eq!(keys.next(), Some(Key::Char('a')));
+        tx.send(b"\x1b[Ib".to_vec()).unwrap();
+        assert!(!keys.stop_requested());
+        assert!(!keys.unfocused());
+        assert_eq!(keys.next(), Some(Key::Other));
+        assert_eq!(keys.next(), Some(Key::Char('b')));
+    }
 
     fn keys(input: &[u8]) -> Vec<Key> {
         let mut bytes: VecDeque<u8> = input.iter().copied().collect();
@@ -1035,6 +1330,36 @@ mod tests {
     }
 
     #[test]
+    fn only_potential_compose_keys_park_the_reader() {
+        let mut prefix = 0;
+        assert!(!compose_in(b"up\x1b[100;5u", &mut prefix));
+        assert!(!compose_in(b"\x1b[10", &mut prefix));
+        assert!(!compose_in(b"3;5", &mut prefix));
+        assert!(compose_in(b"u", &mut prefix));
+        assert!(compose_in(b"draft\x07", &mut prefix));
+    }
+
+    #[test]
+    fn the_editor_only_takes_stdin_on_the_parked_chunk() {
+        let (tx, mut keys) = input();
+        let parked_at = Arc::new(AtomicUsize::new(2));
+        keys.reader = Some((thread::current(), parked_at.clone()));
+        tx.send(b"queued".to_vec()).unwrap();
+        tx.send(vec![7]).unwrap();
+        tx.send(b"x".to_vec()).unwrap();
+
+        for ch in "queued".chars() {
+            assert_eq!(keys.next(), Some(Key::Char(ch)));
+            assert!(!keys.can_compose());
+        }
+        assert_eq!(keys.next(), Some(Key::Ctrl('g')));
+        assert!(keys.can_compose());
+        assert_eq!(keys.next(), Some(Key::Char('x')));
+        assert!(!keys.can_compose());
+        assert_eq!(parked_at.load(Ordering::Relaxed), READING);
+    }
+
+    #[test]
     fn parses_text_controls_and_sequences() {
         assert_eq!(
             keys("hé\r\x7f\x03\x1b[A\x1b[D\x1bOC\x1b[3~\x1b\r\x1b[1;5D".as_bytes()),
@@ -1059,7 +1384,13 @@ mod tests {
         assert_eq!(keys(b"\x1b"), [Key::Esc]);
         assert_eq!(
             keys(b"\x1b[Z\x1b[15~\x1bd\x1b[I\x1bOP"),
-            [Key::BackTab, Key::Other, Key::Other, Key::Other, Key::Other],
+            [
+                Key::BackTab,
+                Key::Other,
+                Key::Other,
+                Key::Focus(true),
+                Key::Other
+            ],
             "Shift-Tab, F5, Alt-d, focus-in and F1 are not Esc"
         );
     }
