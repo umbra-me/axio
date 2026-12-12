@@ -210,6 +210,9 @@ pub struct Agent {
     /// Where the held tools' section starts in `system`.
     held_at: Option<usize>,
     complete: Arc<Complete>,
+    /// A test's scripted replies stand in for the provider.
+    #[cfg(test)]
+    scripted: bool,
 }
 
 /// How often one turn sends a paused reply back before it gives up.
@@ -257,6 +260,8 @@ impl Agent {
             held: Vec::new(),
             held_at: None,
             complete: Arc::new(provider::complete),
+            #[cfg(test)]
+            scripted: false,
             max_retries: 4,
             retry_unit: Duration::from_secs(1),
             max_turns: None,
@@ -697,6 +702,17 @@ impl Agent {
         f: impl Fn(&Request, &mut dyn FnMut(Delta)) -> Result<Reply, String> + Send + Sync + 'static,
     ) {
         self.complete = Arc::new(f);
+        self.scripted = true;
+    }
+
+    /// The line naming `ax setup` when a turn needs a key the model's
+    /// provider does not have.
+    pub fn sign_in_hint(&self) -> Option<String> {
+        #[cfg(test)]
+        if self.scripted {
+            return None;
+        }
+        crate::first_run::hint(&self.model.provider)
     }
 
     pub fn tool_names(&self) -> Vec<&str> {

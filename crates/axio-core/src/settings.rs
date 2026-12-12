@@ -25,6 +25,8 @@ pub struct Settings {
     pub compact_model: Option<String>,
     /// Fast mode by default, on models that have it.
     pub fast_mode: Option<bool>,
+    /// `dark`, `light` or `none` (no colour).
+    pub theme: Option<String>,
     /// Replaces axio's base system prompt: text, or `@file`.
     pub system_prompt: Option<String>,
     /// Added to the system prompt: text, or `@file`.
@@ -133,6 +135,7 @@ impl Settings {
             sandbox_network: over.sandbox_network.or(self.sandbox_network),
             compact_model: over.compact_model.or(self.compact_model),
             fast_mode: over.fast_mode.or(self.fast_mode),
+            theme: over.theme.or(self.theme),
             system_prompt: over.system_prompt.or(self.system_prompt),
             append_system_prompt: over.append_system_prompt.or(self.append_system_prompt),
             permissions: PermissionSettings {
@@ -232,6 +235,7 @@ pub const KEYS: &[&str] = &[
     "profile",
     "hyperlinks",
     "fastMode",
+    "theme",
     "compactModel",
     "systemPrompt",
     "appendSystemPrompt",
@@ -506,6 +510,11 @@ fn problems(doc: &serde_json::Value, file: &Path) -> Vec<String> {
     {
         out.push(format!("{v} is not ask or off"));
     }
+    if let Some(v) = &settings.theme
+        && !matches!(v.as_str(), "dark" | "light" | "none")
+    {
+        out.push(format!("{v} is not dark, light or none"));
+    }
     let mut hooks = crate::hooks::Hooks::new(PathBuf::new());
     hooks.add(doc, None, file);
     out.extend(hooks.skipped);
@@ -546,6 +555,12 @@ fn locked(
     let name = target.file_name().unwrap_or_default().to_string_lossy();
     let _held = crate::auth::hold_at(&target.with_file_name(format!(".{name}.lock")))?;
     crate::auth::write(&target, &make(&target)?)
+}
+
+/// Writes `doc` as the whole of `file`, for axio's own state, where a file
+/// that does not parse is only lost state; otherwise as [`update_object`].
+pub fn replace(file: &Path, mut doc: Object) -> Result<(), String> {
+    locked(file, &mut |_| Ok(std::mem::take(&mut doc)))
 }
 
 /// Sets a dotted `key` in the settings file `file`, keeping every other key
@@ -1008,6 +1023,7 @@ mod tests {
             ("permissions.allow", serde_json::json!(["Bash(echo"])),
             ("profile", serde_json::json!("no-such-profile")),
             ("importFromOtherHarnesses", serde_json::json!("maybe")),
+            ("theme", serde_json::json!("blue")),
             (
                 "hooks.Stop",
                 serde_json::json!([{"hooks": [{"type": "prompt", "prompt": "x"}]}]),
@@ -1021,6 +1037,9 @@ mod tests {
             ("permissions.defaultMode", serde_json::json!("acceptEdits")),
             ("permissions.allow", serde_json::json!(["Bash(echo:*)"])),
             ("profile", serde_json::json!("full")),
+            ("theme", serde_json::json!("dark")),
+            ("theme", serde_json::json!("light")),
+            ("theme", serde_json::json!("none")),
             (
                 "hooks.Stop",
                 serde_json::json!([{"hooks": [{"type": "command", "command": "true"}]}]),
