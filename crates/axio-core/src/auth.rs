@@ -18,7 +18,10 @@ static PATH: OnceLock<PathBuf> = OnceLock::new();
 /// Uses `home/auth.json`, folding in an older `mcp-auth.json` once.
 pub fn set_home(home: &Path) {
     migrate(home);
-    let _ = PATH.set(home.join("auth.json"));
+    if PATH.set(home.join("auth.json")).is_ok() {
+        // Warn at startup with or without a prompt or a model list request.
+        crate::provider::responses::configured();
+    }
 }
 
 fn migrate(home: &Path) {
@@ -298,8 +301,8 @@ pub fn saved(path: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Whether `provider` lacks the key it needs. Providers axio has no
-/// built-in endpoint for treat their key as optional.
+/// Whether `provider` lacks the key it needs. Other chat completions
+/// endpoints treat their key as optional.
 pub fn missing_key(provider: &str) -> bool {
     match provider {
         "anthropic" => {
@@ -310,6 +313,7 @@ pub fn missing_key(provider: &str) -> bool {
         "openai"
         | "openrouter"
         | crate::provider::OLLAMA_CLOUD
+        | crate::provider::responses::PROVIDER
         | crate::provider::opencode::PROVIDER => api_key(provider).is_none(),
         _ => false,
     }

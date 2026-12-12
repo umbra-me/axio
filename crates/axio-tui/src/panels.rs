@@ -76,8 +76,9 @@ pub fn skill_rows(lib: &Library) -> Vec<Choice> {
             others.push(Choice::new(k.name.clone(), detail));
         }
     }
-    runnable.sort_by(|a, b| a.label.cmp(&b.label));
-    others.sort_by(|a, b| a.label.cmp(&b.label));
+    let by_label = |a: &Choice, b: &Choice| a.label.cmp(&b.label);
+    runnable.sort_by(by_label);
+    others.sort_by(by_label);
     runnable.extend(others);
     runnable
 }

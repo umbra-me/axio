@@ -220,12 +220,31 @@ fn replay_records(
         if !read(&mut line)? {
             break;
         }
-        let Ok(v) = serde_json::from_slice::<Value>(&line) else {
+        let Ok(mut v) = serde_json::from_slice::<Value>(&line) else {
             continue; // A crash can leave a partial record.
         };
-        match v["type"].as_str() {
-            Some("message") => {
-                if let Ok(m) = serde_json::from_value::<Message>(v["message"].clone()) {
+        // The tag is copied into a word before the message is taken out,
+        // so the strings in the message are moved, not cloned.
+        enum Kind {
+            Message,
+            Compaction,
+            Rewind,
+            Change,
+            Other,
+        }
+        let kind = match v.get("type").and_then(Value::as_str) {
+            Some("message") => Kind::Message,
+            Some("compaction") => Kind::Compaction,
+            Some("rewind") => Kind::Rewind,
+            Some("change") => Kind::Change,
+            _ => Kind::Other,
+        };
+        match kind {
+            Kind::Message => {
+                let Some(raw) = v.as_object_mut().and_then(|o| o.remove("message")) else {
+                    continue;
+                };
+                if let Some(m) = Message::from_stored(raw) {
                     close_open_calls(&mut messages, Some(&m));
                     let prompt = crate::agent::prompt_text(&m).is_some();
                     if keep_said {
@@ -239,7 +258,7 @@ fn replay_records(
                     }
                 }
             }
-            Some("compaction") => {
+            Kind::Compaction => {
                 if let Some(summary) = v["summary"].as_str() {
                     close_open_calls(&mut messages, None);
                     compact::apply(&mut messages, summary);
@@ -252,7 +271,7 @@ fn replay_records(
                     }
                 }
             }
-            Some("rewind") => {
+            Kind::Rewind => {
                 if let Some(keep) = v["keep"].as_u64() {
                     messages.truncate(keep as usize);
                     if let Some(log) = log.as_deref_mut() {
@@ -265,7 +284,7 @@ fn replay_records(
                     said.truncate(cut);
                 }
             }
-            Some("change") => {
+            Kind::Change => {
                 if let Some(log) = log.as_deref_mut() {
                     log.load(&v);
                 }
@@ -1082,6 +1101,113 @@ mod tests {
         assert_eq!(loaded.last().unwrap().text(), "continued");
         assert_eq!(latest(&dir), Some(path));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_bad_message_is_skipped_and_a_compaction_still_applies() {
+        let dir = std::env::temp_dir().join(format!("axio-session-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = Session::create(&dir, Path::new("/w")).unwrap();
+        let path = s.path.clone();
+        drop(s);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(
+                b"{\"type\":\"message\",\"message\":1}\n\
+                  {\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"kept\"}]}}\n\
+                  {\"type\":\"compaction\",\"summary\":\"sum\",\"message\":1}\n",
+            )
+            .unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded[0].text().contains("sum"), "{}", loaded[0].text());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn readers_agree(line: &str) -> bool {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return true;
+        };
+        if v.get("type").and_then(Value::as_str) != Some("message") {
+            return true;
+        }
+        let raw = v.get("message").cloned().unwrap_or(Value::Null);
+        let via_serde = serde_json::from_value::<Message>(raw.clone());
+        let via_reader = Message::from_stored(raw);
+        match (via_serde, via_reader) {
+            (Ok(a), Some(b)) => a == b,
+            (Err(_), None) => true,
+            _ => false,
+        }
+    }
+
+    fn bench_shaped_transcript(turns: usize) -> String {
+        let prose = "The parser reads one token at a time and keeps a small stack of open brackets so that it can report the first unbalanced one. ";
+        let listing = (0..60)
+            .map(|n| format!("{n:4} | let value_{n} = compute(input, {n}) + offset; // keep"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut out = String::from(
+            "{\"type\":\"session\",\"version\":1,\"cwd\":\"/work\",\"created_ms\":1}\n",
+        );
+        for t in 0..turns {
+            let call = format!("call_{t}");
+            for message in [
+                json!({"role": "user", "content": [{"type": "text", "text": format!("Step {t}: {prose}{prose}")}]}),
+                json!({"role": "assistant", "content": [{"type": "tool_call", "id": call, "name": "Bash", "input": {"command": format!("sed -n 1,60p src/part_{t}.rs")}}]}),
+                json!({"role": "user", "content": [{"type": "tool_result", "id": call, "output": listing, "is_error": false}]}),
+                json!({"role": "assistant", "content": [{"type": "text", "text": format!("## Step {t}\n\n{prose}{prose}{prose}{prose}{prose}{prose}")}]}),
+            ] {
+                out.push_str(
+                    &serde_json::to_string(&json!({"type": "message", "message": message}))
+                        .unwrap(),
+                );
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn saved_sessions_decode_like_serde() {
+        let mut compared = 0;
+        let golden = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../crates/axio-gui/tests/sessions");
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(&golden).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                files.push(path);
+            }
+        }
+        files.sort();
+        assert!(
+            !files.is_empty(),
+            "no golden sessions in {}",
+            golden.display()
+        );
+        for path in &files {
+            let text = std::fs::read_to_string(path).unwrap();
+            for (n, line) in text.lines().enumerate() {
+                if !line.contains("\"message\"") {
+                    continue;
+                }
+                assert!(readers_agree(line), "{}:{} {line}", path.display(), n + 1);
+                compared += 1;
+            }
+        }
+        let shaped = bench_shaped_transcript(2);
+        for (n, line) in shaped.lines().enumerate() {
+            assert!(readers_agree(line), "bench shape line {n}");
+            if line.contains("\"message\"") {
+                compared += 1;
+            }
+        }
+        // A message field that is not an object is rejected by both.
+        assert!(readers_agree(r#"{"type":"message","message":1}"#));
+        assert!(compared > 8, "compared {compared} messages");
     }
 
     fn call(id: &str) -> Message {

@@ -1,0 +1,321 @@
+{
+  "model": "claude-opus-5-5",
+  "max_tokens": 64000,
+  "stream": true,
+  "cache_control": {
+    "type": "ephemeral"
+  },
+  "system": "You are \"axio\".\nBe brief ✓",
+  "tools": [
+    {
+      "name": "Read",
+      "description": "Reads a file.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      },
+      "eager_input_streaming": true
+    },
+    {
+      "name": "Bash",
+      "description": "Runs a command.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "string"
+          }
+        }
+      },
+      "eager_input_streaming": true
+    },
+    {
+      "type": "web_search_20250305",
+      "name": "web_search",
+      "max_uses": 5
+    }
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Fix the \"parser\" in src/a.rs\nand run tests ✓ — naïve 😀 \u0001 </tag> \\ /"
+        },
+        {
+          "type": "image",
+          "source": {
+            "type": "base64",
+            "media_type": "image/png",
+            "data": "iVBORw0KGgo="
+          }
+        },
+        {
+          "type": "text",
+          "text": "second paragraph\ttab"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "thinking",
+          "thinking": "plan",
+          "signature": "sig"
+        },
+        {
+          "type": "text",
+          "text": "I'll read it."
+        },
+        {
+          "type": "tool_use",
+          "id": "call_1",
+          "name": "Read",
+          "input": {
+            "path": "src/a.rs",
+            "limit": 20,
+            "z": null,
+            "a": [
+              1.5,
+              true
+            ]
+          }
+        },
+        {
+          "type": "tool_use",
+          "id": "call_2",
+          "name": "Bash",
+          "input": {}
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "call_1",
+          "content": "fn main() {}\n// sixty lines\r\n",
+          "is_error": false
+        },
+        {
+          "type": "tool_result",
+          "tool_use_id": "call_2",
+          "content": "error: test failed\n",
+          "is_error": true
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "call_3",
+          "name": "Odd",
+          "input": {}
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "call_3",
+          "content": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "is_error": false
+        },
+        {
+          "type": "text",
+          "text": "and keep going"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "server_tool_use",
+          "id": "srv_1",
+          "name": "web_search",
+          "input": {
+            "query": "q"
+          }
+        },
+        {
+          "type": "web_search_tool_result",
+          "tool_use_id": "srv_1",
+          "content": []
+        },
+        {
+          "type": "text",
+          "text": "It was "
+        },
+        {
+          "type": "text",
+          "text": "1916",
+          "citations": [
+            {
+              "type": "web_search_result_location",
+              "url": "https://e.x",
+              "title": "E",
+              "cited_text": "1916"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": ", in Petoskey."
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "next"
+        }
+      ]
+    }
+  ],
+  "output_config": {
+    "effort": "max"
+  },
+  "speed": "fast",
+  "thinking": {
+    "type": "adaptive",
+    "display": "summarized"
+  }
+}
+=====
+{
+  "model": "claude-opus-5-5",
+  "max_tokens": 64000,
+  "stream": true,
+  "cache_control": {
+    "type": "ephemeral"
+  },
+  "system": "You write compaction summaries of a coding agent's session.",
+  "tools": [],
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<transcript>\nUser: Fix the \"parser\" in src/a.rs\nand run tests ✓ — naïve 😀 \u0001 </tag> \\ /\n\nUser: [an image]\n\nUser: \n\nUser: second paragraph\ttab\n\nAssistant: I'll read it.\n\nAssistant called Read: {\"path\":\"src/a.rs\",\"limit\":20,\"z\":null,\"a\":[1.5,true]}\n\nAssistant called Bash: \"{\\\"command\\\":\\\"cargo test\\\"\"\n\nTool result: fn main() {}\n// sixty lines\r\n\n\nTool error: error: test failed\n\n\nAssistant called Odd: [1,2]\n\nTool result: éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé […]\n\nUser: and keep going\n\nAssistant: It was \n\nAssistant: 1916\n\nAssistant: , in Petoskey.\n\nUser: next\n\nAssistant: done\n\n</transcript>\n\nSummarize the transcript inside <summary></summary> tags. Include relevant information in the summary such that this conversation will be continued by a new context window without needing to redo work or be reprovided with relevant constraints or context. Be sure to preserve: (1) any difficulties or problems that came up, and how they were handled or resolved; (2) any possibilities, options, or approaches that were raised, tried, or set aside, and why; (3) anything that was asked for, decided, agreed, ruled out, or established as a preference, constraint, or boundary - stated exactly; (4) exactly where things stand now - what has been covered, settled, or completed so far; (5) anything still open, unresolved, promised, or expected to happen next; (6) specific details that would be hard to reconstruct - names, numbers, dates, exact wording, links or references - kept exactly. Be complete on these even at the cost of length; keep everything else concise. Weight the two voices differently: keep what the user said, asked for, shared, or established carefully and close to their own words; your own explanations and reasoning can be condensed much further, to what they concluded or produced - as long as nothing in the six items above is dropped. Do not call any tools while writing this summary; respond with text only."
+        }
+      ]
+    }
+  ],
+  "output_config": {
+    "effort": "max"
+  },
+  "speed": "fast",
+  "thinking": {
+    "type": "adaptive",
+    "display": "summarized"
+  }
+}
+=====
+{
+  "model": "claude-opus-5-5",
+  "max_tokens": 64000,
+  "stream": true,
+  "cache_control": {
+    "type": "ephemeral"
+  },
+  "system": "You are \"axio\".\nBe brief ✓",
+  "tools": [
+    {
+      "name": "Read",
+      "description": "Reads a file.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      },
+      "eager_input_streaming": true
+    },
+    {
+      "name": "Bash",
+      "description": "Runs a command.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "string"
+          }
+        }
+      },
+      "eager_input_streaming": true
+    },
+    {
+      "type": "web_search_20250305",
+      "name": "web_search",
+      "max_uses": 5
+    }
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Fix the \"parser\" in src/a.rs\nand run tests ✓ — naïve 😀 \u0001 </tag> \\ /"
+        },
+        {
+          "type": "text",
+          "text": "second paragraph\ttab"
+        },
+        {
+          "type": "text",
+          "text": "and keep going"
+        },
+        {
+          "type": "text",
+          "text": "next"
+        },
+        {
+          "type": "text",
+          "text": "This session was compacted. The user's recent requests are above, verbatim. Summary of the work so far:\n<summary>\nthe summary\n</summary>"
+        },
+        {
+          "type": "text",
+          "text": "after"
+        }
+      ]
+    }
+  ],
+  "output_config": {
+    "effort": "max"
+  },
+  "speed": "fast",
+  "thinking": {
+    "type": "adaptive",
+    "display": "summarized"
+  }
+}

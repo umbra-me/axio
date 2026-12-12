@@ -64,6 +64,11 @@ Options:
       --no-session      Do not save this session
       --profile <name>  minimal, standard (default), full or one in
                         ~/.axio/agent/profiles/ (env AXIO_PROFILE)
+      --system-prompt <text|@file>  Replace axio's base prompt; AGENTS.md
+                        files, skills, the date and the working directory
+                        stay (setting systemPrompt)
+      --append-system-prompt <text|@file>  Add to the system prompt
+                        (setting appendSystemPrompt)
       --trust           Trust this project's configuration for this run
       --permission-mode <mode>  default, acceptEdits, plan or bypassPermissions
                         (env AXIO_PERMISSION_MODE";
@@ -72,6 +77,7 @@ const USAGE_OPTIONS_END: &str = ")
       --dangerously-skip-permissions  Never ask (bypassPermissions)
       --no-project-config  Ignore this project's .axio/ and .mcp.json
       --no-import       Skip hooks, plugins and servers from other harnesses
+      --git-context     Add the branch and recent commits to the prompt
   -h, --help            Show this help
   -V, --version         Show the version
 
@@ -90,7 +96,8 @@ Commands: /new, /undo, /rewind, /history, /output, /compact, /status, /context, 
 
 const USAGE_CREDENTIALS: &str = "Credentials come from the environment (ANTHROPIC_API_KEY or
 ANTHROPIC_AUTH_TOKEN, OPENAI_API_KEY, OPENROUTER_API_KEY, OLLAMA_CLOUD_API_KEY,
-OPENCODE_GO_API_KEY or OPENCODE_API_KEY, <NAME>_BASE_URL and <NAME>_API_KEY
+OPENCODE_GO_API_KEY or OPENCODE_API_KEY, RESPONSES_BASE_URL and RESPONSES_API_KEY,
+<NAME>_BASE_URL and <NAME>_API_KEY
 for other providers) or from ~/.axio/agent/auth.json, which
 `axio auth set <provider>` writes.";
 
@@ -130,9 +137,12 @@ struct Args {
     no_session: bool,
     trust: bool,
     permission_mode: Option<String>,
+    system_prompt: Option<String>,
+    append_system_prompt: Option<String>,
     profile: Option<String>,
     no_project_config: bool,
     no_import: bool,
+    git_context: bool,
     /// `axio mcp …`, run after configuration loads.
     mcp_command: Option<Vec<String>>,
     /// `axio agents`: list the sub-agent roles.
@@ -148,11 +158,14 @@ impl Args {
             trust: self.trust,
             no_project_config: self.no_project_config,
             no_import: self.no_import,
+            git_context: self.git_context,
             profile: self.profile.clone().or_else(program_profile),
             model: self.model.clone(),
             effort: self.effort.clone(),
             ultra: self.ultra,
             permission_mode: self.permission_mode.clone(),
+            system_prompt: self.system_prompt.clone(),
+            append_system_prompt: self.append_system_prompt.clone(),
             resume: match (&self.session, self.resume_latest, self.pick_session) {
                 (Some(p), _, _) => workspace::Resume::Named(p.clone()),
                 (None, true, _) => workspace::Resume::Latest,
@@ -244,6 +257,9 @@ fn parse_args() -> Result<Option<Args>, String> {
             cli::FlagId::Profile => a.profile = Some(value(flag.value)?),
             cli::FlagId::NoProjectConfig => a.no_project_config = true,
             cli::FlagId::NoImport => a.no_import = true,
+            cli::FlagId::SystemPrompt => a.system_prompt = Some(value(flag.value)?),
+            cli::FlagId::AppendSystemPrompt => a.append_system_prompt = Some(value(flag.value)?),
+            cli::FlagId::GitContext => a.git_context = true,
         }
     }
     Ok(Some(a))
@@ -1035,6 +1051,8 @@ mod tests {
             "OLLAMA_CLOUD_API_KEY",
             "OPENCODE_GO_API_KEY",
             "OPENCODE_API_KEY",
+            "RESPONSES_BASE_URL",
+            "RESPONSES_API_KEY",
         ] {
             assert!(usage.contains(key), "the help does not name {key}");
         }

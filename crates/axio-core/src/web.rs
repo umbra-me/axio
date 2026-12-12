@@ -2,17 +2,17 @@
 //! readable text. With a `prompt`, the agent has a small model answer it from
 //! the page (see `Agent::digest`).
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::io::Read;
 use std::time::Duration;
 
 const MAX_BYTES: u64 = 5 * 1024 * 1024;
 
 pub fn spec() -> crate::tool_types::ToolSpec {
-    crate::tool_types::ToolSpec {
-        name: "WebFetch".into(),
-        description: "Fetch a web page or text file over http(s). HTML is reduced to readable text with links kept. With a prompt, a small model answers it from the page and only the answer comes back, which keeps long pages out of the conversation; without one you get the whole text.".into(),
-        schema: json!({
+    crate::tool_types::ToolSpec::with_schema(
+        "WebFetch",
+        "Fetch a web page or text file over http(s). HTML is reduced to readable text with links kept. With a prompt, a small model answers it from the page and only the answer comes back, which keeps long pages out of the conversation; without one you get the whole text.",
+        r#"{
             "type": "object",
             "properties": {
                 "url": {"type": "string", "description": "An http or https URL"},
@@ -20,8 +20,8 @@ pub fn spec() -> crate::tool_types::ToolSpec {
             },
             "required": ["url"],
             "additionalProperties": false
-        }),
-    }
+        }"#,
+    )
 }
 
 pub fn fetch(input: &Value) -> Result<String, String> {
@@ -300,6 +300,7 @@ pub fn html_to_text(html: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn redirect_targets_and_sites() {

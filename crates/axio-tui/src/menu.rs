@@ -46,7 +46,11 @@ pub struct Picker {
     effort: Option<(Vec<Vec<String>>, String)>,
     /// Replaces the usual key hint after the title.
     hint: Option<String>,
+    /// Orders and filters the choices for a query in place of word matching.
+    rank: Option<Rank>,
 }
+
+type Rank = Box<dyn Fn(&str) -> Vec<usize>>;
 
 /// Whether a choice becomes the default or lasts for this session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +85,7 @@ impl Picker {
             typed_prefix: None,
             hint: None,
             effort: None,
+            rank: None,
         };
         if let Some(c) = current.filter(|c| *c < p.choices.len()) {
             p.selected = c;
@@ -95,6 +100,13 @@ impl Picker {
     /// something else.
     pub fn with_hint(mut self, hint: &str) -> Picker {
         self.hint = Some(hint.into());
+        self
+    }
+
+    /// Starts from `query` and lists what `rank` gives for each query.
+    pub fn ranked(mut self, query: &str, rank: impl Fn(&str) -> Vec<usize> + 'static) -> Picker {
+        self.query = query.into();
+        self.rank = Some(Box::new(rank));
         self
     }
 
@@ -165,6 +177,9 @@ impl Picker {
 
     /// Indexes of the choices whose label or detail holds every typed word.
     fn filtered(&self) -> Vec<usize> {
+        if let Some(rank) = &self.rank {
+            return rank(&self.query);
+        }
         let words: Vec<String> = self
             .query
             .split_whitespace()
@@ -848,6 +863,19 @@ pub fn ask(keys: &mut Keys, question: &str, hidden: bool) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ranked_picker_shows_its_ranking() {
+        let choices = ["a.rs", "b.rs", "c.rs"].map(|c| Choice::new(c, "")).into();
+        let mut p = Picker::new("Files", choices, None).ranked("c", |q| match q {
+            "c" => vec![2, 0],
+            _ => vec![1],
+        });
+        assert_eq!(p.current(), Some(2), "starts from the query it was given");
+        assert_eq!(p.lines(40, false)[p.filter_row(40)], "› c");
+        p.key(Key::Char('x'));
+        assert_eq!(p.key(Key::Enter), Step::Picked(1));
+    }
 
     #[test]
     fn a_long_title_wraps_and_the_filter_row_follows_it() {
