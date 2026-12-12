@@ -21,6 +21,7 @@ const COMMANDS: &[&[&str]] = &[
     &["completions"],
     &["completions", "bash"],
     &["app"],
+    &["gui"],
     &["export"],
     &["export", "-s", "x"],
     &["export", "-o", "out.md"],

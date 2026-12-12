@@ -25,13 +25,6 @@ fn every_shells_completion_names_every_subcommand_from_the_table() {
                 );
                 continue;
             }
-            if command.name == "gui" && !cfg!(feature = "gui") {
-                assert!(
-                    !contains_word(&script, "gui"),
-                    "{shell:?} offers gui in a build without that feature"
-                );
-                continue;
-            }
             assert!(
                 contains_word(&script, command.name),
                 "{shell:?} completion does not name {}",
