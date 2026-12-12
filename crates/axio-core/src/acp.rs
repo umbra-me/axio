@@ -949,7 +949,7 @@ fn preview(
         _ => None,
     };
     if batch {
-        let diff = |old: &str, new: &str| json!({"type": "diff", "path": shown, "oldText": old, "newText": new});
+        let diff = |old: &str, new: &str| diff_content(&shown, Some(old), new);
         let combined = old.and_then(|old| {
             let (new, _) = crate::tools::apply_edit_batch(old.clone(), input, &path).ok()?;
             Some(diff(&old, &new))
@@ -969,7 +969,7 @@ fn preview(
             },
             |diff| vec![diff],
         );
-        return (locations, json!(content));
+        return (locations, Value::Array(content));
     }
     let s = |k: &str| input[k].as_str().unwrap_or("");
     let diff = match tool {

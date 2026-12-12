@@ -5,7 +5,7 @@ pub use crate::process::kill;
 pub use crate::text::strip_ansi;
 use crate::tool_status::tool_status_text;
 pub use crate::tool_types::{Modules, STOPPED, ToolSpec, WEB_SEARCH};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -22,10 +22,11 @@ pub fn specs_for(m: Modules) -> Vec<ToolSpec> {
         && let Some(edit) = v.iter_mut().find(|t| t.name == "Edit")
     {
         edit.description = "Replace exact text using old_string and new_string or an ordered edits batch. Each old_string must match once, whitespace included. Set replace_all for every match. An empty top-level old_string creates a file. A batch writes only if every edit matches.".into();
-        edit.schema["properties"]["edits"] = json!({
+        edit.schema["properties"]["edits"] = serde_json::from_str(
+            r#"{
             "type": "array",
             "minItems": 1,
-            "maxItems": MAX_EDITS,
+            "maxItems": null,
             "items": {
                 "type": "object",
                 "properties": {
@@ -36,12 +37,15 @@ pub fn specs_for(m: Modules) -> Vec<ToolSpec> {
                 "required": ["old_string", "new_string"],
                 "additionalProperties": false
             }
-        });
-        edit.schema["required"] = json!(["file_path"]);
-        edit.schema["oneOf"] = json!([
+        }"#,
+        )
+        .expect("invalid edits schema");
+        edit.schema["properties"]["edits"]["maxItems"] = MAX_EDITS.into();
+        edit.schema["required"] = Value::Array(vec!["file_path".into()]);
+        edit.schema["oneOf"] = serde_json::from_str(r#"[
             {"required": ["edits"], "properties": {"old_string": false, "new_string": false, "replace_all": false}},
             {"required": ["old_string", "new_string"], "properties": {"edits": false}}
-        ]);
+        ]"#).expect("invalid replacement variants");
     }
     if m.search {
         v.extend(crate::search::specs());
