@@ -1,13 +1,13 @@
 //! The `plan` module's TodoWrite tool: the model keeps a short task list,
 //! which the terminal shows after each update.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 pub fn spec() -> crate::tool_types::ToolSpec {
-    crate::tool_types::ToolSpec {
-        name: "TodoWrite".into(),
-        description: "Keep a short plan for multi-step work. Send the whole list each time; mark one item in_progress while you work on it and completed as soon as it is done. Skip it for simple tasks.".into(),
-        schema: json!({
+    crate::tool_types::ToolSpec::with_schema(
+        "TodoWrite",
+        "Keep a short plan for multi-step work. Send the whole list each time; mark one item in_progress while you work on it and completed as soon as it is done. Skip it for simple tasks.",
+        r#"{
             "type": "object",
             "properties": {
                 "todos": {"type": "array", "items": {
@@ -22,8 +22,8 @@ pub fn spec() -> crate::tool_types::ToolSpec {
             },
             "required": ["todos"],
             "additionalProperties": false
-        }),
-    }
+        }"#,
+    )
 }
 
 /// Validates the list and renders it for the model and the terminal.
@@ -49,6 +49,7 @@ pub fn write(input: &Value) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn renders_and_validates() {
