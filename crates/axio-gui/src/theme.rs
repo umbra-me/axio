@@ -78,6 +78,13 @@ pub struct Space {
     pub radius: Pixels,
     /// The width of a list row's leading label.
     pub gutter: Pixels,
+    pub composer_width: Pixels,
+    pub composer_radius: Pixels,
+    pub prompt_min: Pixels,
+    pub prompt_height: Pixels,
+    pub dialog_width: Pixels,
+    pub control: Pixels,
+    pub send_size: Pixels,
 }
 
 /// The tokens in use, as a GPUI global.
@@ -147,6 +154,13 @@ impl Theme {
                 xl: px(24.),
                 radius: px(6.),
                 gutter: px(52.),
+                composer_width: px(760.),
+                composer_radius: px(12.),
+                prompt_min: px(44.),
+                prompt_height: px(224.),
+                dialog_width: px(580.),
+                control: px(28.),
+                send_size: px(32.),
             },
         }
     }

@@ -4,6 +4,7 @@ members = [
     "crates/axio-core",
     "crates/axio-dev",
     "crates/axio-dictate",
+    "crates/axio-dispatch",
     "crates/axio-gui",
     "crates/axio-protocol",
     "crates/axio-remote",

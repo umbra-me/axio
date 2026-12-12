@@ -22,6 +22,68 @@ const GREEN: &str = "\x1b[32m";
 const YELLOW: &str = "\x1b[33m";
 const CYAN: &str = "\x1b[36m";
 pub const DIM: &str = "\x1b[2m";
+
+/// Live output speed for the spinner. The same floor as
+/// [`axio_core::agent::Speed::rate`]: too little output is not a speed.
+/// Whether to show it is `Term::live_speed`, not an argument here.
+pub fn live_speed_mark(tokens: u64, secs: f64) -> Option<String> {
+    if tokens < 20 || secs < 0.2 {
+        return None;
+    }
+    Some(format!("{:.0} tok/s", tokens as f64 / secs))
+}
+
+/// Speed of streaming replies only. Each pair is one reply's output tokens
+/// and the seconds from its first token to its end. A tool between replies
+/// is not a pair, so it cannot pull the rate down.
+pub fn reply_speed(replies: &[(u64, f64)]) -> Option<String> {
+    let tokens = replies.iter().map(|(t, _)| *t).sum();
+    let secs = replies.iter().map(|(_, s)| *s).sum();
+    live_speed_mark(tokens, secs)
+}
+
+/// Summary of a run of read-only tools. A single call is not summarised:
+/// it keeps the header it has today.
+pub fn read_group_line(files: usize, searches: usize) -> String {
+    if files + searches < 2 {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    if files > 0 {
+        let s = if files == 1 { "" } else { "s" };
+        parts.push(format!("read {files} file{s}"));
+    }
+    if searches > 0 {
+        let s = if searches == 1 { "" } else { "s" };
+        parts.push(format!("searched {searches} time{s}"));
+    }
+    parts.join(", ")
+}
+
+/// A successful Read, Grep or Glob joins a group. A failure or a refusal
+/// is its own line.
+pub fn joins_read_group(name: &str, ok: bool) -> bool {
+    ok && note_read(name, 0, 0).is_some()
+}
+
+/// `Some((files, searches))` after counting `name`, when it is read-only.
+fn note_read(name: &str, files: usize, searches: usize) -> Option<(usize, usize)> {
+    match name {
+        "Read" => Some((files + 1, searches)),
+        "Grep" | "Glob" => Some((files, searches + 1)),
+        _ => None,
+    }
+}
+
+/// Headers and results held back while Read, Grep and Glob run in a row.
+struct ReadRun {
+    files: usize,
+    searches: usize,
+    shown: Vec<String>,
+    detail: String,
+    last_title: String,
+    last_text: String,
+}
 const BOLD: &str = "\x1b[1m";
 const RESET: &str = "\x1b[0m";
 
@@ -31,6 +93,14 @@ pub struct Term {
     pub keys: Option<term::Keys>,
     pub turn: Usage,
     pub turn_started: Instant,
+    /// Live speed on the spinner. Off when settings.json sets `statusLine`,
+    /// so that file is not given a mark it did not have.
+    pub live_speed: bool,
+    /// First token of the reply that is streaming now.
+    reply_open: Option<Instant>,
+    reply_tokens: u64,
+    reply_secs: f64,
+    live_rate: Option<String>,
     /// Totals for the whole session, for the summary on exit.
     pub turns: u32,
     pub total_out: u64,
@@ -47,6 +117,8 @@ pub struct Term {
     previewed: Option<Value>,
     /// Lines the user sent during this turn, not yet given to the model.
     queued: Vec<String>,
+    /// Prompts queued with Alt+Enter, each run as its own turn.
+    pub follow_ups: crate::queue::Queue,
     /// Notes to print once the running tool's output is shown.
     held_notes: Vec<String>,
     /// The latest tool call's header and full result, for /output.
@@ -57,6 +129,8 @@ pub struct Term {
     writing: Option<Writing>,
     /// What the turn printed last, to put a blank line between text and tools.
     last: Shown,
+    /// Consecutive Read, Grep and Glob calls, drawn as one line when the run ends.
+    reads: Option<ReadRun>,
 }
 
 impl Term {
@@ -72,6 +146,11 @@ impl Term {
             keys: None,
             turn: Usage::default(),
             turn_started: Instant::now(),
+            live_speed: true,
+            reply_open: None,
+            reply_tokens: 0,
+            reply_secs: 0.0,
+            live_rate: None,
             turns: 0,
             total_out: 0,
             started: Instant::now(),
@@ -85,10 +164,12 @@ impl Term {
             previewed: None,
             last_output: None,
             queued: Vec::new(),
+            follow_ups: Default::default(),
             held_notes: Vec::new(),
             writing: None,
             thought: String::new(),
             last: Shown::Nothing,
+            reads: None,
         }
     }
 
@@ -106,12 +187,59 @@ impl Term {
         std::mem::take(&mut self.queued)
     }
 
+    /// A notice now, or after the running tool's output.
+    fn note(&mut self, note: String) {
+        if self.tool.is_some() {
+            self.held_notes.push(note);
+        } else {
+            self.notice(&note);
+        }
+    }
+
     pub fn begin_turn(&mut self) {
         self.turn = Usage::default();
         self.turn_started = Instant::now();
         self.turns += 1;
         self.md.reset();
         self.last = Shown::Nothing;
+        self.reply_open = None;
+        self.reply_tokens = 0;
+        self.reply_secs = 0.0;
+        self.live_rate = None;
+        if let Some(k) = &mut self.keys {
+            k.queued = self.follow_ups.len();
+        }
+        self.flush_reads();
+    }
+
+    /// Draw a finished run of reads. One call is printed as it always was.
+    /// A longer run is one line; Ctrl-O shows each header and result.
+    pub fn flush_reads(&mut self) {
+        let Some(run) = self.reads.take() else {
+            return;
+        };
+        // The next spinner may already be on this row. Clear it first so the
+        // held lines are not written onto it.
+        self.unspin();
+        // A blank line when the previous thing was the model's text.
+        self.shown(Shown::Tool);
+        let summary = read_group_line(run.files, run.searches);
+        if summary.is_empty() {
+            for line in run.shown {
+                eprintln!("{line}");
+            }
+            self.last_output = Some((run.last_title, run.last_text));
+            for line in std::mem::take(&mut self.held_notes) {
+                eprintln!("{}", self.dim(&line));
+            }
+            return;
+        }
+        eprintln!("  {}", self.dim(&summary));
+        self.last_output = Some((summary, run.detail));
+        self.last = Shown::Tool;
+        for line in std::mem::take(&mut self.held_notes) {
+            eprintln!("{}", self.dim(&line));
+        }
     }
 
     /// A tool call's header line: its name and what it works on.
@@ -159,8 +287,16 @@ impl Term {
         } else {
             String::new()
         };
+        let speed = if self.live_speed {
+            self.live_rate
+                .as_deref()
+                .map(|r| format!(" · {r}"))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let width = term_width().saturating_sub(4);
-        let mut text = fit(&format!("{label}{time}"), width);
+        let mut text = fit(&format!("{label}{time}{speed}"), width);
         let room = width.saturating_sub(term::text_width(&text) + 3);
         let typing = self.keys.as_ref().map(|k| k.typing()).unwrap_or_default();
         let note = if typing.is_empty() {
@@ -327,7 +463,7 @@ fn latest_line(text: &str, room: usize) -> Option<String> {
 }
 
 /// The start of `s` that fits in `cols` terminal columns.
-fn fit(s: &str, cols: usize) -> String {
+pub(crate) fn fit(s: &str, cols: usize) -> String {
     let mut used = 0;
     s.chars()
         .take_while(|c| {
@@ -473,6 +609,7 @@ fn preview(name: &str, input: &Value, cwd: &Path, color: bool) -> Option<Vec<Str
 
 impl Term {
     fn asking(&mut self, name: &str, input: &Value) {
+        self.flush_reads();
         let (name, input) = (&term::clean(name), &term::clean_value(input));
         let Some(lines) = preview(name, input, &self.cwd, self.color) else {
             return;
@@ -489,17 +626,23 @@ impl Term {
 
     fn tool_start(&mut self, name: &str, input: &Value) {
         let (name, input) = (term::clean(name), term::clean_value(input));
+        let readonly = note_read(&name, 0, 0).is_some();
+        if !readonly {
+            self.flush_reads();
+        }
         self.writing = None;
         self.settle();
-        self.shown(Shown::Tool);
         let (title, detail) = tool_title(&name, &input, &self.cwd);
-        // Asked about and shown already: its header is above the question.
-        if self.previewed.as_ref() != Some(&input) {
-            self.previewed = None;
-            eprintln!(
-                "{}",
-                turn::tool_header(&name, &title, &detail, turn_paint(self.color))
-            );
+        if !readonly {
+            self.shown(Shown::Tool);
+            // Asked about and shown already: its header is above the question.
+            if self.previewed.as_ref() != Some(&input) {
+                self.previewed = None;
+                eprintln!(
+                    "{}",
+                    turn::tool_header(&name, &title, &detail, turn_paint(self.color))
+                );
+            }
         }
         self.tool = Some(ToolCall::new(name, input, &self.cwd));
         let label = if detail.is_empty() {
@@ -515,6 +658,55 @@ impl Term {
         self.unspin();
         let call = self.tool.take().unwrap_or_default();
         let (name, input) = call.parts();
+        if joins_read_group(name, result.is_ok()) {
+            let Some((files, searches)) = note_read(name, 0, 0) else {
+                return;
+            };
+            let (title, detail) = tool_title(name, input, &self.cwd);
+            let header = turn::tool_header(name, &title, &detail, turn_paint(self.color));
+            let body = call.result_lines(&result, &self.cwd, turn_paint(self.color));
+            let mut shown = vec![header];
+            for line in &body {
+                shown.push(format!("  {line}"));
+            }
+            let (Ok(text) | Err(text)) = &result;
+            let run = self.reads.get_or_insert(ReadRun {
+                files: 0,
+                searches: 0,
+                shown: Vec::new(),
+                detail: String::new(),
+                last_title: String::new(),
+                last_text: String::new(),
+            });
+            run.files += files;
+            run.searches += searches;
+            if !run.detail.is_empty() {
+                run.detail.push('\n');
+            }
+            run.detail.push_str(&shown.join("\n"));
+            run.shown.extend(shown);
+            run.last_title = format!("{title} {detail}").trim_end().to_string();
+            run.last_text = text.clone();
+            return;
+        }
+        if note_read(name, 0, 0).is_some() {
+            self.flush_reads();
+            self.shown(Shown::Tool);
+            let (title, detail) = tool_title(name, input, &self.cwd);
+            eprintln!(
+                "{}",
+                turn::tool_header(name, &title, &detail, turn_paint(self.color))
+            );
+            for line in call.result_lines(&result, &self.cwd, turn_paint(self.color)) {
+                eprintln!("  {line}");
+            }
+            let (Ok(text) | Err(text)) = result;
+            self.last_output = Some((format!("{title} {detail}").trim_end().to_string(), text));
+            for line in std::mem::take(&mut self.held_notes) {
+                eprintln!("{}", self.dim(&line));
+            }
+            return;
+        }
         let (title, detail) = tool_title(name, input, &self.cwd);
         // An edit shown above its question is not printed a second time.
         let shown = self.previewed.take().is_some() && name == "Edit" && result.is_ok();
@@ -532,11 +724,12 @@ impl Term {
         self.last_output = Some((format!("{title} {detail}").trim_end().to_string(), text));
         // Lines queued while the tool ran, shown after its output.
         for line in std::mem::take(&mut self.held_notes) {
-            eprintln!("{}", self.dim(&line));
+            eprintln!("{}", self.dim(&term::clean(&line)));
         }
     }
 
     fn stopped(&mut self, stop: &Stop) {
+        self.flush_reads();
         self.settle();
         if let Some(note) = turn::stop_line(stop) {
             eprintln!("{}", self.paint(YELLOW, &note));
@@ -549,9 +742,15 @@ impl Term {
         self.turn.input = u.input;
         self.turn.cache_read = u.cache_read;
         self.turn.cache_write = u.cache_write;
+        if let Some(start) = self.reply_open.take() {
+            self.reply_secs += start.elapsed().as_secs_f64();
+            self.reply_tokens += u.output;
+            self.live_rate = reply_speed(&[(self.reply_tokens, self.reply_secs)]);
+        }
     }
 
     fn notice(&mut self, text: &str) {
+        self.flush_reads();
         self.settle();
         eprintln!("{}", self.dim(&term::clean(text)));
     }
@@ -579,6 +778,10 @@ impl FrontEnd for Term {
     fn event(&mut self, event: Event<'_>) {
         match event {
             Event::Text(t) => {
+                if self.reply_open.is_none() {
+                    self.reply_open = Some(Instant::now());
+                }
+                self.flush_reads();
                 self.unspin();
                 self.md.width = term_width();
                 let out = self.md.push(&term::clean(t));
@@ -589,6 +792,7 @@ impl FrontEnd for Term {
                 }
             }
             Event::Thinking => {
+                self.flush_reads();
                 self.spin("thinking");
                 self.thought.clear();
             }
@@ -597,8 +801,12 @@ impl FrontEnd for Term {
                 self.tick(false);
             }
             Event::ToolCallDelta(name) => {
+                let name = term::clean(name);
+                if note_read(&name, 0, 0).is_none() {
+                    self.flush_reads();
+                }
                 self.settle();
-                let w = Writing::new(&term::clean(name));
+                let w = Writing::new(&name);
                 self.spin(&w.label(&self.cwd));
                 self.writing = Some(w);
             }
@@ -647,12 +855,42 @@ impl FrontEnd for Term {
                 "queued: {} (the model sees it at its next step)",
                 clip(&line, 80)
             );
-            if self.tool.is_some() {
-                self.held_notes.push(note);
-            } else {
-                self.notice(&note);
-            }
+            self.note(note);
             self.queued.push(line);
+        }
+        let (follow_ups, recalls) = self
+            .keys
+            .as_mut()
+            .map(|k| (k.take_follow_ups(), k.take_recalls()))
+            .unwrap_or_default();
+        for line in follow_ups {
+            let note = format!("{} (runs when this turn ends)", clip(&line, 80));
+            let n = self.follow_ups.push(line);
+            self.note(format!("follow-up {n}: {note}"));
+        }
+        for _ in 0..recalls {
+            let n = self.follow_ups.len();
+            if let Some(text) = self.follow_ups.pull_last() {
+                self.note(format!("follow-up {n} back to edit: {}", clip(&text, 80)));
+                if let Some(k) = &mut self.keys {
+                    k.recall(text);
+                }
+            }
+        }
+        if stop {
+            // Text taken back to edit goes back in the queue, which waits.
+            let back = self
+                .keys
+                .as_mut()
+                .map(|k| k.take_recalled())
+                .unwrap_or_default();
+            for text in back {
+                self.follow_ups.push(text);
+            }
+            self.follow_ups.hold();
+        }
+        if let Some(k) = &mut self.keys {
+            k.queued = self.follow_ups.len();
         }
         stop
     }
@@ -718,6 +956,52 @@ mod tests {
     use axio_core::tool_status::BASH_EXIT_CODE_PREFIX;
     use serde_json::json;
 
+    /// A turn's front end whose keys come from the returned channel, with
+    /// one follow-up queued.
+    fn turn_with_a_follow_up() -> (std::sync::mpsc::Sender<Vec<u8>>, Term) {
+        let (tx, keys) = term::Keys::for_test();
+        let mut t = Term::new(Path::new("/tmp"), false, false);
+        t.keys = Some(keys);
+        t.follow_ups.push("later".into());
+        t.begin_turn();
+        (tx, t)
+    }
+
+    #[test]
+    fn a_follow_up_taken_back_with_up_survives_a_later_esc() {
+        let (tx, mut t) = turn_with_a_follow_up();
+        tx.send(b"\x1b[A".to_vec()).unwrap();
+        assert!(!t.interrupted());
+        assert!(t.follow_ups.is_empty(), "Up took it back to edit");
+        tx.send(b"\x1b".to_vec()).unwrap();
+        assert!(t.interrupted(), "Esc on a later poll stops the turn");
+        assert_eq!(t.follow_ups.next().as_deref(), None, "held after the stop");
+        t.follow_ups.release();
+        assert_eq!(t.follow_ups.next().as_deref(), Some("later"));
+    }
+
+    #[test]
+    fn a_follow_up_taken_back_with_up_survives_a_permission_question() {
+        let (tx, mut t) = turn_with_a_follow_up();
+        tx.send(b"\x1b[A".to_vec()).unwrap();
+        assert!(!t.interrupted());
+        // Down then Enter answer "No", the second choice; Esc comes after.
+        // Every key is sent first, so a wrong reader ends instead of waiting.
+        tx.send(b"\x1b[B\r".to_vec()).unwrap();
+        tx.send(b"\x1b".to_vec()).unwrap();
+        drop(tx);
+        let options = ["Yes".to_string(), "No".to_string()];
+        let answer = t.permission(Permission {
+            prompt: "Run `ls`?",
+            options: &options,
+            tool: None,
+        });
+        assert_eq!(answer, Some(1), "the taken-back text did not answer it");
+        assert!(t.interrupted());
+        t.follow_ups.release();
+        assert_eq!(t.follow_ups.next().as_deref(), Some("later"));
+    }
+
     fn tool_lines(
         name: &str,
         input: &Value,
@@ -733,6 +1017,54 @@ mod tests {
             &std::env::current_dir().unwrap(),
             turn_paint(color),
         )
+    }
+
+    #[test]
+    fn live_speed_is_on_by_default_and_a_set_status_line_is_unchanged() {
+        assert_eq!(
+            live_speed_mark(100, 1.0).as_deref(),
+            Some("100 tok/s"),
+            "the default status line shows live speed once a reply is long enough"
+        );
+        let custom: crate::settings::StatusLine =
+            serde_json::from_str(r#"{"afterTurn": ["context", "output"]}"#).unwrap();
+        assert_eq!(
+            crate::panels::shown(&custom.after_turn, &crate::panels::AFTER_TURN),
+            ["context", "output"],
+            "time and speed stay off that list"
+        );
+    }
+
+    #[test]
+    fn two_replies_keep_their_speed_across_a_slow_tool() {
+        assert_eq!(
+            reply_speed(&[(100, 1.0), (100, 1.0)]).as_deref(),
+            Some("100 tok/s"),
+            "a tool between replies is not part of the speed"
+        );
+    }
+
+    #[test]
+    fn a_run_of_reads_is_one_line_and_one_read_is_not() {
+        assert_eq!(read_group_line(4, 2), "read 4 files, searched 2 times");
+        assert_eq!(read_group_line(1, 1), "read 1 file, searched 1 time");
+        assert_eq!(read_group_line(1, 0), "", "one Read stays its own line");
+        assert_eq!(read_group_line(0, 1), "", "one search stays its own line");
+        assert_eq!(note_read("Read", 3, 1), Some((4, 1)));
+        assert_eq!(note_read("Grep", 4, 1), Some((4, 2)));
+        assert_eq!(note_read("Glob", 4, 2), Some((4, 3)));
+        assert_eq!(note_read("Bash", 0, 0), None);
+        assert_eq!(note_read("Edit", 0, 0), None);
+        assert!(joins_read_group("Read", true));
+        assert!(joins_read_group("Grep", true));
+        assert!(joins_read_group("Glob", true));
+        assert!(
+            !joins_read_group("Read", false),
+            "a failed or refused Read stays visible"
+        );
+        assert!(!joins_read_group("Grep", false));
+        assert!(!joins_read_group("Glob", false));
+        assert!(!joins_read_group("Bash", true));
     }
 
     #[test]

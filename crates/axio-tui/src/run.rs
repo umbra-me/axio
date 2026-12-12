@@ -3,6 +3,7 @@
 
 use crate::agent::{self, Agent};
 use crate::provider::{self, Model};
+use crate::queue::Queue;
 use crate::{
     auth, authlog, background, chatgpt, context, cost, editor, interactive, mcp, message, panels,
     permissions, private, profile, session, settings, skills, term, tools, ui, workspace,
@@ -98,7 +99,7 @@ fn status_lines(
     profile: &profile::Profile,
     project: Option<&std::path::Path>,
     term: &ui::Term,
-    servers: &[mcp::ServerConfig],
+    servers: usize,
     failed: &[String],
 ) -> Vec<String> {
     let fast = match (agent.model.fast_mode(), agent.fast) {
@@ -114,7 +115,7 @@ fn status_lines(
     let modules = agent.modules.names().join(", ");
     let running = agent.mcp().servers().len();
     let needs = failed.iter().filter(|f| f.contains(mcp::SIGN_IN)).count();
-    let mcp = match (servers.len(), needs) {
+    let mcp = match (servers, needs) {
         (0, _) => "none configured".to_string(),
         (n, 0) => format!("{running} of {n} running"),
         (n, k) => format!("{running} of {n} running, {k} need sign-in (/mcp)"),
@@ -372,17 +373,40 @@ enum Input {
     Exit,
 }
 
+/// The status line with the follow-up queue under it.
+fn with_queue(status: &str, queue: &Queue) -> String {
+    let mut rows = queue.lines();
+    if !status.is_empty() {
+        rows.insert(0, status.to_string());
+    }
+    rows.join("\n")
+}
+
 /// Edits one prompt until Enter. Ctrl-C twice on an empty line, or Ctrl-D,
 /// exits.
 /// `cycle` is Shift+Tab: it moves to the next permission mode and returns
 /// the new status line.
+/// While follow-ups wait under the prompt, Up on an empty line takes the
+/// last one back to edit.
 fn read_prompt(
     editor: &mut editor::Editor,
     keys: &mut term::Keys,
+    queue: &mut Queue,
     cycle: &mut dyn FnMut(&mut Agent) -> String,
     agent: &mut Agent,
     pastes: &std::path::Path,
 ) -> Input {
+    let mut status = std::mem::take(&mut editor.footer);
+    // Follow-ups taken back with Up during the turn continue here.
+    let mut back = keys.take_recalled();
+    if !back.is_empty() {
+        let typed = editor.text();
+        if !typed.is_empty() {
+            back.insert(0, typed);
+        }
+        editor.prefill(&back.join("\n"));
+    }
+    editor.footer = with_queue(&status, queue);
     let (boot, mut watch) = agent.poll_mcp();
     for line in boot {
         eprintln!("axio: {line}");
@@ -417,7 +441,16 @@ fn read_prompt(
             };
             key
         };
-        let outcome = editor.handle(key);
+        let outcome = match key {
+            term::Key::Up if !queue.is_empty() && editor.text().is_empty() => {
+                if let Some(text) = queue.pull_last() {
+                    editor.prefill(&text);
+                }
+                editor.footer = with_queue(&status, queue);
+                editor::Outcome::Editing
+            }
+            key => editor.handle(key),
+        };
         let previous = drawn.cursor_row;
         match outcome {
             editor::Outcome::Submit(text) => {
@@ -446,7 +479,8 @@ fn read_prompt(
                 continue;
             }
             editor::Outcome::CycleMode => {
-                editor.footer = cycle(agent);
+                status = cycle(agent);
+                editor.footer = with_queue(&status, queue);
             }
             editor::Outcome::PasteImage => match crate::paste::from_clipboard(pastes) {
                 Ok(path) => {
@@ -521,9 +555,17 @@ fn run_shell(command: &str, cwd: &std::path::Path, term: &mut ui::Term) -> Resul
     result
 }
 
+/// Slash commands the terminal understands, including aliases.
+pub fn builtin_slash_commands() -> Vec<String> {
+    BUILTINS
+        .iter()
+        .map(|(name, ..)| format!("/{name}"))
+        .collect()
+}
+
 /// Built-in commands: name, arguments, what each does and its section in
 /// /help.
-const BUILTINS: [(&str, &str, &str, &str); 34] = [
+const BUILTINS: &[(&str, &str, &str, &str)] = &[
     ("new", "", "start a new session", "Session"),
     ("resume", "", "pick a saved session to continue", "Session"),
     ("name", "<title>", "name this session", "Session"),
@@ -542,8 +584,8 @@ const BUILTINS: [(&str, &str, &str, &str); 34] = [
     ("compact", "", "summarize the conversation now", "Session"),
     (
         "undo",
-        "",
-        "put back the files the last turn wrote or edited",
+        "[path]",
+        "put back the files the last turn wrote or edited, or one",
         "Session",
     ),
     (
@@ -570,6 +612,12 @@ const BUILTINS: [(&str, &str, &str, &str); 34] = [
         "paste",
         "",
         "paste a clipboard image (or Ctrl-V)",
+        "Session",
+    ),
+    (
+        "queue",
+        "[clear]",
+        "follow-ups queued with Alt+Enter; clear drops them",
         "Session",
     ),
     (
@@ -614,7 +662,7 @@ const BUILTINS: [(&str, &str, &str, &str); 34] = [
     (
         "mcp",
         "",
-        "MCP servers: status, tools, sign-in",
+        "MCP servers: status, tools, session controls, sign-in",
         "Extensions",
     ),
     (
@@ -715,6 +763,9 @@ fn help(lib: &skills::Library) -> String {
     );
     s.push_str("\n  Enter sends · Alt-Enter or a trailing \\ adds a line · Esc stops a turn");
     s.push_str(
+        "\n  During a turn: Enter steers it · Alt-Enter queues a follow-up · Up takes one back",
+    );
+    s.push_str(
         "\n  !command runs in your shell without the model; the output goes with your next message",
     );
     s
@@ -726,6 +777,7 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
         cwd,
         mut prompt,
         prepared,
+        terminal,
     } = launch;
     let workspace::Prepared {
         mut agent,
@@ -734,17 +786,27 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
         project,
         profile,
         mut status_line,
-        servers,
+        theme,
+        mut servers,
         mcp_failed: _,
         role_list,
         resumed,
         source,
     } = prepared;
     let sessions = session::dir_for(&home, &cwd);
-    let mut term = crate::term_for(&cwd);
-
-    let _raw = term::RawMode::enter().ok_or("could not configure the terminal")?;
-    term.keys = Some(term::Keys::spawn());
+    // After setup, its terminal and key reader carry on, and its sign-in
+    // was the offer: Esc there is not asked again here.
+    let after_setup = terminal.is_some();
+    let (mut term, _raw, mut models) = match terminal {
+        Some(t) => (t.term, t.raw, t.models),
+        None => {
+            let mut term = crate::term_for(&cwd, theme.as_deref());
+            let raw = term::RawMode::enter().ok_or("could not configure the terminal")?;
+            term.keys = Some(term::Keys::spawn());
+            (term, raw, interactive::ModelCache::new())
+        }
+    };
+    term.live_speed = status_line.after_turn.is_none();
     agent.start(source, &mut term)?;
     eprintln!(
         "{} {}",
@@ -783,12 +845,11 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
     editor.history = load_history();
     editor.cwd = Some(cwd.clone());
     editor.commands = command_list(&library);
-    let mut models = interactive::ModelCache::new();
     editor.color = term.color;
     // With no credential for the model's provider there is nothing to talk
     // to yet: offer every way to sign in, a subscription included, before
     // the first prompt. Leaving the list still gets a prompt.
-    if auth::missing_key(&agent.model.provider) {
+    if !after_setup && auth::missing_key(&agent.model.provider) {
         eprintln!(
             "{}",
             term.dim(&format!("not signed in to {} yet", agent.model.provider))
@@ -802,6 +863,13 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
         }
     }
     loop {
+        if prompt.is_empty()
+            && let Some(next) = term.follow_ups.next()
+        {
+            println!();
+            println!("{}{}", editor::PROMPT, term::clean(&next));
+            prompt = next;
+        }
         if prompt.is_empty() {
             println!();
             editor.footer = footer(
@@ -814,9 +882,21 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                 agent.set_mode(agent.permissions().mode.next());
                 footer(agent, &items)
             };
-            match read_prompt(&mut editor, keys, &mut cycle, &mut agent, &sessions) {
+            match read_prompt(
+                &mut editor,
+                keys,
+                &mut term.follow_ups,
+                &mut cycle,
+                &mut agent,
+                &sessions,
+            ) {
                 Input::Line(line) => {
                     save_history(&line);
+                    // A prompt the user sends, or Enter on an empty one, lets
+                    // follow-ups that Esc held run after it; a command does not.
+                    if !line.trim_start().starts_with(['/', '!']) {
+                        term.follow_ups.release();
+                    }
                     prompt = line;
                 }
                 Input::Exit => break,
@@ -845,6 +925,23 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
             .map_or((input, ""), |(c, r)| (c, r.trim()))
         {
             ("", _) => continue,
+            ("/queue", "") => {
+                let rows = term.follow_ups.lines();
+                if rows.is_empty() {
+                    eprintln!(
+                        "{}",
+                        term.dim("no follow-ups queued; Alt+Enter during a turn queues one")
+                    );
+                }
+                for row in rows {
+                    let row = ui::fit(&row, term::width().saturating_sub(1));
+                    eprintln!("{}", term.dim(&row));
+                }
+            }
+            ("/queue", "clear") => {
+                let n = term.follow_ups.clear();
+                eprintln!("{}", term.dim(&format!("cleared {n} queued")));
+            }
             ("/quit" | "/exit", _) => break,
             ("/model" | "/models", "") => {
                 interactive::pick_model(&mut agent, &mut term, &mut models, None);
@@ -877,22 +974,20 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                 }
                 None => eprintln!("{}", term.dim("no tool has run yet")),
             },
-            ("/undo", _) => match agent.undo() {
-                Ok(done) => {
-                    for (path, restored) in done {
-                        let what = if restored { "restored" } else { "removed" };
-                        let path = ui::short_path(&path.display().to_string(), &cwd);
-                        eprintln!("{}", term.dim(&format!("{what} {path}")));
-                    }
+            ("/undo", path) => {
+                for line in undo(&mut agent, path, &cwd) {
+                    eprintln!("{}", term.dim(&line));
                 }
-                Err(e) => eprintln!("{}", term.dim(&e)),
-            },
+            }
             ("/fast", _) => eprintln!("{}", term.dim(&toggle_fast(&mut agent))),
             ("/ultra", _) => eprintln!("{}", term.dim(&toggle_ultra(&mut agent))),
-            ("/mcp", _) => {
+            ("/mcp", args) => {
                 agent.join_mcp(&mut term);
-                let failed = agent.mcp().failed.clone();
-                interactive::mcp(&agent, &mut term, &servers.servers, &failed);
+                if args.is_empty() {
+                    interactive::mcp(&agent, &mut term, &servers);
+                } else {
+                    interactive::toggle_mcp(&mut agent, &term, &mut servers, args);
+                }
             }
             ("/skills", _) => {
                 if let Some(run) = interactive::skills(&mut term, &library) {
@@ -955,10 +1050,11 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                 );
             }
             ("/settings", _) => {
-                interactive::settings(&mut agent, &mut term, &home, &mut models);
+                interactive::settings(Some(&mut agent), &mut term, &home, &mut models);
                 // Status line changes apply at once.
                 if let Ok(c) = settings::Settings::load(&home, project.as_deref()) {
                     status_line = c.status_line;
+                    term.live_speed = status_line.after_turn.is_none();
                 }
             }
             ("/rewind", _) => {
@@ -986,7 +1082,7 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                     &profile,
                     project.as_deref(),
                     &term,
-                    &servers.servers,
+                    servers.servers.len() + servers.disabled.len(),
                     &failed,
                 ) {
                     eprintln!("  {l}");
@@ -1031,15 +1127,18 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                     Ok(()) => false,
                     Err(e) if e == agent::ABORTED => {
                         term.event(Event::Notice("stopped"));
+                        term.follow_ups.hold();
                         true
                     }
                     Err(e) => {
+                        term.follow_ups.hold();
                         term.event(Event::Notice(""));
                         let e = term::clean(&e);
                         eprintln!("{}", term.paint("\x1b[31m", &format!("axio: {e}")));
                         false
                     }
                 };
+                term.flush_reads();
                 let line = turn_line(
                     &term,
                     &agent,
@@ -1054,7 +1153,7 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                 if !left.is_empty() {
                     prompt = left.join("\n");
                     println!();
-                    println!("{}{prompt}", editor::PROMPT);
+                    println!("{}{}", editor::PROMPT, term::clean(&prompt));
                 }
             }
         }
@@ -1068,9 +1167,50 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
     Ok(())
 }
 
+/// `/undo [path]`: what was put back, or why not.
+fn undo(agent: &mut Agent, path: &str, cwd: &std::path::Path) -> Vec<String> {
+    let only = (!path.is_empty()).then(|| tools::resolve(cwd, path));
+    match agent.undo(only.as_deref()) {
+        Ok(done) => done
+            .into_iter()
+            .map(|(path, restored)| {
+                let what = if restored { "restored" } else { "removed" };
+                format!(
+                    "{what} {}",
+                    ui::short_path(&path.display().to_string(), cwd)
+                )
+            })
+            .collect(),
+        Err(e) => vec![e],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `/undo src/a.rs` asks for that file, found from the working folder.
+    /// e2e/undo.py runs it after a turn: that file alone is put back, and
+    /// refused once the user has changed it.
+    #[test]
+    fn undo_with_a_path_asks_for_that_file() {
+        let dir = std::env::temp_dir();
+        let mut agent = Agent::new(Model::parse("claude-test"), dir.clone(), String::new());
+        assert_eq!(
+            undo(&mut agent, "", &dir),
+            ["nothing to undo: the last turn wrote or edited no files"]
+        );
+        let asked = undo(&mut agent, "src/a.rs", &dir);
+        let want = tools::resolve(&dir, "src/a.rs");
+        assert_eq!(
+            asked,
+            [format!(
+                "nothing to undo: the last turn did not write or edit {}",
+                want.display()
+            )]
+        );
+        assert!(want.starts_with(&dir));
+    }
 
     #[test]
     fn dev_builds_tag_the_header() {
@@ -1168,11 +1308,11 @@ mod tests {
         let profile = profile::load(&tmp, "standard").unwrap();
         let mut term = ui::Term::new(&tmp, false, false);
         term.turns = 1;
-        let lines = status_lines(&a, &profile, None, &term, &[], &[]);
+        let lines = status_lines(&a, &profile, None, &term, 0, &[]);
         let run = lines.iter().find(|l| l.starts_with("this run")).unwrap();
         assert!(run.contains("1 turn ·"), "{run}");
         term.turns = 2;
-        let lines = status_lines(&a, &profile, None, &term, &[], &[]);
+        let lines = status_lines(&a, &profile, None, &term, 0, &[]);
         assert!(lines.iter().any(|l| l.contains("2 turns ·")));
     }
 
@@ -1222,7 +1362,7 @@ mod tests {
         let _ = std::fs::remove_file(&log);
         let entry = r#"{"time":"2026-12-11T06:24:09Z","version":"0.13.1","launch":"tui","what":"refresh","status":400,"error":"invalid_grant"}"#;
         std::fs::write(&log, entry).unwrap();
-        let lines = status_lines(&a, &profile, None, &term, &[], &[]);
+        let lines = status_lines(&a, &profile, None, &term, 0, &[]);
         let sign_in = lines.iter().find(|l| l.starts_with("sign-in")).unwrap();
         assert!(
             sign_in.contains(
@@ -1238,7 +1378,7 @@ mod tests {
             "error_description": "fixture-description"
         });
         std::fs::write(&log, legacy.to_string()).unwrap();
-        let legacy_lines = status_lines(&a, &profile, None, &term, &[], &[]);
+        let legacy_lines = status_lines(&a, &profile, None, &term, 0, &[]);
         std::fs::write(&log, entry).unwrap();
         // Other models never show it, and without a log nothing is added.
         let other = Agent::new(
@@ -1247,13 +1387,13 @@ mod tests {
             String::new(),
         );
         assert!(
-            status_lines(&other, &profile, None, &term, &[], &[])
+            status_lines(&other, &profile, None, &term, 0, &[])
                 .iter()
                 .all(|l| !l.starts_with("sign-in"))
         );
         let _ = std::fs::remove_file(&log);
         assert!(
-            status_lines(&a, &profile, None, &term, &[], &[])
+            status_lines(&a, &profile, None, &term, 0, &[])
                 .iter()
                 .all(|l| !l.starts_with("sign-in")),
             "no log, no line"
