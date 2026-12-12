@@ -598,6 +598,15 @@ that is not a regular file, so a project cannot point the write elsewhere.
 Options come before the command; the list itself always changes your own
 settings, so `--project` works with `get`, `set` and `list`.
 
+`"gitContext": true`, or `--git-context` for one run, adds a short git
+summary after the working directory in the system prompt. Axio collects it
+when you send the first prompt. It reads the branch or detached commit ID
+directly from Git metadata, including linked worktrees. In a trusted
+project, it also runs bounded Git commands for the number of modified and
+untracked files and the last three commit subjects. For an untrusted
+project, it includes recent commit subjects when available in the local
+reflog. The section is at most 300 bytes and stays off by default.
+
 ## First run and `axio setup`
 
 The first time axio starts at a terminal and the model it would use has no

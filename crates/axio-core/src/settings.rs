@@ -33,6 +33,8 @@ pub struct Settings {
     pub system_prompt: Option<String>,
     /// Added to the system prompt: text, or `@file`.
     pub append_system_prompt: Option<String>,
+    /// Add a short git summary to the system prompt. Off when unset.
+    pub git_context: Option<bool>,
     #[serde(default)]
     pub status_line: StatusLine,
     #[serde(default)]
@@ -169,6 +171,7 @@ impl Settings {
             notify: over.notify.or(self.notify),
             system_prompt: over.system_prompt.or(self.system_prompt),
             append_system_prompt: over.append_system_prompt.or(self.append_system_prompt),
+            git_context: over.git_context.or(self.git_context),
             permissions: PermissionSettings {
                 default_mode: over
                     .permissions
@@ -271,6 +274,7 @@ pub const KEYS: &[&str] = &[
     "notify",
     "systemPrompt",
     "appendSystemPrompt",
+    "gitContext",
     "sandboxNetwork",
     "importFromOtherHarnesses",
     "statusLine",
@@ -768,6 +772,10 @@ mod tests {
             (s.effort.as_deref(), s.fast_mode),
             (Some("high"), Some(true))
         );
+        assert_eq!(s.git_context, None, "git context stays off unless set");
+        std::fs::write(home.join("settings.json"), r#"{"gitContext": true}"#).unwrap();
+        assert_eq!(Settings::load(&home, None).unwrap().git_context, Some(true));
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -894,6 +902,11 @@ mod tests {
         assert_eq!(
             get(&files, "appendSystemPrompt").unwrap(),
             Some(serde_json::json!("extra"))
+        );
+        write(&user, "gitContext", serde_json::json!(true)).unwrap();
+        assert_eq!(
+            get(&files, "gitContext").unwrap(),
+            Some(serde_json::json!(true))
         );
         assert_eq!(
             get(&files, "statusLine.afterTurn").unwrap(),
