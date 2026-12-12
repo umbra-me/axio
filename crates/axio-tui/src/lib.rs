@@ -19,6 +19,8 @@ use axio_core::{
     subagent, tools, workspace,
 };
 
+mod clipboard;
+mod compose;
 mod editor;
 mod highlight;
 mod interactive;
@@ -91,8 +93,8 @@ pub fn first_run(home: &Path, cwd: &Path, signed_in: bool) -> Result<Terminal, S
     Ok(Terminal { term, raw, models })
 }
 
-/// A session at the terminal until the user leaves it. The terminal is in
-/// raw mode for the whole session and is restored on return or panic.
+/// A session in raw mode at the terminal. External editors use cooked mode,
+/// and the terminal is restored on return or panic.
 pub fn interactive(launch: Launch) -> Result<(), String> {
     run::run(launch)
 }
