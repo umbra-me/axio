@@ -94,6 +94,7 @@ awk '{ print NR, $0 }' > "$T/list" <<'LIST'
 60 output
 60 shell
 60 steer
+60 followup
 60 steer_color
 60 fkey
 60 stdin_wait

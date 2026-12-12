@@ -441,7 +441,7 @@ impl Editor {
                     .unwrap_or_else(|| s.replace('\t', "    "));
                 self.insert(&text);
             }
-            Key::AltEnter => self.insert("\n"),
+            Key::AltEnter | Key::ShiftEnter => self.insert("\n"),
             Key::Enter => {
                 if self.cursor == self.buf.len() && self.buf.last() == Some(&'\\') {
                     self.buf.pop();
@@ -582,8 +582,15 @@ impl Editor {
                 Some('!') => SHELL_HINT,
                 _ => &self.footer,
             };
-            let line: String = footer.chars().take(width - 1).collect();
-            out.push_str(&crate::ui::paint(self.color, crate::ui::DIM, &line));
+            for (i, line) in footer.lines().enumerate() {
+                if i > 0 {
+                    out.push('\n');
+                    row += 1;
+                }
+                let line = crate::term::clean(line).replace('\t', " ");
+                let line = crate::ui::fit(&line, width - 1);
+                out.push_str(&crate::ui::paint(self.color, crate::ui::DIM, &line));
+            }
         }
         Layout {
             text: out,
@@ -1101,5 +1108,25 @@ mod tests {
         let l = e.layout(80);
         assert_eq!(l.text, "› a\n  b");
         assert_eq!((l.cursor_row, l.cursor_col), (1, 3));
+    }
+
+    #[test]
+    fn footer_rows_are_cleaned_and_never_wrap() {
+        let e = Editor {
+            footer: format!(
+                "{}\n  1. a\x1b[31mred\x1b]0;title\x07\tok",
+                "状态".repeat(40)
+            ),
+            ..Editor::default()
+        };
+        let l = e.layout(40);
+        assert_eq!(l.end_row, 2, "the prompt row and two footer rows");
+        let rows: Vec<&str> = l.text.lines().skip(1).collect();
+        assert!(
+            rows.iter().all(|r| crate::term::text_width(r) <= 39),
+            "{rows:?}"
+        );
+        assert!(!l.text.contains('\x1b') && !l.text.contains('\x07') && !l.text.contains('\t'));
+        assert_eq!(rows[1], "  1. ared ok");
     }
 }
