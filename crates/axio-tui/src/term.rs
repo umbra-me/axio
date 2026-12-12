@@ -47,6 +47,8 @@ pub enum Key {
     Char(char),
     Enter,
     AltEnter,
+    /// Shift+Enter, told apart from Alt+Enter only under the kitty protocol.
+    ShiftEnter,
     Backspace,
     AltBackspace,
     Delete,
@@ -188,7 +190,8 @@ fn kitty_key(params: &str) -> Key {
     let ctrl = bits & 4 != 0;
     match (code, shift, alt, ctrl) {
         (27, false, false, false) => Key::Esc,
-        (13, _, true, false) | (13, true, false, false) => Key::AltEnter,
+        (13, _, true, false) => Key::AltEnter,
+        (13, true, false, false) => Key::ShiftEnter,
         (13, false, false, false) => Key::Enter,
         (9, true, _, false) => Key::BackTab,
         (9, false, false, false) => Key::Tab,
@@ -244,6 +247,16 @@ pub struct Keys {
     typed_ahead: VecDeque<Key>,
     /// Lines sent with Enter during a turn, for the model mid-turn.
     steered: Vec<String>,
+    /// Lines sent with Alt+Enter during a turn, each for a turn of its own.
+    follow_ups: Vec<String>,
+    /// Up pressed during a turn with nothing typed: take back a follow-up.
+    recalls: usize,
+    /// Follow-ups taken back with Up, in queue order: the start of what is
+    /// typed. Kept apart from `typed_ahead`, which Esc clears and a question
+    /// reads, so the text is never lost or taken as an answer.
+    recalled: Vec<String>,
+    /// Follow-ups already queued, which Up can take back.
+    pub queued: usize,
 }
 
 impl Keys {
@@ -274,6 +287,10 @@ impl Keys {
             wake,
             typed_ahead: VecDeque::new(),
             steered: Vec::new(),
+            follow_ups: Vec::new(),
+            recalls: 0,
+            recalled: Vec::new(),
+            queued: 0,
         }
     }
 
@@ -343,11 +360,22 @@ impl Keys {
                     self.typed_ahead.clear();
                     return true;
                 }
-                Some(Key::Enter) => {
-                    let line = typed_text(self.typed_ahead.drain(..));
+                Some(key @ (Key::Enter | Key::AltEnter)) => {
+                    let start = std::mem::take(&mut self.recalled).join("\n");
+                    let line = typed_text(start, self.typed_ahead.drain(..));
+                    let sent = match key {
+                        Key::Enter => &mut self.steered,
+                        _ => &mut self.follow_ups,
+                    };
                     if !line.trim().is_empty() {
-                        self.steered.push(line.trim().to_string());
+                        sent.push(line.trim().to_string());
                     }
+                }
+                Some(Key::Up)
+                    if self.typed_ahead.is_empty()
+                        && self.queued + self.follow_ups.len() > self.recalls =>
+                {
+                    self.recalls += 1
                 }
                 Some(k) => self.typed_ahead.push_back(k),
                 None => return false,
@@ -360,23 +388,63 @@ impl Keys {
 impl Keys {
     /// What the user has typed so far during this turn.
     pub fn typing(&self) -> String {
-        typed_text(self.typed_ahead.iter().cloned())
+        typed_text(self.recalled.join("\n"), self.typed_ahead.iter().cloned())
     }
 
     /// Lines the user sent with Enter while a turn ran.
     pub fn take_steered(&mut self) -> Vec<String> {
         std::mem::take(&mut self.steered)
     }
+
+    /// Lines the user queued with Alt+Enter while a turn ran.
+    pub fn take_follow_ups(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.follow_ups)
+    }
+
+    /// How many times Up was pressed during the turn with nothing typed.
+    pub fn take_recalls(&mut self) -> usize {
+        std::mem::take(&mut self.recalls)
+    }
+
+    /// A follow-up taken back with Up: it goes before what is typed, and
+    /// before any taken back earlier, since those came later in the queue.
+    pub fn recall(&mut self, text: String) {
+        self.recalled.insert(0, text);
+    }
+
+    /// The follow-ups taken back with Up and not sent again, in queue order.
+    pub fn take_recalled(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.recalled)
+    }
 }
 
-/// The text a run of keys types, applying backspaces.
-fn typed_text(keys: impl Iterator<Item = Key>) -> String {
-    let mut s = String::new();
+#[cfg(test)]
+impl Keys {
+    /// Keys fed from a channel instead of stdin.
+    pub fn for_test() -> (std::sync::mpsc::Sender<Vec<u8>>, Keys) {
+        let (tx, rx) = channel();
+        let keys = Keys {
+            rx,
+            pending: VecDeque::new(),
+            wake: Arc::default(),
+            typed_ahead: VecDeque::new(),
+            steered: Vec::new(),
+            follow_ups: Vec::new(),
+            recalls: 0,
+            recalled: Vec::new(),
+            queued: 0,
+        };
+        (tx, keys)
+    }
+}
+
+/// The text a run of keys types after `s`, applying backspaces.
+fn typed_text(mut s: String, keys: impl Iterator<Item = Key>) -> String {
     for k in keys {
         match k {
             Key::Char(c) => s.push(c),
             Key::Paste(p) => s.push_str(&p),
-            Key::AltEnter => s.push('\n'),
+            Key::AltEnter | Key::ShiftEnter => s.push('\n'),
             Key::Backspace => {
                 s.pop();
             }
@@ -936,7 +1004,7 @@ mod tests {
         assert_eq!(keys(b"\t"), [Key::Ctrl('i')]);
         // CSI u with flags 1: Shift+Enter is a newline, Tab is not Ctrl+I,
         // and a lone Escape is not the start of a sequence.
-        assert_eq!(keys(b"\x1b[13;2u"), [Key::AltEnter]);
+        assert_eq!(keys(b"\x1b[13;2u"), [Key::ShiftEnter]);
         assert_eq!(keys(b"\x1b[9u"), [Key::Tab]);
         assert_eq!(keys(b"\x1b[105;5u"), [Key::Ctrl('i')]);
         assert_eq!(keys(b"\x1b[27u"), [Key::Esc]);
@@ -947,15 +1015,23 @@ mod tests {
     }
 
     fn input() -> (std::sync::mpsc::Sender<Vec<u8>>, Keys) {
-        let (tx, rx) = channel();
-        let keys = Keys {
-            rx,
-            pending: VecDeque::new(),
-            wake: Arc::default(),
-            typed_ahead: VecDeque::new(),
-            steered: Vec::new(),
-        };
-        (tx, keys)
+        Keys::for_test()
+    }
+
+    #[test]
+    fn shift_enter_during_a_turn_is_a_new_line_not_a_follow_up() {
+        let (tx, mut keys) = input();
+        tx.send(b"one\x1b[13;2utwo".to_vec()).unwrap();
+        assert!(!keys.stop_requested());
+        assert!(keys.take_follow_ups().is_empty());
+        assert_eq!(keys.typing(), "one\ntwo");
+        tx.send(b"\x1b[13;3u".to_vec()).unwrap();
+        assert!(!keys.stop_requested());
+        assert_eq!(
+            keys.take_follow_ups(),
+            ["one\ntwo"],
+            "Alt+Enter still queues"
+        );
     }
 
     #[test]
@@ -1016,6 +1092,22 @@ mod tests {
         tx.send(b"reply\r".to_vec()).unwrap();
         assert!(!keys.stop_requested());
         assert_eq!(keys.take_steered(), ["reply"]);
+    }
+
+    #[test]
+    fn alt_enter_during_a_turn_queues_a_follow_up_apart_from_steering() {
+        let (tx, mut keys) = input();
+        tx.send(b"steer\rlater\x1b\r".to_vec()).unwrap();
+        assert!(!keys.stop_requested());
+        assert_eq!(keys.take_steered(), ["steer"]);
+        assert_eq!(keys.take_follow_ups(), ["later"]);
+
+        keys.queued = 1;
+        tx.send(b"\x1b[A\x1b[Ax\x1b[A".to_vec()).unwrap();
+        assert!(!keys.stop_requested());
+        assert_eq!(keys.take_recalls(), 1, "one follow-up to take back");
+        assert_eq!(keys.typing(), "x");
+        assert_eq!(keys.next(), Some(Key::Up), "the rest go to the next prompt");
     }
 
     #[test]

@@ -752,10 +752,12 @@ the `mcp` section of `~/.axio/agent/auth.json`.
 | Key | Does |
 |---|---|
 | Enter | send |
-| Alt-Enter, or `\` then Enter | new line |
+| Alt-Enter, Shift-Enter, or `\` then Enter | new line (Shift-Enter where the terminal tells it from Enter) |
 | Up / Down | move between lines, then through history |
 | Esc or Ctrl-C | stop the running turn (a running command is killed) |
 | Enter while a turn runs | send what you typed to the model at its next step, or as the next prompt if the turn ends first |
+| Alt-Enter while a turn runs | queue what you typed as a follow-up: it starts as a turn of its own when this one ends (Shift-Enter still adds a line) |
+| Up while a turn runs, nothing typed | take the last follow-up back to edit |
 | Ctrl-C twice, or Ctrl-D, on an empty line | exit |
 | Ctrl-A / Ctrl-E, Alt-B / Alt-F, Ctrl-W, Ctrl-U, Ctrl-K | usual line editing |
 | `/` | open the command menu: type to filter, Up/Down to move, Enter runs, Tab completes, Esc closes |
@@ -867,6 +869,18 @@ In both, Enter makes the choice the default for new sessions (saved as
 for this session only (`s` in the effort slider; in the browser Tab switches
 sides and typing filters).
 Keys typed while a turn runs are kept for the next prompt.
+
+Follow-ups queued with Alt-Enter run one by one, in order, each as its own
+turn, once the running turn ends (a line sent with Enter instead joins the
+running turn at its next step). Esc stops only the running turn: the queue
+stays, listed under the prompt with its count and the first line of each,
+and nothing in it starts until you press Enter, on an empty prompt to run
+it as it is or after a prompt of your own, which runs first (a `/` or `!`
+command leaves it waiting). A turn that fails holds the queue the same
+way, and so does Esc after Up took a follow-up back to edit: the text goes
+back in the queue. While the queue is shown, Up on an empty prompt takes
+the last follow-up back to edit, `/queue` lists it and `/queue clear`
+empties it; Esc twice still opens `/rewind`.
 
 ## Editors and Axio Atrium (ACP)
 
