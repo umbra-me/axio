@@ -73,10 +73,6 @@ fn get(url: &str) -> Result<Vec<u8>, String> {
     Ok(body)
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 /// What [`update`] found or did; the command turns each into its message.
 pub enum Outcome {
     /// The newest release is already installed; `latest` names it.
@@ -142,7 +138,7 @@ pub fn update(started: &Path, exe: &Path, current: &str, check: bool) -> Result<
         .map(|(sum, _)| sum.to_lowercase())
         .ok_or(format!("SHA256SUMS for {tag} does not list {name}"))?;
     let binary = get(&url_of(name)?)?;
-    let got = hex(&crate::crypto::sha256(&binary));
+    let got = crate::crypto::hex(&crate::crypto::sha256(&binary));
     if got != want {
         return Err(format!(
             "the downloaded {name} does not match its SHA-256 in SHA256SUMS; nothing was changed"

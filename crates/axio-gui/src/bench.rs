@@ -29,6 +29,8 @@ pub enum Phase {
     Scroll(usize),
     /// Pieces of the reply streamed so far.
     Stream(usize),
+    /// The screenshot run is replaying a provider stream through the core.
+    Capture { streamed: bool, asked: bool },
     /// Done: no more frames are asked for.
     Idle,
 }
@@ -38,6 +40,7 @@ pub struct Bench {
     pub scroll_frames: usize,
     /// A recorded reply, in the pieces it streamed in.
     pub stream: Vec<String>,
+    pub capture: bool,
 }
 
 impl Bench {
@@ -50,7 +53,25 @@ impl Bench {
             phase: Phase::Start,
             scroll_frames: SCROLL_FRAMES,
             stream,
+            capture: false,
         })
+    }
+
+    pub fn enable_capture(&mut self) -> Result<(), String> {
+        let local = std::env::var("ANTHROPIC_BASE_URL").ok().is_some_and(|url| {
+            url.strip_prefix("http://127.0.0.1:")
+                .and_then(|port| port.parse::<u16>().ok())
+                .is_some_and(|port| port != 0)
+        });
+        if !local
+            || std::env::var("AXIO_MODEL").as_deref() != Ok("anthropic/claude-fixture")
+            || std::env::var("AXIO_PROFILE").as_deref() != Ok("minimal")
+            || std::env::var("ANTHROPIC_API_KEY").as_deref() != Ok("local-test-key")
+        {
+            return Err("the screenshot run requires the loopback provider fixture".into());
+        }
+        self.capture = true;
+        Ok(())
     }
 }
 

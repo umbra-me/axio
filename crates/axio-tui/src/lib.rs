@@ -26,6 +26,8 @@ mod menu;
 mod panels;
 mod queue;
 mod run;
+
+pub use run::builtin_slash_commands;
 mod term;
 mod ui;
 
@@ -42,6 +44,17 @@ pub struct Launch {
 /// raw mode for the whole session and is restored on return or panic.
 pub fn interactive(launch: Launch) -> Result<(), String> {
     run::run(launch)
+}
+
+/// `axio settings` at a terminal: the `/settings` list until Esc, each
+/// change saved as it is made. No session, model or network.
+pub fn settings(home: &Path, cwd: &Path) -> Result<(), String> {
+    let mut term = term_for(cwd);
+    let _raw = term::RawMode::enter().ok_or("could not configure the terminal")?;
+    term.keys = Some(term::Keys::spawn());
+    let mut models = interactive::ModelCache::new();
+    while interactive::settings(None, &mut term, home, &mut models) {}
+    Ok(())
 }
 
 /// One turn drawn the default way: the answer on stdout, tool calls and
