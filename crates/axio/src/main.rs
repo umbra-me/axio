@@ -750,9 +750,15 @@ fn run() -> Result<ExitCode, String> {
         && command != "mcp"
         && let Some(piece) = handoff::piece_for(command)
     {
+        // Dispatch distinguishes run history from scheduling by the first word.
+        let args = if piece.name == "dispatch" && command == "runs" {
+            all.as_slice()
+        } else {
+            &all[1..]
+        };
         return match piece.path {
-            Some(path) => handoff::run_at(&piece.name, &path, &all[1..]),
-            None => handoff::run(&piece.name, &all[1..]),
+            Some(path) => handoff::run_at(&piece.name, &path, args),
+            None => handoff::run(&piece.name, args),
         };
     }
     let mut args = if all.first().is_some_and(|a| a == "agents") {
