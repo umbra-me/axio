@@ -193,6 +193,14 @@ class Budgets(unittest.TestCase):
         self.assertEqual(added["unit"], "ms")
         self.assertEqual(added["margin"], 0.5)
         self.assertEqual(added["slack"], 5.0)
+        heavy = rules["tui.first_frame_heavy.prompt_ready"]
+        self.assertEqual(heavy["level"], "block")
+        self.assertEqual(heavy["unit"], "ms")
+        self.assertEqual(heavy["margin"], 0.5)
+        self.assertEqual(heavy["slack"], 5.0)
+        echo = rules["tui.first_frame_heavy.key_echo"]
+        self.assertEqual(echo["level"], "block")
+        self.assertEqual(echo["unit"], "ms")
 
 
     def test_new_rows_have_compare_rules(self):

@@ -572,6 +572,24 @@ dependencies = [
  "axio-core",
  "gpui",
  "gpui_platform",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "axio-protocol"
+version = "0.14.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "axio-remote"
+version = "0.14.0"
+dependencies = [
+ "axio-protocol",
+ "serde",
  "serde_json",
 ]
 

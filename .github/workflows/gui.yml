@@ -158,7 +158,41 @@ jobs:
           base=()
           [ -x "$RUNNER_TEMP/bin/base" ] && base=(--base "$RUNNER_TEMP/bin/base")
           xvfb-run -a -s "-screen 0 960x720x24" python3 bench/gui.py --head "$RUNNER_TEMP/bin/head" "${base[@]}" \
-            --rounds "$ROUNDS" --out "$RUNNER_TEMP/gui/report.json" --screenshots "$RUNNER_TEMP/gui"
+            --rounds "$ROUNDS" --out "$RUNNER_TEMP/gui/report.json" --screenshots "$RUNNER_TEMP/gui" --capture-turn
+      - name: Compare the default release with main
+        if: ${{ !cancelled() }}
+        env:
+          RUSTUP_TOOLCHAIN: "1.98.1"
+          CARGO_PROFILE_RELEASE_LTO: "true"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+        run: |
+          set -eu
+          rustup toolchain install 1.98.1 --profile minimal
+          mkdir -p "$RUNNER_TEMP/bin" "$RUNNER_TEMP/gui"
+          main="$(git merge-base HEAD origin/main)"
+          if [ "$GITHUB_EVENT_NAME" = push ]; then main="$(git rev-parse HEAD~1)"; fi
+          git worktree add --detach "$RUNNER_TEMP/default-base" "$main"
+          build_default() {
+            target="$RUNNER_TEMP/$(basename "$2")-target"
+            (cd "$1" && cargo tree -p axio -e normal --locked > "$2.tree" &&
+              cargo build -p axio --release --locked --target-dir "$target")
+            if grep -E '(^|[[:space:]])gpui[^[:space:]]* v' "$2.tree"; then
+              echo "GPUI in the default dependency tree"
+              exit 1
+            fi
+            cp "$target/release/axio" "$2"
+          }
+          build_default "$RUNNER_TEMP/default-base" "$RUNNER_TEMP/bin/default-base"
+          build_default . "$RUNNER_TEMP/bin/default-head"
+          {
+            wc -c "$RUNNER_TEMP/bin/default-base" "$RUNNER_TEMP/bin/default-head"
+            sha256sum "$RUNNER_TEMP/bin/default-base" "$RUNNER_TEMP/bin/default-head"
+            if cmp -s "$RUNNER_TEMP/bin/default-base" "$RUNNER_TEMP/bin/default-head"; then
+              echo "Default release binaries match byte for byte."
+            else
+              echo "Default release binaries differ."
+            fi
+          } | tee "$RUNNER_TEMP/gui/default-release.txt" >> "$GITHUB_STEP_SUMMARY"
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

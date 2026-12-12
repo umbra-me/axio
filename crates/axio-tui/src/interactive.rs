@@ -612,8 +612,8 @@ pub fn resume(agent: &mut Agent, term: &mut ui::Term, dir: &Path) {
         .map(|s| {
             let secs = now.duration_since(s.modified).map_or(0, |d| d.as_secs());
             Choice::new(
-                s.first_prompt.lines().next().unwrap_or("").to_string(),
-                format!("{} · {} messages", age(secs), s.messages),
+                session::plain(s.label().lines().next().unwrap_or("")),
+                age(secs),
             )
         })
         .collect();
@@ -622,11 +622,8 @@ pub fn resume(agent: &mut Agent, term: &mut ui::Term, dir: &Path) {
         return;
     };
     let path = recent[i].path.clone();
-    let loaded = session::load(&path).and_then(|m| Ok((m, session::Session::open(path)?)));
-    match loaded {
-        Ok((messages, s)) => {
-            agent.messages = messages;
-            agent.session = Some(s);
+    match agent.resume(path) {
+        Ok(()) => {
             agent.context = agent.estimated_context();
             note(term, &format!("resumed {} messages", agent.messages.len()));
             for line in ui::recap(&agent.messages) {
@@ -634,6 +631,86 @@ pub fn resume(agent: &mut Agent, term: &mut ui::Term, dir: &Path) {
             }
         }
         Err(e) => note(term, &format!("axio: {e}")),
+    }
+}
+
+/// `/name`: show the session's title, or store one on its header.
+pub fn name(agent: &mut Agent, term: &ui::Term, title: &str) {
+    let Some(session) = agent.session.as_mut() else {
+        return note(term, "not saved");
+    };
+    if title.is_empty() {
+        return match session::title(&session.path) {
+            Ok(Some(name)) => note(term, &format!("session name: {name}")),
+            Ok(None) => note(term, "usage: /name <title>"),
+            Err(e) => note(term, &format!("axio: {e}")),
+        };
+    }
+    match session.set_title(title) {
+        Ok(()) => {
+            let shown = session::title(&session.path)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| title.to_string());
+            note(term, &format!("session name: {shown}"));
+        }
+        Err(e) => note(term, &format!("axio: {e}")),
+    }
+}
+
+/// `/fork`: copy the session so far into a new file and continue there.
+pub fn fork(agent: &mut Agent, term: &ui::Term, home: &Path, cwd: &Path) {
+    let Some(parent) = agent.session.as_ref().map(|s| s.path.clone()) else {
+        return note(term, "not saved");
+    };
+    let path = match session::fork(home, &parent, cwd) {
+        Ok(path) => path,
+        Err(e) => return note(term, &format!("axio: {e}")),
+    };
+    match session::load(&path)
+        .and_then(|messages| session::Session::open(path).map(|session| (messages, session)))
+    {
+        Ok((messages, session)) => {
+            let label = session::title(&session.path).ok().flatten();
+            agent.messages = messages;
+            agent.context = agent.estimated_context();
+            // The parent's /undo and /rewind logs name the parent's files.
+            agent.detach_edits();
+            agent.session = Some(session);
+            match label {
+                Some(name) => note(term, &format!("forked: {name}")),
+                None => note(term, "forked"),
+            }
+        }
+        Err(e) => note(term, &format!("axio: {e}")),
+    }
+}
+
+/// `/sessions`: list this directory's sessions, or those matching `query`.
+pub fn sessions(term: &ui::Term, dir: &Path, query: &str) {
+    let rows = if query.is_empty() {
+        session::recent(dir, 50)
+    } else {
+        session::search(dir, query)
+    };
+    if rows.is_empty() {
+        return note(
+            term,
+            if query.is_empty() {
+                "no saved sessions here"
+            } else {
+                "no matching sessions"
+            },
+        );
+    }
+    for s in &rows {
+        let shown = s.label();
+        let label: String = session::plain(shown.lines().next().unwrap_or(""))
+            .chars()
+            .take(70)
+            .collect();
+        let id = session::plain(s.path.file_stem().and_then(|n| n.to_str()).unwrap_or(""));
+        note(term, &format!("{id}  {label}"));
     }
 }
 
@@ -648,25 +725,39 @@ fn panel(term: &ui::Term, title: &str, lines: &[String]) {
 
 /// `/mcp`: the configured servers and what each is doing; choosing one
 /// lists its tools, and HTTP servers can be signed in to or out of.
-pub fn mcp(
-    agent: &Agent,
-    term: &mut ui::Term,
-    configured: &[crate::mcp::ServerConfig],
-    failed: &[String],
-) {
-    if configured.is_empty() {
+#[cold]
+pub fn mcp(agent: &Agent, term: &mut ui::Term, config: &crate::mcp::Config) {
+    if config.servers.is_empty() && config.disabled.is_empty() {
         return note(
             term,
             "no MCP servers are configured; add them to ~/.axio/agent/mcp.json or a project's .mcp.json",
         );
     }
     let running = agent.mcp().servers();
-    let rows = crate::panels::mcp_rows(configured, &running, failed, &crate::oauth::signed_in);
+    let mut rows = crate::panels::mcp_rows(
+        &config.servers,
+        &running,
+        &agent.mcp().failed,
+        &crate::oauth::signed_in,
+    );
+    rows.extend(
+        config
+            .disabled
+            .iter()
+            .map(|server| Choice::new(&server.name, "disabled")),
+    );
+
     let keys = term.keys.as_mut().expect("keys");
-    let Some(i) = menu::pick(keys, Picker::new("MCP servers", rows, None), term.color) else {
+    let Some(i) = menu::pick(
+        keys,
+        Picker::new("MCP servers · /mcp enable|disable <name>", rows, None),
+        term.color,
+    ) else {
         return;
     };
-    let server = &configured[i];
+    let Some(server) = config.servers.get(i) else {
+        return;
+    };
     let tools: Vec<&crate::tools::ToolSpec> = running
         .iter()
         .find(|r| r.name == server.name)
@@ -716,6 +807,33 @@ pub fn mcp(
         },
         _ => {}
     }
+}
+
+#[cold]
+pub fn toggle_mcp(agent: &mut Agent, term: &ui::Term, config: &mut crate::mcp::Config, args: &str) {
+    let Some((action, name)) = args.split_once(' ') else {
+        return note(term, "usage: /mcp enable|disable <name>");
+    };
+    let (from, into, enabled) = match action {
+        "enable" => (&mut config.disabled, &mut config.servers, true),
+        "disable" => (&mut config.servers, &mut config.disabled, false),
+        _ => return note(term, "usage: /mcp enable|disable <name>"),
+    };
+    let Some(i) = from.iter().position(|server| server.name == name.trim()) else {
+        return note(term, "no MCP server to change with that name; see /mcp");
+    };
+    if let Err(e) = agent.set_mcp_enabled(&from[i], enabled) {
+        return note(term, &e);
+    }
+    into.push(from.remove(i));
+    note(
+        term,
+        if enabled {
+            "MCP server enabled for this session"
+        } else {
+            "MCP server disabled for this session"
+        },
+    );
 }
 
 fn show_tools(term: &ui::Term, server: &str, tools: &[&crate::tools::ToolSpec]) {

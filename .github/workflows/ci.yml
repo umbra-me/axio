@@ -123,8 +123,8 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all -- --check
-      # axio-gui (GPUI) has its own workflow, gui.yml: it would slow every
-      # check here, and Linux needs system libraries for it.
+      # The GUI has its own workflow. Keep the future mobile FFI crate out
+      # of these shared jobs when it joins the workspace.
       - run: cargo clippy --workspace --exclude axio-gui --all-targets --locked -- -D warnings
       - run: cargo test --workspace --exclude axio-gui --locked
       # The PowerShell installer, against a release served from a local folder.
@@ -137,19 +137,29 @@ jobs:
       - run: cargo build -p axio --no-default-features --locked
       - run: cargo clippy -p axio --no-default-features --all-targets --locked -- -D warnings
       - run: cargo test -p axio --no-default-features --locked
+      - run: cargo clippy -p axio-core --features memory --all-targets --locked -- -D warnings
+      - run: "cargo test -p axio-core --features memory --locked --lib memory::"
+      - run: "cargo test -p axio-core --features memory --locked --doc memory::"
       - name: Check that CLI-only axio has no TUI dependency
         shell: bash
         run: |
           cargo tree -p axio --no-default-features --locked -e features > "$RUNNER_TEMP/axio-cli-tree.txt"
           ! grep -F axio-tui "$RUNNER_TEMP/axio-cli-tree.txt"
-      # GPUI is the `gui` feature's alone: the default build (and `axio
-      # work`, which is the same binary) and the CLI-only build never have it.
-      - name: Check that default and CLI-only axio have no GPUI
+      - name: Check that default and CLI-only axio have no GUI, mobile or async dependencies
         shell: bash
         run: |
-          cargo tree -p axio --locked -e normal,build > "$RUNNER_TEMP/axio-trees.txt"
-          cargo tree -p axio --no-default-features --locked -e normal,build >> "$RUNNER_TEMP/axio-trees.txt"
-          ! grep -F -e gpui -e axio-gui "$RUNNER_TEMP/axio-trees.txt"
+          tree="$RUNNER_TEMP/axio-trees.txt"
+          cargo tree -p axio --locked -e normal,build --prefix none --format '{p}' > "$tree"
+          cargo tree -p axio --no-default-features --locked -e normal,build --prefix none --format '{p}' >> "$tree"
+          cargo tree -p axio-core --locked -e normal,build --prefix none --format '{p}' >> "$tree"
+          cargo tree -p axio-tui --locked -e normal,build --prefix none --format '{p}' >> "$tree"
+          ! grep -E '^(gpui[^ ]*|axio-gui|axio-protocol|axio-remote|uniffi[^ ]*|tokio|async-std|smol) v' "$tree"
+      - name: Check axio-remote dependencies
+        shell: bash
+        run: |
+          tree="$RUNNER_TEMP/axio-remote-tree.txt"
+          cargo tree -p axio-remote --all-features --locked --prefix none --format '{p}' > "$tree"
+          ! grep -E '^(axio-core|ureq|gpui[^ ]*|uniffi[^ ]*|tokio|async-std|smol) v' "$tree"
 
   # The macOS jobs wait for the Linux check: a run that a newer push replaces,
   # or that fails on Linux, never takes one of the few macOS runners.

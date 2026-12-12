@@ -205,6 +205,10 @@ echo "consistency: the build scope fixtures pass"
 #    workflow-guard holds any change to it for review.
 sh scripts/test-ci-unacquired.sh > /dev/null || fail "scripts/test-ci-unacquired.sh failed: run it to see which case"
 sh scripts/test-ci-gate.sh > /dev/null || fail "scripts/test-ci-gate.sh failed: run it to see which case"
+# workflow-guard passes a PR that changes .github/ only on the event of a
+# maintainer adding the label at its head; its fixtures run its step from
+# workflow-guard.yml against a stand-in gh.
+sh scripts/test-workflow-guard.sh > /dev/null || fail "scripts/test-workflow-guard.sh failed: run it to see which case"
 grep -q 'python3 -I base/.github/scripts/ci-unacquired.py' .github/workflows/ci.yml &&
   grep -q 'ref: ${{ github.event.pull_request.base.sha }}' .github/workflows/ci.yml ||
   fail ".github/workflows/ci.yml does not run the base branch's .github/scripts/ci-unacquired.py"

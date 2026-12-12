@@ -1,0 +1,2 @@
+# Byte-exact: the cases test CRLF, missing final newlines and NUL bytes.
+* -text

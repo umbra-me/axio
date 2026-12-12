@@ -38,12 +38,14 @@ and `stdev`, plus `p95` when there are at least 10 samples. `--runs`
 | `test` | `workspace` | `cargo test --workspace --exclude axio-gui --locked` with the tests already built, and each test binary's own time from the last run. |
 | `size` | `release_bytes` | Size of `target/release/axio`. `[profile.release]` sets `strip = true`, so this is already the stripped size. |
 | `version` | `python_spawn`, `hyperfine` | Wall time of `axio --version`: 300 runs from Python (includes Python's spawn cost), and `hyperfine -N` when installed. |
+| `handoff` | `exec` | Wall time of `ax gui --version` handed to a stub `axio-gui` that prints and exits, placed beside a copy of the release binary. Same Python spawn cost as `version.python_spawn`. |
 | `print` | `start_to_request`, `reply_to_first_token` | Launch `axio -p --output-format stream-json` in an empty workspace. Time to receipt of the complete HTTP request body, then from the first SSE content write to the matching JSON text event on stdout. |
 | `tui` | `first_frame` | From `fork` to axio's first byte, and to the drawn prompt with the cursor on it (`\r\e[2C`, the marker `e2e/golden_tui.py` waits for). 20 runs after two warm-ups, fresh `AXIO_HOME` each. Also lists any request axio sent the stub before its first frame. |
 | | `first_frame_mcp` | The same prompt, with a stdio MCP server and an HTTP one that waits 300 ms on `initialize`. |
 | | `turn.enter_to_request`, `turn.reply_to_first_token` | Type a prompt and wait for its echo. Time Enter to receipt of the complete HTTP request body, then the SSE content write to the reply appearing in the PTY. The stub's request parsing and response preparation are outside both intervals. |
 | | `idle_wakeups` | Wakeups per second over five seconds after a one-second settle. Linux sums the voluntary and involuntary context-switch counters across threads present at each snapshot. macOS sums package-idle and interrupt wakeups from `proc_pid_rusage`. |
 | | `typing_while_streaming` | The stub streams 1,200 tokens, one every 20 ms. axio does not echo the prompt editor during a turn (`echo_while_streaming` records whether any typed text appeared before Enter), so each of 40 samples types a word and presses Enter, and the measure is Enter to the `queued: <word>` notice. The terminal reader wakes the turn loop on Enter. `stream_token_to_screen` is the time from the stub writing a token to that token reaching the terminal. The process's CPU time and peak RSS for the whole session are recorded too. |
+| | `first_frame_heavy` | Time to the first prompt, with 50 skills, 5 plugins (one with a skill, one with an agent, one with `.mcp.json`), 5 stdio MCP connectors that wait 300 ms on `initialize`, a 50 KB `AGENTS.md` and nested instruction files. `key_echo` is a character typed as soon as that prompt is drawn, until it is echoed. A warm-up run checks the first model request contains a skill name and the AGENTS.md text. |
 | | `esc_to_stopped` | Esc during a streaming reply to the `stopped` line. On Unix during a turn, Esc can stop immediately if the rest of an escape sequence is not already buffered. |
 | `memory` | `idle_rss`, `idle_peak_rss` | Resident size one second after the first frame, and peak resident size over the process's life: `VmRSS` and `VmHWM` from `/proc/<pid>/status` on Linux, `ps -o rss` and `wait4` `ru_maxrss` elsewhere. |
 | | `session_in_context` | A generated 60-turn session (240 messages, about 300 KB) resumed with `--session`: time to the prompt, RSS after resume, then one more turn that sends the whole history, RSS after it and peak RSS. |
@@ -143,6 +145,8 @@ reports the initial build times after locked dependency sources have been fetche
 | `tui.turn.reply_to_first_token` | warn | +50% | +2 ms |
 | `tui.idle_wakeups` | block | +25% | +1 wakeup/s |
 | `tui.first_frame_mcp.prompt_ready` | block | +50% | +5 ms |
+| `tui.first_frame_heavy.prompt_ready` | block | +50% | +5 ms |
+| `tui.first_frame_heavy.key_echo` | block | +50% | +5 ms |
 | `tui.typing_while_streaming.stream_token_to_screen` | block | +50% | +2 ms |
 | `tui.typing_while_streaming.enter_to_queued_notice` | block | +25% | +8 ms |
 | `tui.esc_to_stopped` | block | +25% | +5 ms |
