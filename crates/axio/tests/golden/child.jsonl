@@ -1,9 +1,9 @@
 {"model":"golden/fixture","session":"<AXIO_HOME>/<SESSION>.jsonl","tools":["Write","Edit","mcp__fixture__echo"],"type":"start"}
 {"text":"attached note.txt · 1 line","type":"notice"}
-{"id":1,"options":["Yes","Yes, and accept all edits for the rest of this session","No"],"question":"Write new.txt?","type":"ask"}
+{"id":1,"options":["Yes","Yes, and accept all edits for the rest of this session","No"],"question":"Write new.txt?","tool":{"input":{"content":"river\n","file_path":"new.txt"},"name":"Write"},"type":"ask"}
 {"detail":"new.txt","name":"Write","type":"tool"}
 {"ok":true,"type":"tool_end"}
-{"id":2,"options":["Yes","Yes, and accept all edits for the rest of this session","No"],"question":"Edit note.txt?","type":"ask"}
+{"id":2,"options":["Yes","Yes, and accept all edits for the rest of this session","No"],"question":"Edit note.txt?","tool":{"input":{"file_path":"note.txt","new_string":"willow","old_string":"cedar"},"name":"Edit"},"type":"ask"}
 {"detail":"note.txt","name":"Edit","type":"tool"}
 {"ok":false,"type":"tool_end"}
 {"detail":"","name":"mcp__fixture__echo","type":"tool"}

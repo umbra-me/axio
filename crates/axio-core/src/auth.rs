@@ -46,8 +46,8 @@ pub fn path() -> Option<&'static PathBuf> {
 
 /// The file as a change starts from it: missing is empty, but a file that
 /// cannot be read or parsed is an error, since writing over it would lose
-/// every key it holds.
-pub(crate) fn read_whole(path: &Path) -> Result<Map<String, Value>, String> {
+/// every key it holds. `axio doctor` reads its JSON files the same way.
+pub fn read_whole(path: &Path) -> Result<Map<String, Value>, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
@@ -92,16 +92,20 @@ pub struct Held {
 }
 
 pub fn hold(path: &Path) -> Result<Held, String> {
-    make_dir(path)?;
-    let lock = std::fs::OpenOptions::new()
+    hold_at(&path.with_extension("lock"))
+}
+
+/// Holds the lock file `lock`, made when missing, until the guard drops.
+pub fn hold_at(lock: &Path) -> Result<Held, String> {
+    make_dir(lock)?;
+    let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(path.with_extension("lock"))
-        .map_err(|e| format!("could not lock the credential store: {e}"))?;
-    lock.lock()
-        .map_err(|e| format!("could not lock the credential store: {e}"))?;
-    Ok(Held { _lock: lock })
+        .open(lock)
+        .and_then(|f| f.lock().map(|()| f))
+        .map_err(|e| format!("could not lock {}: {e}", lock.display()))?;
+    Ok(Held { _lock: file })
 }
 
 /// Changes the file under its lock, starting from what it holds now.

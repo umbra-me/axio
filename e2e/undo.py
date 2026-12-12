@@ -1,4 +1,5 @@
-"""Edit + Write through the stub, /undo puts both back, the model hears about it."""
+"""Edit + Write through the stub, /undo puts both back, the model hears about it.
+/undo <path> puts back one file, and a file changed since the turn is refused."""
 import http.server, json, os, pty, select, sys, threading, time
 import loopback  # noqa: F401  (skips a 35 s reverse lookup on macOS)
 BIN, HOME = sys.argv[1], os.path.abspath(sys.argv[2])
@@ -15,7 +16,7 @@ class Stub(http.server.BaseHTTPRequestHandler):
         self.send_response(200); self.send_header('content-type', 'text/event-stream'); self.end_headers()
         n[0] += 1
         def ev(d): self.wfile.write(f'data: {json.dumps(d)}\n\n'.encode()); self.wfile.flush()
-        if n[0] == 1:
+        if n[0] in (1, 4):
             calls = [{'index': 0, 'id': 'c1', 'function': {'name': 'Edit', 'arguments': json.dumps({'file_path': src, 'old_string': 'x = 1', 'new_string': 'x = 2'})}},
                      {'index': 1, 'id': 'c2', 'function': {'name': 'Write', 'arguments': json.dumps({'file_path': new, 'content': 'y = 3\n'})}}]
             ev({'choices': [{'delta': {'tool_calls': calls}, 'finish_reason': 'tool_calls'}]})
@@ -46,4 +47,11 @@ os.write(fd, b'/undo\r'); pump(0.5)
 ok('second /undo has nothing to do', 'nothing to undo' in out.decode(errors='replace'))
 os.write(fd, b'next\r'); pump(2)
 ok('model told about the undo', 'undid the file changes' in seen[-1])
+os.write(fd, b'again\r'); pump(3)
+ok('second turn changed both files', open(src).read() == 'x = 2\n' and os.path.exists(new))
+os.write(fd, b'/undo b.py\r'); pump(1)
+ok('/undo b.py removed only b.py', not os.path.exists(new) and open(src).read() == 'x = 2\n' and out.decode(errors='replace').count('removed b.py') == 2)
+open(src, 'w').write('x = 2\nmine\n')
+os.write(fd, b'/undo\r'); pump(1)
+ok('/undo refuses a file changed since', open(src).read() == 'x = 2\nmine\n' and 'a.py changed since the turn; not undone' in out.decode(errors='replace'))
 os.write(fd, b'\x04'); pump(1)
