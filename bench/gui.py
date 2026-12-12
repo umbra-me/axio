@@ -18,10 +18,13 @@ absolute rules (idle CPU, frames drawn while idle) hold either way. Exits 1
 when a blocking rule fails. Python 3.9+ standard library only.
 """
 import argparse
+import ctypes
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import re
+import queue
 import shutil
 import statistics
 import subprocess
@@ -35,6 +38,7 @@ import compare  # noqa: E402
 import run as bench  # noqa: E402
 
 BUDGETS = Path(__file__).resolve().parent / "gui-budgets.json"
+STREAMS = BUDGETS.parent.parent / "crates" / "axio-gui" / "tests" / "streams"
 MARK = "axio-gui-bench: "
 FRAME = re.compile(r"^frame duration: ([0-9.]+)(ns|µs|us|ms|s)$")
 TO_MS = {"ns": 1e-6, "µs": 1e-3, "us": 1e-3, "ms": 1.0, "s": 1000.0}
@@ -93,16 +97,19 @@ def cpu_seconds(pid):
 def write_inputs(folder):
     """The recorded inputs: sessions in the form axio writes, and a reply in
     the pieces it streamed in."""
+    slug = "".join(c if c.isascii() and c.isalnum() else "-" for c in str(folder))
+    sessions = folder / "home" / "sessions" / f"-{slug}-"
+    sessions.mkdir(parents=True)
     files = {}
     for name, turns in {"small": 2, "long": 2500}.items():
-        files[name] = folder / f"{name}.jsonl"
+        files[name] = sessions / f"{name}.jsonl"
         bench.write_session(files[name], folder, turns)
     diff = "\n".join(
         ["diff --git a/src/parse.rs b/src/parse.rs", "--- a/src/parse.rs", "+++ b/src/parse.rs"]
         + [f"@@ -{n},3 +{n},3 @@\n-    let v{n} = old({n});\n+    let v{n} = new({n});\n     keep({n});"
            for n in range(1, 1251)])
     assert len(diff.splitlines()) >= 5000
-    files["diff"] = folder / "diff.jsonl"
+    files["diff"] = sessions / "diff.jsonl"
     with open(files["diff"], "w") as f:
         f.write(json.dumps({"type": "session", "version": 1, "cwd": str(folder), "created_ms": 0}) + "\n")
         for m in (
@@ -113,7 +120,7 @@ def write_inputs(folder):
             {"role": "assistant", "content": [{"type": "text", "text": "That is the whole change."}]},
         ):
             f.write(json.dumps({"type": "message", "message": m}) + "\n")
-    files["stream"] = folder / "stream.jsonl"
+    files["stream"] = sessions / "stream.jsonl"
     bench.write_session(files["stream"], folder, 2)
     reply = REPLY * 80
     pieces = [reply[i:i + 6] for i in range(0, len(reply), 6)]
@@ -194,6 +201,116 @@ def run_once(exe, case, files, folder, theme=None, screenshot=None):
     return out
 
 
+def focus_virtual_window():
+    """Xvfb has no window manager to handle GPUI's activation request."""
+    x11 = ctypes.CDLL("libX11.so.6")
+    pointer, xid, uint = ctypes.c_void_p, ctypes.c_ulong, ctypes.c_uint
+    ref = ctypes.POINTER
+    signatures = {
+        "XOpenDisplay": ([ctypes.c_char_p], pointer),
+        "XDefaultRootWindow": ([pointer], xid),
+        "XQueryTree": ([pointer, xid, ref(xid), ref(xid), ref(ref(xid)), ref(uint)], ctypes.c_int),
+        "XFetchName": ([pointer, xid, ref(ctypes.c_char_p)], ctypes.c_int),
+        "XSetInputFocus": ([pointer, xid, ctypes.c_int, xid], ctypes.c_int),
+        "XFree": ([pointer], ctypes.c_int),
+        "XCloseDisplay": ([pointer], ctypes.c_int),
+    }
+    for name, (args, result) in signatures.items():
+        function = getattr(x11, name)
+        function.argtypes = args
+        function.restype = result
+    display = x11.XOpenDisplay(None)
+    if not display:
+        raise RuntimeError("the screenshot run needs Xvfb")
+    root = x11.XDefaultRootWindow(display)
+    returned_root, parent, count, children = xid(), xid(), uint(), ref(xid)()
+    try:
+        if x11.XQueryTree(display, root, ctypes.byref(returned_root), ctypes.byref(parent),
+                          ctypes.byref(children), ctypes.byref(count)):
+            for window in children[:count.value]:
+                name = ctypes.c_char_p()
+                if x11.XFetchName(display, window, ctypes.byref(name)):
+                    title = name.value
+                    x11.XFree(name)
+                    if title and title.startswith(b"axio"):
+                        x11.XSetInputFocus(display, window, 1, 0)
+                        return
+        raise RuntimeError("the Axio window is missing from Xvfb")
+    finally:
+        if children:
+            x11.XFree(children)
+        x11.XCloseDisplay(display)
+
+
+def capture_turn(exe, session, folder, screenshots):
+    """Hold the recorded SSE between text and tool use for the first screenshot."""
+    fixture = (STREAMS / "permission.sse").read_bytes()
+    split = fixture.index(b'data: {"type":"content_block_stop","index":1}')
+    captured_stream = threading.Event()
+
+    class Replay(BaseHTTPRequestHandler):
+        def do_POST(self):
+            if self.path != "/v1/messages":
+                self.send_error(404)
+                return
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(fixture)))
+            self.end_headers()
+            self.wfile.write(fixture[:split])
+            self.wfile.flush()
+            if captured_stream.wait(45):
+                self.wfile.write(fixture[split:])
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Replay) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        env = {key: os.environ[key] for key in ("PATH", "DISPLAY", "XAUTHORITY") if key in os.environ}
+        env.update(HOME=str(folder), AXIO_HOME=str(folder / "home"), GPUI_MEASUREMENTS="1",
+                   AXIO_PROFILE="minimal", AXIO_MODEL="anthropic/claude-fixture",
+                   AXIO_PERMISSION_MODE="default", ANTHROPIC_API_KEY="local-test-key",
+                   ANTHROPIC_BASE_URL=f"http://127.0.0.1:{server.server_port}")
+        cmd = [str(exe), "gui", "-s", str(session), "--theme", "dark", "--bench-capture-turn"]
+        with subprocess.Popen(cmd, cwd=folder, env=env, stderr=subprocess.PIPE) as app:
+            lines = queue.Queue()
+
+            def read():
+                for line in app.stderr:
+                    lines.put(line.decode(errors="replace").strip())
+                lines.put(None)
+
+            threading.Thread(target=read, daemon=True).start()
+            deadline = time.monotonic() + 45
+            recent = []
+
+            def wait_for(matched):
+                while time.monotonic() < deadline:
+                    try:
+                        line = lines.get(timeout=max(0.01, deadline - time.monotonic()))
+                    except queue.Empty:
+                        break
+                    if line is None:
+                        break
+                    recent.append(line)
+                    if matched(line):
+                        return
+                raise RuntimeError(f"the live turn did not reach its screenshot:\n" + "\n".join(recent[-20:]))
+
+            try:
+                wait_for(lambda line: line.startswith(MARK + "shown "))
+                focus_virtual_window()
+                for stage in ("stream", "permission"):
+                    wait_for(lambda line: line == MARK + f"capture-{stage}")
+                    wait_for(lambda line: frame_ms(line) is not None)
+                    image = screenshots / f"turn-{stage}.png"
+                    subprocess.run(["import", "-window", "root", str(image)], check=True, env=env)
+                    captured_stream.set()
+            finally:
+                captured_stream.set()
+                app.terminate()
+                server.shutdown()
+
+
 def absolute(rules, samples):
     rows = []
     for key in sorted(samples):
@@ -221,17 +338,23 @@ def main():
     ap.add_argument("--cases", default=",".join(CASES))
     ap.add_argument("--out", type=Path)
     ap.add_argument("--screenshots", type=Path, help="also save the window as PNG files here")
+    ap.add_argument("--capture-turn", action="store_true", help="also capture a replayed live turn")
     a = ap.parse_args()
     if not sys.platform.startswith("linux"):
         sys.exit("bench/gui.py reads /proc: run it on Linux (CI runs it under Xvfb)")
+    if a.capture_turn and not a.screenshots:
+        ap.error("--capture-turn requires --screenshots")
+    a.head = a.head.resolve()
+    if a.base:
+        a.base = a.base.resolve()
     budgets = json.loads(BUDGETS.read_text())
     base_exe = a.base or a.head
     same = a.base is None
     cases = a.cases.split(",")
     folder = Path(tempfile.mkdtemp(prefix="axio-gui-bench-"))
+    capture_error = None
     try:
         files = write_inputs(folder)
-        (folder / "home").mkdir()
         if a.screenshots:
             a.screenshots.mkdir(parents=True, exist_ok=True)
             for case, theme in (("small", "light"), ("small", "dark"), ("long", "light")):
@@ -246,6 +369,13 @@ def main():
                     for key, value in run_once(exe, case, files, folder).items():
                         compare.add(into, key, [value])
                     bench.log(f"round {i + 1}/{a.rounds} {case} {side}")
+        if a.capture_turn:
+            demo = files["small"].with_name("permission-demo.jsonl")
+            bench.write_session(demo, folder, 2)
+            try:
+                capture_turn(a.head, demo, folder, a.screenshots)
+            except (RuntimeError, subprocess.SubprocessError) as error:
+                capture_error = error
     finally:
         shutil.rmtree(folder, ignore_errors=True)
     rows = compare.compare(budgets["compare"]["measures"], base, head)
@@ -258,14 +388,18 @@ def main():
               + "\n" + absolute_table(checks))
     report += "\n| Head measure | Median | Runs |\n|---|---|---|\n" + "".join(
         f"| `{k}` | {statistics.median(v):.2f} | {len(v)} |\n" for k, v in sorted(head.items()) if v)
+    sizes = {"base": base_exe.stat().st_size, "head": a.head.stat().st_size}
+    report += f"\nGUI binary bytes: {sizes['base']:,} base, {sizes['head']:,} head.\n"
     print(report)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
             f.write(report + "\n")
     if a.out:
         a.out.write_text(json.dumps({"base": base, "head": head, "same_binary": same,
-                                     "compare": rows, "absolute": checks}, indent=1))
+                                     "compare": rows, "absolute": checks, "binary_bytes": sizes}, indent=1))
     failed = [r for r in rows if r["status"] == "fail"] + [r for r in checks if r["status"] == "fail"]
+    if capture_error:
+        sys.exit(str(capture_error))
     sys.exit(1 if failed else 0)
 
 
