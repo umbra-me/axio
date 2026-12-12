@@ -123,10 +123,10 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all -- --check
-      # The GUI has its own workflow. Keep the future mobile FFI crate out
+      # The GUI and dispatch have their own workflows. Keep the future mobile FFI crate out
       # of these shared jobs when it joins the workspace.
-      - run: cargo clippy --workspace --exclude axio-gui --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --exclude axio-gui --locked
+      - run: cargo clippy --workspace --exclude axio-gui --exclude axio-dispatch --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --exclude axio-gui --exclude axio-dispatch --locked
       # The PowerShell installer, against a release served from a local folder.
       - if: runner.os == 'Windows'
         shell: bash
@@ -145,7 +145,7 @@ jobs:
         run: |
           cargo tree -p axio --no-default-features --locked -e features > "$RUNNER_TEMP/axio-cli-tree.txt"
           ! grep -F axio-tui "$RUNNER_TEMP/axio-cli-tree.txt"
-      - name: Check that default and CLI-only axio have no GUI, mobile or async dependencies
+      - name: Check that default and CLI-only axio have no GUI, dispatch, mobile or async dependencies
         shell: bash
         run: |
           tree="$RUNNER_TEMP/axio-trees.txt"
@@ -153,7 +153,7 @@ jobs:
           cargo tree -p axio --no-default-features --locked -e normal,build --prefix none --format '{p}' >> "$tree"
           cargo tree -p axio-core --locked -e normal,build --prefix none --format '{p}' >> "$tree"
           cargo tree -p axio-tui --locked -e normal,build --prefix none --format '{p}' >> "$tree"
-          ! grep -E '^(gpui[^ ]*|axio-gui|axio-protocol|axio-remote|uniffi[^ ]*|tokio|async-std|smol) v' "$tree"
+          ! grep -E '^(gpui[^ ]*|axio-gui|axio-dispatch|axio-protocol|axio-remote|uniffi[^ ]*|tokio|async-std|smol) v' "$tree"
       - name: Check axio-remote dependencies
         shell: bash
         run: |

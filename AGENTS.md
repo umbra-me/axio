@@ -88,7 +88,7 @@ start or respond, or heavier in memory than `main` past `bench/budgets.json`;
 
 - `crates/axio-core/`: the harness without a front end: the turn loop, the tools and permissions, sub-agents, messages, sessions, settings, startup, the ACP and JSON protocols, the built-in modules, the providers, the credential store, MCP, and the roles and skills
 - `crates/axio-dev/`: the `axd` binary, which builds and runs a dev copy of axio and updates itself on `--update`. Not a default member, so release builds leave it out
-- `crates/axio/src/main.rs`, `stdin.rs`: arguments, the commands, the `-p` or piped prompt from stdin, and the stdin and stdout `axio acp` and `-p` JSON run on
+- `crates/axio/src/main.rs`, `handoff.rs`, `stdin.rs`: arguments, command handoff, `-p` and piped prompts, and stdio for `axio acp` and `-p` JSON
 - `crates/axio-core/src/workspace.rs`, `crates/axio/src/setup.rs`: opening a workspace (configuration sources, project trust, imports, the agent); the binary asks the startup questions and prints the notices
 - `crates/axio-gui/`: the GPUI app behind the `gui` feature (`axio gui`), checked by the `gui` workflow; `bench/gui.py` measures it
 - `crates/axio-tui/`: terminal front end behind the default `tui` feature. `crates/axio/src/text_print.rs` handles CLI-only text
