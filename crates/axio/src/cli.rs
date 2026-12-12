@@ -258,6 +258,7 @@ pub const SLASH_COMMANDS: &[&str] = &[
     "/settings",
     "/help",
     "/quit",
+    "/notify",
     "/exit",
     "/clear",
     "/models",

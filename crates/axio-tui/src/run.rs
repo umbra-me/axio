@@ -771,6 +771,12 @@ const BUILTINS: &[(&str, &str, &str, &str)] = &[
     ),
     ("help", "", "list the commands", "Help"),
     ("quit", "", "exit (or Ctrl-D)", "Help"),
+    (
+        "notify",
+        "[off|bell|osc]",
+        "notify when unfocused",
+        "Session",
+    ),
     ("exit", "", "exit (or Ctrl-D)", "Help"),
     ("clear", "", "start a new session", "Session"),
     ("models", "", "pick the model", "Model"),
@@ -872,6 +878,10 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
         }
     };
     let mut prepared = prepared;
+    term.notify = prepared.notify;
+    if term.notify != settings::Notify::Off {
+        term::enable_focus_reporting();
+    }
     eprintln!(
         "{} {}",
         term.paint("\x1b[1m", program_title(option_env!("AXIO_DEV"))),
@@ -1168,6 +1178,18 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                     );
                 }
             }
+            ("/notify", value) => {
+                if let Some(mode) = settings::Notify::parse(value) {
+                    term.notify = mode;
+                    if mode != settings::Notify::Off {
+                        term::enable_focus_reporting();
+                    }
+                } else if !value.is_empty() {
+                    eprintln!("usage: /notify [off|bell|osc]");
+                    continue;
+                }
+                eprintln!("notifications: {}", term.notify.name());
+            }
             ("/permissions", _) => {
                 let p = agent.permissions();
                 eprintln!(
@@ -1267,7 +1289,9 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                 let notes = shell_notes
                     .drain(..)
                     .map(|text| message::Block::Text { text });
-                let stopped = match agent.prompt_with(&text, notes.collect(), &mut term) {
+                let result = agent.prompt_with(&text, notes.collect(), &mut term);
+                term::notify(term.keys.as_mut(), term.notify, term::Notification::Done);
+                let stopped = match result {
                     Ok(()) => false,
                     Err(e) if e == agent::ABORTED => {
                         term.event(Event::Notice("stopped"));

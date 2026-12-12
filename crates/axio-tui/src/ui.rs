@@ -92,6 +92,7 @@ pub struct Term {
     /// Colour and spinner on stderr.
     pub color: bool,
     pub keys: Option<term::Keys>,
+    pub notify: crate::settings::Notify,
     pub turn: Usage,
     pub turn_started: Instant,
     /// Live speed on the spinner. Off when settings.json sets `statusLine`,
@@ -145,6 +146,7 @@ impl Term {
         Term {
             color: color_err,
             keys: None,
+            notify: crate::settings::Notify::Off,
             turn: Usage::default(),
             turn_started: Instant::now(),
             live_speed: true,
@@ -940,6 +942,11 @@ impl FrontEnd for Term {
         self.settle();
         let color = self.color;
         let title = format!("{} {question}", self.paint(YELLOW, "?"));
+        term::notify(
+            self.keys.as_mut(),
+            self.notify,
+            term::Notification::Permission,
+        );
         let keys = self.keys.as_mut()?;
         let choices = options
             .iter()
@@ -964,6 +971,11 @@ impl FrontEnd for Term {
         let question = term::clean(question);
         self.settle();
         let mark = self.paint(YELLOW, "?");
+        term::notify(
+            self.keys.as_mut(),
+            self.notify,
+            term::Notification::Question,
+        );
         let Some(keys) = &mut self.keys else {
             return false;
         };
