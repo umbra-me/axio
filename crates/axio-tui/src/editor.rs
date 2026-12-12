@@ -25,6 +25,7 @@ pub enum Outcome {
     Redraw,
     /// Ctrl-V: read a clipboard image and insert it as an `@` mention.
     PasteImage,
+    Compose,
 }
 
 #[derive(Default)]
@@ -132,6 +133,7 @@ impl Editor {
     }
 
     /// Puts text in the prompt to edit, as if typed.
+    #[inline(never)]
     pub fn prefill(&mut self, text: &str) {
         self.browsing = None;
         self.set(text);
@@ -522,6 +524,7 @@ impl Editor {
             }
             Key::Ctrl('d') if self.buf.is_empty() => return Outcome::Exit,
             Key::Ctrl('l') => return Outcome::Redraw,
+            Key::Ctrl('g') => return Outcome::Compose,
             _ => {}
         }
         Outcome::Editing
@@ -557,7 +560,11 @@ impl Editor {
         let (mut row, mut col) = (0, PROMPT.chars().count());
         let mut cursor = (row, col);
         for (i, c) in self.buf.iter().enumerate() {
-            let w = crate::term::char_width(*c);
+            let w = if *c == '\t' {
+                4
+            } else {
+                crate::term::char_width(*c)
+            };
             // Wrap first, so a cursor on the wrapped character sits on the new row.
             if *c != '\n' && col + w > width {
                 out.push('\n');
@@ -574,7 +581,11 @@ impl Editor {
                 col = CONTINUATION.len();
                 continue;
             }
-            out.push(*c);
+            if *c == '\t' {
+                out.push_str("    ");
+            } else {
+                out.push(*c);
+            }
             col += w;
         }
         if self.cursor == self.buf.len() {
@@ -1007,6 +1018,19 @@ mod tests {
         };
         typed(&mut sent, "!ls");
         assert_eq!(sent.layout(80).text, "› !ls", "a sent line keeps no hint");
+    }
+
+    #[test]
+    fn ctrl_g_cancels_search_before_it_opens_the_editor() {
+        let mut e = Editor {
+            history: vec!["older".into()],
+            ..Editor::default()
+        };
+        e.prefill("draft");
+        e.handle(Key::Ctrl('r'));
+        assert_eq!(e.handle(Key::Ctrl('g')), Outcome::Editing);
+        assert_eq!(e.text(), "draft");
+        assert_eq!(e.handle(Key::Ctrl('g')), Outcome::Compose);
     }
 
     #[test]

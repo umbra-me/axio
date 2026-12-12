@@ -233,6 +233,7 @@ pub const SLASH_COMMANDS: &[&str] = &[
     "/compact",
     "/undo",
     "/output",
+    "/copy",
     "/status",
     "/context",
     "/rewind",
