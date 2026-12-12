@@ -1,6 +1,7 @@
 use crate::message::Block;
 #[cfg(test)]
 use std::cell::{Cell, RefCell};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// axio's role, which `--system-prompt` replaces.
@@ -23,10 +24,29 @@ pub fn image_type(path: &Path) -> Option<&'static str> {
 
 /// An image file as a block for the model, and its size in KB.
 pub fn image_block(path: &Path) -> Result<(Block, usize), String> {
+    image_block_polled(path, &mut || false)
+}
+
+pub(crate) fn image_block_polled(
+    path: &Path,
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<(Block, usize), String> {
     // Base64 grows a file by a third, and the API takes images up to 5 MB.
     const MAX_IMAGE_BYTES: usize = 3_750_000;
     let media_type = image_type(path).ok_or("not a PNG, JPEG, GIF or WebP image")?;
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let mut file = crate::path::open_regular(path)?.take((MAX_IMAGE_BYTES + 1) as u64);
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 8192];
+    loop {
+        if stop() {
+            return Err(crate::tool_types::STOPPED.into());
+        }
+        let count = file.read(&mut chunk).map_err(|e| e.to_string())?;
+        if count == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..count]);
+    }
     if bytes.len() > MAX_IMAGE_BYTES {
         return Err("the image is too large to show (up to 3.7 MB)".into());
     }

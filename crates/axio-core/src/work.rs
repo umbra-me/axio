@@ -328,6 +328,10 @@ struct Tally {
 }
 
 impl FrontEnd for Tally {
+    fn local_tool(&self, _: &str) -> bool {
+        true
+    }
+
     fn event(&mut self, event: Event<'_>) {
         if let Event::Usage(u) = event {
             self.usage.input += u.input;

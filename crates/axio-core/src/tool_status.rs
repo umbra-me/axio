@@ -25,6 +25,9 @@ macro_rules! tool_status_text {
     (NOT_RUN_PREFIX) => {
         "not run:"
     };
+    (DISCARDED_PREFIX) => {
+        "ran; result discarded:"
+    };
     (NOT_FINISHED_PREFIX) => {
         "not finished:"
     };
@@ -94,6 +97,7 @@ mod tests {
                     ("tool_status_text!(NOT_RUN_PREFIX)", 2),
                     ("tool_status_text!(PERMISSION_WITHOUT_PROMPT)", 1),
                     ("tool_status_text!(HOOK_ENDED_TURN_PREFIX)", 3),
+                    ("tool_status_text!(DISCARDED_PREFIX)", 2),
                     ("Err(SKIPPED_AFTER_STOP.into())", 1),
                     ("output: TURN_LIMIT_REACHED.into()", 1),
                     ("tool_status_text!(POST_TOOL_USE_MARKER)", 1),
@@ -146,10 +150,7 @@ mod tests {
                         r#"concat!(tool_status_text!(NOT_FINISHED_PREFIX), " {}"), STOPPED"#,
                         1,
                     ),
-                    (
-                        r#"concat!(tool_status_text!(NOT_RUN_PREFIX), " {}"), STOPPED"#,
-                        1,
-                    ),
+                    (r#"result: &Err(error.clone()), summary: "stopped","#, 1),
                 ],
             ),
             (

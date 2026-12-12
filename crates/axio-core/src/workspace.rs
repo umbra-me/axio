@@ -81,6 +81,8 @@ pub enum Notice<'a> {
     Duplicate(&'a str),
     /// A permission rule that does not parse.
     InvalidRule(&'a str),
+    /// A legacy setting has no effect.
+    DeprecatedSetting(&'a str),
     SkippedHook(&'a str),
     SkippedMcp(&'a str),
     /// An MCP server that did not start, as the server said it.
@@ -99,6 +101,7 @@ pub fn notice_line(notice: Notice<'_>) -> String {
         Notice::Untrusted => "axio: ignoring this project's configuration (not trusted; run with --trust to allow it)".into(),
         Notice::Duplicate(what) => format!("axio: ignored duplicate {what}"),
         Notice::InvalidRule(rule) => format!("axio: ignored the permission rule {rule:?}"),
+        Notice::DeprecatedSetting(key) => format!("axio: {key} is deprecated and ignored"),
         Notice::SkippedHook(why) => format!("axio: skipped hook: {why}"),
         Notice::SkippedMcp(why) => format!("axio: skipped MCP server: {why}"),
         Notice::McpFailed(why) => {
@@ -502,6 +505,9 @@ pub(crate) fn prepare_with_session(
 ) -> Result<Opened, String> {
     let project = trusted_project(home, cwd, options, host)?;
     let config = settings::Settings::load(home, project.as_deref())?;
+    if config.subagents.parallel.is_some() {
+        host.notice(Notice::DeprecatedSetting("subagents.parallel"));
+    }
     let profile_name = options
         .profile
         .clone()

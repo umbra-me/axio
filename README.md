@@ -400,6 +400,12 @@ don't ask again in this project (saved in `~/.axio/agent/permissions.json`,
 never in the repository, so a cloned project cannot grant itself anything),
 yes for the rest of the session, or no.
 
+When a model reply asks for several tools, consecutive local reads, searches
+and page fetches have their hooks and permission questions handled in call
+order, then run up to eight at a time. Writes, edits, shell commands and other
+tools get their own hooks and permission checks immediately before running in
+order. The model gets every result in call order, even after Esc.
+
 | Mode | What runs without asking |
 |---|---|
 | `default` | reading and searching |
@@ -470,8 +476,8 @@ process (about 4 MB) with only the tools, instructions, model and context its
 role needs. It returns only its final answer, capped at 8,000 characters; its
 full transcript is saved as its own session, under the directory's
 `agents/` folder, which `-c` and `-r` do not list. Several `Agent` calls in
-one reply run at once (up to four), one spinner line shows what they are
-doing, and Esc stops them all.
+one reply run in call order. A spinner shows what the active child is doing,
+and Esc stops it.
 
 Roles are markdown files in Claude Code's agent format, so Claude Code agents
 work unchanged. `axio agents` lists them. Four are built in:
@@ -515,7 +521,6 @@ sandbox is never looser than the main agent's. Settings, all optional:
 ```json
 {"subagents": {
   "nesting": 0,
-  "parallel": 4,
   "fastModel": "anthropic/claude-haiku-4-5",
   "choices": ["anthropic/claude-haiku-4-5", "chatgpt/gpt-6-luna"],
   "resultLimit": 8000,

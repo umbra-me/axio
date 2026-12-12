@@ -76,11 +76,15 @@ fn plain(_: Style, line: &str) -> String {
 }
 
 impl FrontEnd for Plain<'_> {
+    fn local_tool(&self, _: &str) -> bool {
+        true
+    }
+
     fn event(&mut self, event: Event<'_>) {
         match event {
             Event::Text(part) => self.text(part),
             Event::ToolCallDelta(_) => self.finish_line(),
-            Event::ToolStart { name, input } => self.tool_start(name, input),
+            Event::ToolStart { name, input, .. } => self.tool_start(name, input),
             Event::ToolEnd(result) => self.tool_end(result),
             Event::Notice(message) => {
                 self.finish_line();

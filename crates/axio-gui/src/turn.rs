@@ -235,6 +235,7 @@ impl SetupHost for GuiSetupHost<'_> {
             Notice::McpFailed(why) => format!("MCP server failed to start: {why}"),
             Notice::McpPending(line) => line.into(),
             Notice::SkippedRole(why) => format!("Skipped role file: {why}"),
+            Notice::DeprecatedSetting(key) => format!("{key} is deprecated and ignored."),
             Notice::ImportLater => return,
         };
         let _ = self.0.send(Update::Row(Item::Notice {

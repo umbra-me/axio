@@ -114,28 +114,48 @@ fn segment(p: &[u8], s: &[u8]) -> bool {
     }
 }
 
-fn walk(dir: &Path, root: &Path, out: &mut Vec<PathBuf>, cap: usize, until: Option<Instant>) {
+fn walk(
+    dir: &Path,
+    root: &Path,
+    out: &mut Vec<PathBuf>,
+    cap: usize,
+    until: Option<Instant>,
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<(), String> {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+        return Ok(());
     };
     for e in entries.flatten() {
+        if stop() {
+            return Err(crate::tools::STOPPED.into());
+        }
         if out.len() >= cap || until.is_some_and(|t| Instant::now() >= t) {
-            return;
+            return Ok(());
         }
         let path = e.path();
         let name = e.file_name();
         // As ripgrep without -L: a symlinked folder may lead out of the search.
         if e.file_type().is_ok_and(|t| t.is_dir()) {
             if !SKIP.iter().any(|s| name == *s) {
-                walk(&path, root, out, cap, until);
+                walk(&path, root, out, cap, until, stop)?;
             }
         } else if let Ok(rel) = path.strip_prefix(root) {
             out.push(rel.to_path_buf());
         }
     }
+    Ok(())
 }
 
 pub fn glob(cwd: &Path, input: &Value, use_rg: bool) -> Result<String, String> {
+    glob_polled(cwd, input, use_rg, &mut || false)
+}
+
+pub(crate) fn glob_polled(
+    cwd: &Path,
+    input: &Value,
+    use_rg: bool,
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<String, String> {
     let pattern = input["pattern"]
         .as_str()
         .ok_or("missing string argument: pattern")?;
@@ -144,22 +164,22 @@ pub fn glob(cwd: &Path, input: &Value, use_rg: bool) -> Result<String, String> {
         let mut cmd = Command::new("rg");
         cmd.args(["--files", "--hidden"]);
         skip_globs(&mut cmd);
-        let out = cmd
-            .args(["--glob", pattern])
-            .current_dir(&root)
-            .output()
-            .map_err(|e| format!("rg failed: {e}"))?;
+        cmd.args(["--glob", pattern]);
+        let out = output(cmd, &root, stop)?;
         String::from_utf8_lossy(&out.stdout)
             .lines()
             .map(PathBuf::from)
             .collect()
     } else {
         let mut all = Vec::new();
-        walk(&root, &root, &mut all, usize::MAX, None);
+        walk(&root, &root, &mut all, usize::MAX, None, stop)?;
         all.into_iter()
             .filter(|p| glob_match(pattern, &p.to_string_lossy()))
             .collect()
     };
+    if stop() {
+        return Err(crate::tools::STOPPED.into());
+    }
     let modified = |p: &PathBuf| {
         std::fs::metadata(root.join(p))
             .and_then(|m| m.modified())
@@ -182,6 +202,15 @@ pub fn glob(cwd: &Path, input: &Value, use_rg: bool) -> Result<String, String> {
 }
 
 pub fn grep(cwd: &Path, input: &Value, use_rg: bool) -> Result<String, String> {
+    grep_polled(cwd, input, use_rg, &mut || false)
+}
+
+pub(crate) fn grep_polled(
+    cwd: &Path,
+    input: &Value,
+    use_rg: bool,
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<String, String> {
     let pattern = input["pattern"]
         .as_str()
         .ok_or("missing string argument: pattern")?;
@@ -248,13 +277,9 @@ pub fn grep(cwd: &Path, input: &Value, use_rg: bool) -> Result<String, String> {
         }
         cmd.arg("-e").arg(pattern).arg(&path);
     }
-    let out = cmd
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("search failed to start: {e}"))?;
+    let out = output(cmd, cwd, stop)?;
     // Exit 1 means no matches for both rg and grep; 2 is an error.
-    if out.status.code() == Some(2) {
+    if out.status.and_then(|s| s.code()) == Some(2) {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     let mut lines: Vec<&str> = std::str::from_utf8(&out.stdout)
@@ -304,7 +329,9 @@ pub fn files(root: &Path, cap: usize, time: Duration) -> (Vec<String>, bool) {
             let _ = child.kill();
             let _ = child.wait();
         }
-        _ => walk(root, root, &mut out, cap, Some(until)),
+        _ => {
+            let _ = walk(root, root, &mut out, cap, Some(until), &mut || false);
+        }
     }
     let stopped = out.len() >= cap || Instant::now() >= until;
     let paths = out
@@ -376,6 +403,19 @@ fn place(s: &[char], q: &[char]) -> Option<Vec<usize>> {
         }
     }
     Some(at)
+}
+
+fn output(
+    cmd: Command,
+    cwd: &Path,
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<crate::tools::CommandOutput, String> {
+    let out =
+        crate::tools::command_output(cmd, cwd, None, true, &mut |_| stop(), &mut |_| {}, None)?;
+    if out.stopped {
+        return Err(crate::tools::STOPPED.into());
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

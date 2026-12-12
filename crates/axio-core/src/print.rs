@@ -71,10 +71,14 @@ impl Lines<'_> {
 }
 
 impl FrontEnd for Lines<'_> {
+    fn local_tool(&self, _: &str) -> bool {
+        true
+    }
+
     fn event(&mut self, event: Event<'_>) {
         match event {
             Event::Text(text) => self.step(json!({"type": "text", "text": text})),
-            Event::ToolStart { name, input } => self.tool_start(name, input),
+            Event::ToolStart { name, input, .. } => self.tool_start(name, input),
             Event::ToolEnd(result) => self.tool_end(result),
             Event::Usage(usage) => self.usage(usage),
             Event::Notice(text) => self.notice(text),

@@ -6,12 +6,13 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 struct Seen {
-    at: Instant,
+    children_replied: usize,
     body: Value,
 }
 
@@ -24,9 +25,11 @@ fn serve(reply: fn(&Value) -> Reply) -> (u16, Arc<Mutex<Vec<Seen>>>) {
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = seen.clone();
+    let children_replied = Arc::new(AtomicUsize::new(0));
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let log = log.clone();
+            let children_replied = children_replied.clone();
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut length = 0;
@@ -45,12 +48,15 @@ fn serve(reply: fn(&Value) -> Reply) -> (u16, Arc<Mutex<Vec<Seen>>>) {
                 }
                 let body: Value = serde_json::from_slice(&body).unwrap();
                 log.lock().unwrap().push(Seen {
-                    at: Instant::now(),
+                    children_replied: children_replied.load(Ordering::SeqCst),
                     body: body.clone(),
                 });
                 let (delay, sse) = reply(&body);
                 std::thread::sleep(delay);
                 let mut stream = stream;
+                if is_child(&body) {
+                    children_replied.fetch_add(1, Ordering::SeqCst);
+                }
                 let _ = write!(
                     stream,
                     "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{sse}"
@@ -170,7 +176,7 @@ fn two_explorers(body: &Value) -> Reply {
 }
 
 #[test]
-fn two_agent_calls_run_at_once_and_answer_the_main_agent() {
+fn two_agent_calls_run_in_order_and_answer_the_main_agent() {
     let (port, seen) = serve(two_explorers);
     let home = home("two", port);
     let out = axio(&home, &["-p", "--no-session", "-m", "stub/main", "go"]);
@@ -186,15 +192,10 @@ fn two_agent_calls_run_at_once_and_answer_the_main_agent() {
     for c in &children {
         assert_eq!(tool_names(&c.body), ["Read", "Grep", "Glob"]);
     }
-    let gap = if children[0].at > children[1].at {
-        children[0].at - children[1].at
-    } else {
-        children[1].at - children[0].at
-    };
-    assert!(
-        gap < Duration::from_millis(300),
-        "both children asked within the other's 400ms reply: {gap:?}"
-    );
+    assert!(first_user(&children[0].body).contains("find A"));
+    assert!(first_user(&children[1].body).contains("find B"));
+    assert_eq!(children[0].children_replied, 0);
+    assert_eq!(children[1].children_replied, 1, "B must wait for A's reply");
     let results: Vec<String> = main[1].body["messages"]
         .as_array()
         .unwrap()
@@ -340,7 +341,7 @@ fn closing_an_attached_childs_input_stops_it() {
 }
 
 #[test]
-fn the_parallel_setting_limits_running_sub_agents() {
+fn the_legacy_parallel_setting_is_accepted_and_reported_once() {
     let (port, seen) = serve(two_explorers);
     let home = home("serial", port);
     std::fs::write(
@@ -354,13 +355,16 @@ fn the_parallel_setting_limits_running_sub_agents() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let notices = stderr
+        .lines()
+        .filter(|line| line.contains("subagents.parallel is deprecated"))
+        .count();
+    assert_eq!(notices, 1, "{stderr}");
     let seen = seen.lock().unwrap();
     let children: Vec<&Seen> = seen.iter().filter(|s| is_child(&s.body)).collect();
     assert_eq!(children.len(), 2);
-    assert!(
-        children[1].at - children[0].at >= Duration::from_millis(350),
-        "the second child waited for the first"
-    );
+    assert_eq!(children[1].children_replied, 1, "B must wait for A's reply");
 }
 
 /// A one-tool MCP server: this test binary re-run with AXIO_TEST_MCP set.

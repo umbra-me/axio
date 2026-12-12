@@ -1,6 +1,5 @@
 //! The `Agent` tool: the main agent hands a task to a sub-agent, which runs
-//! as its own `axio agent --attached` process. Several calls in one reply run
-//! at once, up to `subagents.parallel`. The host is told where axio is.
+//! as its own `axio agent --attached` process. The host is told where axio is.
 
 use crate::child::{Sees, Spec};
 use crate::front_end::{Event, FrontEnd, Permission};
@@ -14,8 +13,6 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
-
-pub const PARALLEL: usize = 4;
 
 /// The depth of this process: 0 for the main agent, 1 for its sub-agents.
 pub fn depth() -> u32 {
@@ -44,8 +41,6 @@ pub struct Planned {
 }
 
 struct Running {
-    index: usize,
-    label: String,
     child: Child,
     stdin: Option<ChildStdin>,
     lines: Receiver<Value>,
@@ -84,7 +79,7 @@ impl Host {
             description: format!(
                 "Delegate to a fresh child for its final answer. Standalone prompt: goal, files, what to report. \
                  Use for independent work or search/research/review whose details needn't enter your context. Calls \
-                 in one reply run in parallel. context (role default): brief = prompt only, rules adds project \
+                 in one reply run in sequence. context (role default): brief = prompt only, rules adds project \
                  AGENTS.md, fork adds this transcript. Set model/effort only where the role says choose (model: \
                  provider/model or fast). description: user-visible 3-5 word label. Roles:{list}"
             ),
@@ -146,7 +141,7 @@ impl Host {
         })
     }
 
-    fn spawn(&self, index: usize, plan: &Planned) -> Result<Running, String> {
+    fn spawn(&self, plan: &Planned) -> Result<Running, String> {
         let mut cmd = Command::new(&self.exe);
         cmd.args(["agent", "--attached"])
             .env("AXIO_DEPTH", (self.depth + 1).to_string())
@@ -185,8 +180,6 @@ impl Host {
             s
         });
         Ok(Running {
-            index,
-            label: plan.label.clone(),
             child,
             stdin,
             lines: rx,
@@ -198,201 +191,149 @@ impl Host {
         })
     }
 
-    /// Runs the planned calls, at most `parallel` at once, and returns their
-    /// results in order. Esc stops them all.
-    /// `mcp` runs the MCP calls children ask for, each on its own thread.
-    pub fn run_all(
+    /// Runs one approved plan. Esc closes the child's input and stops it.
+    pub fn run(
         &self,
-        plans: &[&Planned],
+        plan: &Planned,
         mcp: std::sync::Arc<crate::mcp::Mcp>,
         ui: &mut dyn FrontEnd,
-    ) -> Vec<Finished> {
-        type McpDone = (
-            usize,
-            Value,
-            Result<String, String>,
-            Vec<crate::message::Block>,
-        );
-        let (mcp_tx, mcp_rx) = mpsc::channel::<McpDone>();
-        let limit = self.settings.parallel.unwrap_or(PARALLEL).max(1);
-        let mut results: Vec<Option<Finished>> = (0..plans.len()).map(|_| None).collect();
-        let failed = |e: String| {
-            Some(Finished {
-                result: Err(e),
-                session: None,
-                spend: Default::default(),
-            })
+    ) -> Finished {
+        let failed = |e: String| Finished {
+            result: Err(e),
+            session: None,
+            spend: Default::default(),
         };
-        let mut queue: std::collections::VecDeque<usize> = (0..plans.len()).collect();
-        let mut running: Vec<Running> = Vec::new();
+        let mut child = match self.spawn(plan) {
+            Ok(running) => running,
+            Err(error) => {
+                ui.event(Event::SubagentDone {
+                    call: &plan.call,
+                    label: &plan.label,
+                    result: &Err(error.clone()),
+                    summary: "",
+                });
+                return failed(error);
+            }
+        };
+        type McpDone = (Value, Result<String, String>, Vec<crate::message::Block>);
+        let (mcp_tx, mcp_rx) = mpsc::channel::<McpDone>();
         loop {
-            while running.len() < limit
-                && let Some(i) = queue.pop_front()
-            {
-                match self.spawn(i, plans[i]) {
-                    Ok(r) => running.push(r),
-                    Err(e) => {
-                        ui.event(Event::SubagentDone {
-                            call: &plans[i].call,
-                            label: &plans[i].label,
-                            result: &Err(e.clone()),
-                            summary: "",
-                        });
-                        results[i] = failed(e);
-                    }
-                }
-            }
-            if running.is_empty() {
-                break;
-            }
-            let mut finished = Vec::new();
-            for (n, r) in running.iter_mut().enumerate() {
-                loop {
-                    match r.lines.try_recv() {
-                        Ok(v) => match v["type"].as_str() {
-                            Some("tool") => {
-                                r.tools += 1;
-                                r.doing = format!(
-                                    "{} {}",
-                                    v["name"].as_str().unwrap_or(""),
-                                    v["detail"].as_str().unwrap_or("")
-                                )
-                                .trim()
-                                .to_string();
-                                ui.event(Event::SubagentStep {
-                                    call: &plans[r.index].call,
-                                    title: &r.doing,
-                                });
-                            }
-                            Some("result" | "error") => r.end = Some(v),
-                            Some("ask") => {
-                                let mut options: Vec<String> = v["options"]
-                                    .as_array()
-                                    .into_iter()
-                                    .flatten()
-                                    .filter_map(|o| o.as_str().map(String::from))
-                                    .collect();
-                                let mut question = format!(
-                                    "{}: {}",
-                                    r.label,
-                                    v["question"].as_str().unwrap_or("allow this?")
-                                );
-                                let relayed = &v["tool"];
-                                let tool = relayed["name"].as_str().zip(relayed.get("input"));
-                                let truncated = relayed["truncated"] == true;
-                                if truncated {
-                                    question.push_str(" The full input exceeds the relay limit. Only denial is available.");
-                                    options = vec!["No".into()];
-                                }
-                                let choice = ui
-                                    .permission(Permission {
-                                        prompt: &question,
-                                        options: &options,
-                                        tool,
-                                    })
-                                    .filter(|_| !truncated);
-                                if let Some(stdin) = &mut r.stdin {
-                                    let line =
-                                        json!({"type": "answer", "id": v["id"], "choice": choice});
-                                    let _ = writeln!(stdin, "{line}").and_then(|_| stdin.flush());
-                                }
-                            }
-                            Some("mcp_call") => {
-                                let name = v["name"].as_str().unwrap_or("").to_string();
-                                let granted =
-                                    plans[r.index].spec.mcp.iter().any(|t| t.name == name);
-                                let (tx, mcp, index, id, input) = (
-                                    mcp_tx.clone(),
-                                    mcp.clone(),
-                                    r.index,
-                                    v["id"].clone(),
-                                    v["input"].clone(),
-                                );
-                                if granted {
-                                    std::thread::spawn(move || {
-                                        let (out, images) = mcp.call(&name, &input, &mut || false);
-                                        let _ = tx.send((index, id, out, images));
-                                    });
-                                } else {
-                                    let _ = tx.send((
-                                        index,
-                                        id,
-                                        Err(format!("this sub-agent may not use {name}")),
-                                        Vec::new(),
-                                    ));
-                                }
-                            }
-                            _ => {}
-                        },
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => {
-                            if matches!(r.child.try_wait(), Ok(Some(_))) {
-                                finished.push(n);
-                            }
-                            break;
+            loop {
+                match child.lines.try_recv() {
+                    Ok(v) => match v["type"].as_str() {
+                        Some("tool") => {
+                            child.tools += 1;
+                            child.doing = format!(
+                                "{} {}",
+                                v["name"].as_str().unwrap_or(""),
+                                v["detail"].as_str().unwrap_or("")
+                            )
+                            .trim()
+                            .to_string();
+                            ui.event(Event::SubagentStep {
+                                call: &plan.call,
+                                title: &child.doing,
+                            });
                         }
+                        Some("result" | "error") => child.end = Some(v),
+                        Some("ask") => {
+                            let mut options: Vec<String> = v["options"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|o| o.as_str().map(String::from))
+                                .collect();
+                            let mut question = format!(
+                                "{}: {}",
+                                plan.label,
+                                v["question"].as_str().unwrap_or("allow this?")
+                            );
+                            let relayed = &v["tool"];
+                            let tool = relayed["name"].as_str().zip(relayed.get("input"));
+                            let truncated = relayed["truncated"] == true;
+                            if truncated {
+                                question.push_str(" The full input exceeds the relay limit. Only denial is available.");
+                                options = vec!["No".into()];
+                            }
+                            let choice = ui
+                                .permission(Permission {
+                                    prompt: &question,
+                                    options: &options,
+                                    tool,
+                                })
+                                .filter(|_| !truncated);
+                            if let Some(stdin) = &mut child.stdin {
+                                let line =
+                                    json!({"type": "answer", "id": v["id"], "choice": choice});
+                                let _ = writeln!(stdin, "{line}").and_then(|_| stdin.flush());
+                            }
+                        }
+                        Some("mcp_call") => {
+                            let name = v["name"].as_str().unwrap_or("").to_string();
+                            let id = v["id"].clone();
+                            if plan.spec.mcp.iter().any(|tool| tool.name == name) {
+                                let (tx, mcp, input) =
+                                    (mcp_tx.clone(), mcp.clone(), v["input"].clone());
+                                std::thread::spawn(move || {
+                                    let (result, images) = mcp.call(&name, &input, &mut || false);
+                                    let _ = tx.send((id, result, images));
+                                });
+                            } else {
+                                let _ = mcp_tx.send((
+                                    id,
+                                    Err(format!("this sub-agent may not use {name}")),
+                                    Vec::new(),
+                                ));
+                            }
+                        }
+                        _ => {}
+                    },
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        if matches!(child.child.try_wait(), Ok(Some(_))) {
+                            return self.finish(child, plan, ui);
+                        }
+                        break;
                     }
                 }
             }
-            while let Ok((index, id, out, images)) = mcp_rx.try_recv() {
-                if let Some(r) = running.iter_mut().find(|r| r.index == index)
-                    && let Some(stdin) = &mut r.stdin
-                {
-                    let (ok, text) = match out {
-                        Ok(t) => (true, t),
-                        Err(e) => (false, e),
-                    };
+            while let Ok((id, out, images)) = mcp_rx.try_recv() {
+                if let Some(stdin) = &mut child.stdin {
+                    let ok = out.is_ok();
+                    let (Ok(text) | Err(text)) = out;
                     let line = json!({"type": "mcp_result", "id": id, "ok": ok, "text": text,
                                       "images": images});
                     let _ = writeln!(stdin, "{line}").and_then(|_| stdin.flush());
                 }
             }
-            for n in finished.into_iter().rev() {
-                let r = running.remove(n);
-                let i = r.index;
-                let out = self.finish(r, plans[i], ui);
-                results[i] = Some(out);
-            }
-            if !running.is_empty() {
-                ui.event(Event::SubagentsRunning(&progress(&running)));
+            if child.doing.is_empty() {
+                ui.event(Event::SubagentsRunning(&plan.label));
+            } else {
+                ui.event(Event::SubagentsRunning(&format!(
+                    "{}: {}",
+                    plan.label, child.doing
+                )));
             }
             if ui.interrupted() {
-                stop(&mut running);
-                for r in running.drain(..) {
-                    let e = format!(
-                        concat!(tool_status_text!(NOT_FINISHED_PREFIX), " {}"),
-                        STOPPED
-                    );
-                    ui.event(Event::SubagentDone {
-                        call: &plans[r.index].call,
-                        label: &r.label,
-                        result: &Err(e.clone()),
-                        summary: "stopped",
-                    });
-                    results[r.index] = failed(e);
-                }
-                for i in queue.drain(..) {
-                    results[i] = failed(format!(
-                        concat!(tool_status_text!(NOT_RUN_PREFIX), " {}"),
-                        STOPPED
-                    ));
-                }
-                break;
+                stop(&mut child);
+                let error = format!(
+                    concat!(tool_status_text!(NOT_FINISHED_PREFIX), " {}"),
+                    STOPPED
+                );
+                ui.event(Event::SubagentDone {
+                    call: &plan.call,
+                    label: &plan.label,
+                    result: &Err(error.clone()),
+                    summary: "stopped",
+                });
+                return failed(error);
             }
             std::thread::sleep(Duration::from_millis(30));
         }
-        results
-            .into_iter()
-            .map(|r| {
-                r.or_else(|| failed("the sub-agent did not run".into()))
-                    .expect("set")
-            })
-            .collect()
     }
 
     fn finish(&self, r: Running, plan: &Planned, ui: &mut dyn FrontEnd) -> Finished {
         let Running {
-            label,
             mut child,
             stderr,
             started,
@@ -451,7 +392,7 @@ impl Host {
         };
         ui.event(Event::SubagentDone {
             call: &plan.call,
-            label: &label,
+            label: &plan.label,
             result: &out,
             summary: &summary,
         });
@@ -463,41 +404,18 @@ impl Host {
     }
 }
 
-/// One line for the spinner: what each running sub-agent is doing.
-fn progress(running: &[Running]) -> String {
-    let each: Vec<String> = running
-        .iter()
-        .map(|r| match r.doing.as_str() {
-            "" => r.label.clone(),
-            d => format!("{}: {d}", r.label),
-        })
-        .collect();
-    match each.len() {
-        1 => each[0].clone(),
-        n => format!("{n} agents · {}", each.join(" · ")),
-    }
-}
-
-/// Closes each child's input, which asks it to stop its turn; children that
-/// do not exit within two seconds are killed with their process group.
-fn stop(running: &mut [Running]) {
-    for r in running.iter_mut() {
-        r.stdin.take();
-    }
+/// Closes the child's input to stop its turn. If it does not exit within
+/// two seconds, kill its process group.
+fn stop(running: &mut Running) {
+    running.stdin.take();
     let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline
-        && running
-            .iter_mut()
-            .any(|r| !matches!(r.child.try_wait(), Ok(Some(_))))
-    {
+    while Instant::now() < deadline && !matches!(running.child.try_wait(), Ok(Some(_))) {
         std::thread::sleep(Duration::from_millis(20));
     }
-    for r in running.iter_mut() {
-        if !matches!(r.child.try_wait(), Ok(Some(_))) {
-            crate::tools::kill(&mut r.child);
-        }
-        let _ = r.child.wait();
+    if !matches!(running.child.try_wait(), Ok(Some(_))) {
+        crate::tools::kill(&mut running.child);
     }
+    let _ = running.child.wait();
 }
 
 /// A sub-agent's result, the transcript it left and what it spent.

@@ -56,6 +56,11 @@ pub trait FrontEnd {
     fn remote_tool(&mut self, _: &str, _: &Value) -> Option<ToolReply> {
         None
     }
+
+    /// Whether this tool always runs locally, including after a hook rewrites its input.
+    fn local_tool(&self, _: &str) -> bool {
+        false
+    }
 }
 
 /// Wakes the turn thread from an input-producing thread.
@@ -85,10 +90,13 @@ pub enum Event<'a> {
     ToolInputDelta(&'a str),
     /// Sent before the corresponding local permission question.
     PermissionPreview {
+        id: &'a str,
         name: &'a str,
         input: &'a Value,
     },
     ToolStart {
+        /// The model's tool-use ID. Provider-side searches have no local ID.
+        id: Option<&'a str>,
         name: &'a str,
         input: &'a Value,
     },

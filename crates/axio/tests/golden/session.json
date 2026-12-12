@@ -7,7 +7,7 @@
       {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call-1", "function": {"name": "Bash", "arguments": "{\"command\":\"printf 'cedar\\\\nriver\\\\n' > notes.txt; printf 'seeded\\\\n'\"}"}}]}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 120, "completion_tokens": 4}}
     ],
     [
-      {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call-2", "function": {"name": "Read", "arguments": "{\"file_path\":\"notes.txt\"}"}}]}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 140, "completion_tokens": 4}}
+      {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call-2", "function": {"name": "Read", "arguments": "{\"file_path\":\"notes.txt\"}"}}, {"index": 1, "id": "call-2b", "function": {"name": "Read", "arguments": "{\"file_path\":\"notes.txt\",\"offset\":2}"}}]}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 140, "completion_tokens": 4}}
     ],
     [
       {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call-3", "function": {"name": "Edit", "arguments": "{\"file_path\":\"notes.txt\",\"old_string\":\"cedar\",\"new_string\":\"willow\"}"}}]}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 160, "completion_tokens": 4}}

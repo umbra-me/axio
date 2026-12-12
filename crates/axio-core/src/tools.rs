@@ -6,7 +6,7 @@ pub use crate::text::strip_ansi;
 use crate::tool_status::tool_status_text;
 pub use crate::tool_types::{Modules, STOPPED, ToolSpec, WEB_SEARCH};
 use serde_json::Value;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Cursor, Read};
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -45,8 +45,8 @@ pub fn run_with(
     poll: &mut dyn FnMut(Option<&str>) -> bool,
 ) -> Result<String, String> {
     match name {
-        "Grep" if m.search => crate::search::grep(cwd, input, true),
-        "Glob" if m.search => crate::search::glob(cwd, input, true),
+        "Grep" if m.search => crate::search::grep_polled(cwd, input, true, &mut || poll(None)),
+        "Glob" if m.search => crate::search::glob_polled(cwd, input, true, &mut || poll(None)),
         "TodoWrite" if m.plan => crate::plan::write(input),
         "Bash" if m.background && input["run_in_background"] == true => {
             crate::background::start(cwd, input)
@@ -142,7 +142,12 @@ fn run_polled(
         return Err(format!("tool input was not valid JSON: {raw}"));
     }
     match name {
-        "Read" | "Write" | "Edit" => run_files(name, input, cwd, &mut Disk),
+        "Read" => read_disk(
+            &resolve(cwd, str_arg(input, "file_path")?),
+            input,
+            &mut || poll(None),
+        ),
+        "Write" | "Edit" => run_files(name, input, cwd, &mut Disk),
         "Bash" => bash(cwd, input, poll),
         other => Err(format!("unknown tool: {other}")),
     }
@@ -152,6 +157,13 @@ fn run_polled(
 /// editor that axio serves over ACP.
 pub trait Files {
     fn read(&mut self, path: &Path) -> Result<Vec<u8>, String>;
+    /// Reads one page for the Read tool. Buffer providers already have the
+    /// contents in memory, while Disk streams from the file.
+    fn read_page(&mut self, path: &Path, input: &Value) -> Result<String, String> {
+        read_page(&mut Cursor::new(self.read(path)?), path, input, &mut || {
+            false
+        })
+    }
     /// Writes `text`, making missing folders.
     fn write(&mut self, path: &Path, text: &str) -> Result<(), String>;
     fn exists(&mut self, path: &Path) -> bool {
@@ -164,6 +176,9 @@ pub struct Disk;
 impl Files for Disk {
     fn read(&mut self, path: &Path) -> Result<Vec<u8>, String> {
         std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
+    }
+    fn read_page(&mut self, path: &Path, input: &Value) -> Result<String, String> {
+        read_disk(path, input, &mut || false)
     }
     fn write(&mut self, path: &Path, text: &str) -> Result<(), String> {
         if let Some(dir) = path.parent() {
@@ -200,45 +215,124 @@ fn str_arg<'a>(input: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("missing string argument: {key}"))
 }
 
+fn read_disk(path: &Path, input: &Value, stop: &mut dyn FnMut() -> bool) -> Result<String, String> {
+    if stop() {
+        return Err(STOPPED.into());
+    }
+    let file = crate::path::open_regular(path)?;
+    if crate::context::image_type(path).is_some() {
+        return image_result(path, &file);
+    }
+    read_page(&mut BufReader::new(file), path, input, stop)
+}
+
 fn read(cwd: &Path, input: &Value, files: &mut dyn Files) -> Result<String, String> {
     let path = resolve(cwd, str_arg(input, "file_path")?);
     if crate::context::image_type(&path).is_some() {
-        // The agent attaches the image itself after the tool results.
-        let kb = std::fs::metadata(&path)
-            .map_err(|e| format!("{}: {e}", path.display()))?
-            .len()
-            .div_ceil(1024);
-        return Ok(format!(
-            "[image, {kb} KB: shown to you after the tool results]"
-        ));
+        return image_result(&path, &crate::path::open_regular(&path)?);
     }
-    let bytes = files.read(&path)?;
-    if bytes[..bytes.len().min(8192)].contains(&0) {
+    files.read_page(&path, input)
+}
+
+fn image_result(path: &Path, file: &std::fs::File) -> Result<String, String> {
+    // The agent attaches the image itself after the tool results.
+    let kb = file
+        .metadata()
+        .map_err(|err| format!("{}: {err}", path.display()))?
+        .len()
+        .div_ceil(1024);
+    Ok(format!(
+        "[image, {kb} KB: shown to you after the tool results]"
+    ))
+}
+
+fn read_page(
+    reader: &mut dyn BufRead,
+    path: &Path,
+    input: &Value,
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<String, String> {
+    let poll = |stop: &mut dyn FnMut() -> bool| {
+        if stop() {
+            Err(STOPPED.to_string())
+        } else {
+            Ok(())
+        }
+    };
+    let error = |err: std::io::Error| format!("{}: {err}", path.display());
+    poll(stop)?;
+    let first = reader.fill_buf().map_err(error)?;
+    if first[..first.len().min(8192)].contains(&0) {
         return Err(format!(
             "{} is a binary file; inspect it with a command such as file or xxd",
             path.display()
         ));
     }
-    let text = String::from_utf8_lossy(&bytes);
-    let offset = input["offset"].as_u64().unwrap_or(1).max(1) as usize;
-    let limit = input["limit"].as_u64().map(|n| n as usize);
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.is_empty() {
+    if first.is_empty() {
         return Ok(String::new());
     }
-    if offset > lines.len() {
+
+    // Skip earlier lines without storing them, even if one is very long.
+    let offset = input["offset"].as_u64().unwrap_or(1).max(1);
+    let mut line = 1;
+    let mut unterminated = false;
+    while line < offset {
+        poll(stop)?;
+        let chunk = reader.fill_buf().map_err(error)?;
+        if chunk.is_empty() {
+            let total = line - 1 + u64::from(unterminated);
+            return Err(format!("offset {offset} is past the end ({total} lines)"));
+        }
+        let mut used = chunk.len();
+        for (index, byte) in chunk.iter().enumerate() {
+            if *byte == b'\n' {
+                line += 1;
+                if line == offset {
+                    used = index + 1;
+                    break;
+                }
+            }
+        }
+        unterminated = chunk[used - 1] != b'\n';
+        reader.consume(used);
+    }
+
+    // One byte beyond the output budget distinguishes a full page from EOF.
+    // The BufReader can look ahead by one buffer, regardless of file size.
+    let mut bytes = Vec::new();
+    while bytes.len() <= MAX_BYTES {
+        poll(stop)?;
+        let chunk = reader.fill_buf().map_err(error)?;
+        if chunk.is_empty() {
+            break;
+        }
+        let used = chunk.len().min(MAX_BYTES + 1 - bytes.len());
+        bytes.extend_from_slice(&chunk[..used]);
+        reader.consume(used);
+    }
+    if bytes.is_empty() {
         return Err(format!(
             "offset {offset} is past the end ({} lines)",
-            lines.len()
+            offset - 1
         ));
     }
-    let end = limit
-        .map(|l| (offset - 1 + l).min(lines.len()))
-        .unwrap_or(lines.len());
+    let truncated = bytes.len() > MAX_BYTES;
+    if truncated {
+        let complete = bytes
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |end| end + 1);
+        bytes.truncate(complete);
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let limit = input["limit"]
+        .as_u64()
+        .unwrap_or(u64::MAX)
+        .min(MAX_LINES as u64) as usize;
     let mut out = String::new();
     let mut shown = 0;
-    for line in &lines[offset - 1..end] {
-        if shown == MAX_LINES || out.len() + line.len() + 1 > MAX_BYTES {
+    for line in text.lines().take(limit) {
+        if out.len() + line.len() + 1 > MAX_BYTES {
             break;
         }
         out.push_str(line);
@@ -246,12 +340,23 @@ fn read(cwd: &Path, input: &Value, files: &mut dyn Files) -> Result<String, Stri
         shown += 1;
     }
     let last = offset - 1 + shown;
-    if last < lines.len() {
-        out.push_str(&format!(
-            "\n[showing lines {offset}-{last} of {}; continue with offset {}]",
-            lines.len(),
-            last + 1
-        ));
+    if truncated || shown < text.lines().count() as u64 {
+        if shown == 0 && limit > 0 {
+            let next = offset.saturating_add(1);
+            out.push_str(&format!(
+                "[line {offset} exceeds the 50 KB limit; continue with offset {next}]"
+            ));
+        } else {
+            let suffix = if truncated {
+                String::new()
+            } else {
+                format!(" of {}", offset - 1 + text.lines().count() as u64)
+            };
+            let next = last + 1;
+            out.push_str(&format!(
+                "\n[showing lines {offset}-{last}{suffix}; continue with offset {next}]"
+            ));
+        }
     }
     Ok(out)
 }
@@ -367,13 +472,56 @@ pub fn shell_note(command: &str, result: &Result<String, String>) -> String {
 /// Runs `cmd`, calling `poll` with the newest line of its output until it
 /// ends or `poll` says stop. The line belongs to this command alone.
 pub(crate) fn run_command(
-    mut cmd: std::process::Command,
+    cmd: std::process::Command,
     cwd: &Path,
     timeout: Duration,
     poll: &mut dyn FnMut(Option<&str>) -> bool,
     output: &mut dyn FnMut(&[u8]),
     stdout_limit: Option<usize>,
 ) -> Result<String, String> {
+    let run = command_output(cmd, cwd, Some(timeout), false, poll, output, stdout_limit)?;
+    let text = String::from_utf8_lossy(&run.stdout);
+    let mut text = if stdout_limit.is_some() {
+        text.into_owned()
+    } else {
+        shorten(&text)
+    };
+    if run.stopped {
+        return Err(format!("{text}\n{STOPPED}"));
+    }
+    if run.timed_out {
+        text.push_str(&format!("\n[killed after {}s]", timeout.as_secs()));
+        return Err(text);
+    }
+    match run.status.and_then(|s| s.code()) {
+        Some(0) => Ok(text),
+        Some(code) => Err(format!(
+            concat!("{}\n", tool_status_text!(BASH_EXIT_CODE_PREFIX), "{}]"),
+            text, code
+        )),
+        None => Err(format!("{text}\n[terminated by signal]")),
+    }
+}
+
+pub(crate) struct CommandOutput {
+    pub status: Option<std::process::ExitStatus>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub stopped: bool,
+    timed_out: bool,
+}
+
+/// Collects byte output while polling for cancellation. Shell calls stream
+/// both pipes together, while searches distinguish results from diagnostics.
+pub(crate) fn command_output(
+    mut cmd: std::process::Command,
+    cwd: &Path,
+    timeout: Option<Duration>,
+    split_stderr: bool,
+    poll: &mut dyn FnMut(Option<&str>) -> bool,
+    output: &mut dyn FnMut(&[u8]),
+    stdout_limit: Option<usize>,
+) -> Result<CommandOutput, String> {
     cmd.current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -391,51 +539,65 @@ pub(crate) fn run_command(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("could not start bash: {e}"))?;
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    let mut readers = Vec::new();
+    let (tx, rx) = std::sync::mpsc::channel();
     let stdout = Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>;
     let stderr = child
         .stderr
         .take()
-        .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>);
-    for mut pipe in [Some(stdout), stderr].into_iter().flatten() {
+        .map(|pipe| (Box::new(pipe) as Box<dyn Read + Send>, split_stderr));
+    for (mut pipe, stderr) in std::iter::once((stdout, false)).chain(stderr) {
         let tx = tx.clone();
-        readers.push(std::thread::spawn(move || {
+        std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
             while let Ok(n) = pipe.read(&mut buf) {
-                if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                if n == 0 || tx.send((buf[..n].to_vec(), stderr)).is_err() {
                     break;
                 }
             }
-        }));
+        });
     }
     drop(tx);
 
     let started = Instant::now();
-    let mut out = Vec::new();
-    let mut timed_out = false;
-    let mut stopped = false;
+    let mut run = CommandOutput {
+        status: None,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        stopped: false,
+        timed_out: false,
+    };
+    let mut collect = |run: &mut CommandOutput, bytes: Vec<u8>, stderr: bool| {
+        if stderr {
+            run.stderr.extend(bytes);
+        } else {
+            output(&bytes);
+            run.stdout.extend(bytes);
+        }
+        run.stdout.len()
+    };
+    let mut size = 0;
     let mut line = String::new();
     let status = loop {
-        let before = out.len();
-        while let Ok(chunk) = rx.try_recv() {
-            output(&chunk);
-            out.extend_from_slice(&chunk);
-            if stdout_limit.is_some_and(|limit| out.len() > limit) {
+        let before = size;
+        while let Ok((bytes, stderr)) = rx.try_recv() {
+            size = collect(&mut run, bytes, stderr);
+            if stdout_limit.is_some_and(|limit| size > limit) {
                 kill(&mut child);
                 let _ = child.wait();
                 return Err("command output exceeded the limit".into());
             }
         }
-        if out.len() != before {
-            line = newest_line(&out);
+        if !split_stderr && size != before {
+            line = newest_line(&run.stdout);
         }
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
             break Some(status);
         }
-        if started.elapsed() >= timeout || poll(Some(line.as_str()).filter(|l| !l.is_empty())) {
-            timed_out = started.elapsed() >= timeout;
-            stopped = !timed_out;
+        if timeout.is_some_and(|timeout| started.elapsed() >= timeout)
+            || poll(Some(line.as_str()).filter(|l| !l.is_empty()))
+        {
+            run.timed_out = timeout.is_some_and(|timeout| started.elapsed() >= timeout);
+            run.stopped = !run.timed_out;
             kill(&mut child);
             break child.wait().ok();
         }
@@ -445,10 +607,9 @@ pub(crate) fn run_command(
     let deadline = Instant::now() + Duration::from_millis(200);
     loop {
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(chunk) => {
-                output(&chunk);
-                out.extend_from_slice(&chunk);
-                if stdout_limit.is_some_and(|limit| out.len() > limit) {
+            Ok((bytes, stderr)) => {
+                let size = collect(&mut run, bytes, stderr);
+                if stdout_limit.is_some_and(|limit| size > limit) {
                     return Err("command output exceeded the limit".into());
                 }
             }
@@ -458,28 +619,8 @@ pub(crate) fn run_command(
             Err(_) => break,
         }
     }
-
-    let text = String::from_utf8_lossy(&out);
-    let mut text = if stdout_limit.is_some() {
-        text.into_owned()
-    } else {
-        shorten(&text)
-    };
-    if stopped {
-        return Err(format!("{text}\n{STOPPED}"));
-    }
-    if timed_out {
-        text.push_str(&format!("\n[killed after {}s]", timeout.as_secs()));
-        return Err(text);
-    }
-    match status.and_then(|s| s.code()) {
-        Some(0) => Ok(text),
-        Some(code) => Err(format!(
-            concat!("{}\n", tool_status_text!(BASH_EXIT_CODE_PREFIX), "{}]"),
-            text, code
-        )),
-        None => Err(format!("{text}\n[terminated by signal]")),
-    }
+    run.status = status;
+    Ok(run)
 }
 
 #[cfg(test)]
@@ -497,6 +638,77 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_refuses_a_fifo_without_waiting_for_input() {
+        let dir = std::env::temp_dir().join(format!("axio-read-fifo-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("note.txt");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let writer = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let (send, result) = std::sync::mpsc::channel();
+        let worker_dir = dir.clone();
+        std::thread::spawn(move || {
+            let input = json!({"file_path": "note.txt"});
+            let direct = run("Read", &input, &worker_dir, &mut || false);
+            let adapter = run_files("Read", &input, &worker_dir, &mut Disk);
+            let _ = send.send([direct, adapter]);
+        });
+        let result = result.recv_timeout(Duration::from_secs(2));
+        drop(writer);
+        std::fs::remove_dir_all(dir).unwrap();
+        for result in result.expect("Read waited for FIFO input") {
+            let error = result.unwrap_err();
+            assert!(error.contains("not a regular file"), "{error}");
+        }
+    }
+
+    #[test]
+    fn read_pages_a_large_file_without_counting_the_rest() {
+        use std::io::Seek;
+        let dir = tmp();
+        let path = dir.join("large.txt");
+        let input = json!({"file_path": "large.txt"});
+        let content = "line\n".repeat(MAX_LINES + 20_000);
+        std::fs::write(&path, &content).unwrap();
+        let result = run("Read", &input, &dir, &mut || false);
+        let disk_adapter = run_files("Read", &input, &dir, &mut Disk);
+        let mut polls = 0;
+        let cancelled = run("Read", &input, &dir, &mut || {
+            polls += 1;
+            polls == 4
+        });
+        let mut reader = BufReader::new(std::fs::File::open(&path).unwrap());
+        let streamed = read_page(&mut reader, &path, &input, &mut || false);
+        let consumed = reader.get_mut().stream_position().unwrap() as usize;
+        drop(reader);
+        std::fs::remove_dir_all(dir).unwrap();
+        let result = result.unwrap();
+        assert_eq!(result, disk_adapter.unwrap());
+        assert_eq!(result, streamed.unwrap());
+        assert_eq!(cancelled.unwrap_err(), STOPPED);
+        assert!(
+            consumed <= MAX_BYTES + 8193 && consumed < content.len(),
+            "{consumed} bytes"
+        );
+        assert!(result.starts_with(&"line\n".repeat(MAX_LINES)));
+        assert!(
+            result.ends_with("[showing lines 1-2000; continue with offset 2001]"),
+            "{}",
+            result.lines().last().unwrap()
+        );
     }
 
     #[test]

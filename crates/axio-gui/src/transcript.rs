@@ -146,7 +146,7 @@ pub(crate) fn row(event: Event<'_>, cwd: &Path) -> Option<Item> {
             }
             Item::Thinking(text)
         }
-        Event::ToolStart { name, input } => tool(name, input, cwd),
+        Event::ToolStart { name, input, .. } => tool(name, input, cwd),
         Event::ToolEnd(result) => match result {
             Ok(value) => output(value, false),
             Err(value) => output(value, true),
@@ -188,6 +188,10 @@ fn output(output: &str, error: bool) -> Item {
 }
 
 impl FrontEnd for Transcript {
+    fn local_tool(&self, _: &str) -> bool {
+        true
+    }
+
     fn event(&mut self, event: Event<'_>) {
         if let Some(item) = row(event, &self.cwd) {
             self.push(item);
@@ -263,6 +267,7 @@ mod tests {
         }
         let input = json!({"command": "ls src"});
         t.event(Event::ToolStart {
+            id: Some("fixture"),
             name: "Bash",
             input: &input,
         });

@@ -292,9 +292,13 @@ impl Lines<'_> {
 }
 
 impl FrontEnd for Lines<'_> {
+    fn local_tool(&self, name: &str) -> bool {
+        !self.remote.iter().any(|tool| tool == name)
+    }
+
     fn event(&mut self, event: Event<'_>) {
         match event {
-            Event::ToolStart { name, input } => self.tool_start(name, input),
+            Event::ToolStart { name, input, .. } => self.tool_start(name, input),
             Event::ToolEnd(result) => self.emit(json!({"type": "tool_end", "ok": result.is_ok()})),
             Event::Usage(usage) => self.usage(usage),
             Event::Notice(text) => self.emit(json!({"type": "notice", "text": text})),

@@ -3,6 +3,8 @@
 {"ok":true,"text":"seeded","type":"tool_end"}
 {"input":{"file_path":"notes.txt"},"name":"Read","type":"tool"}
 {"ok":true,"text":"cedar\nriver\n","type":"tool_end"}
+{"input":{"file_path":"notes.txt","offset":2},"name":"Read","type":"tool"}
+{"ok":true,"text":"river\n","type":"tool_end"}
 {"input":{"file_path":"notes.txt","new_string":"willow","old_string":"cedar"},"name":"Edit","type":"tool"}
 {"ok":true,"text":"edited <WORK>/notes.txt","type":"tool_end"}
 {"input":{"path":"notes.txt","pattern":"willow"},"name":"Grep","type":"tool"}

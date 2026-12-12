@@ -432,6 +432,14 @@
           },
           "id": "call-2",
           "type": "function"
+        },
+        {
+          "function": {
+            "arguments": "{\"file_path\":\"notes.txt\",\"offset\":2}",
+            "name": "Read"
+          },
+          "id": "call-2b",
+          "type": "function"
         }
       ]
     },
@@ -439,6 +447,11 @@
       "content": "cedar\nriver\n",
       "role": "tool",
       "tool_call_id": "call-2"
+    },
+    {
+      "content": "river\n",
+      "role": "tool",
+      "tool_call_id": "call-2b"
     }
   ],
   "model": "fixture",
@@ -657,6 +670,14 @@
           },
           "id": "call-2",
           "type": "function"
+        },
+        {
+          "function": {
+            "arguments": "{\"file_path\":\"notes.txt\",\"offset\":2}",
+            "name": "Read"
+          },
+          "id": "call-2b",
+          "type": "function"
         }
       ]
     },
@@ -664,6 +685,11 @@
       "content": "cedar\nriver\n",
       "role": "tool",
       "tool_call_id": "call-2"
+    },
+    {
+      "content": "river\n",
+      "role": "tool",
+      "tool_call_id": "call-2b"
     },
     {
       "content": null,
@@ -901,6 +927,14 @@
           },
           "id": "call-2",
           "type": "function"
+        },
+        {
+          "function": {
+            "arguments": "{\"file_path\":\"notes.txt\",\"offset\":2}",
+            "name": "Read"
+          },
+          "id": "call-2b",
+          "type": "function"
         }
       ]
     },
@@ -908,6 +942,11 @@
       "content": "cedar\nriver\n",
       "role": "tool",
       "tool_call_id": "call-2"
+    },
+    {
+      "content": "river\n",
+      "role": "tool",
+      "tool_call_id": "call-2b"
     },
     {
       "content": null,
@@ -1164,6 +1203,14 @@
           },
           "id": "call-2",
           "type": "function"
+        },
+        {
+          "function": {
+            "arguments": "{\"file_path\":\"notes.txt\",\"offset\":2}",
+            "name": "Read"
+          },
+          "id": "call-2b",
+          "type": "function"
         }
       ]
     },
@@ -1171,6 +1218,11 @@
       "content": "cedar\nriver\n",
       "role": "tool",
       "tool_call_id": "call-2"
+    },
+    {
+      "content": "river\n",
+      "role": "tool",
+      "tool_call_id": "call-2b"
     },
     {
       "content": null,
@@ -1446,6 +1498,14 @@
           },
           "id": "call-2",
           "type": "function"
+        },
+        {
+          "function": {
+            "arguments": "{\"file_path\":\"notes.txt\",\"offset\":2}",
+            "name": "Read"
+          },
+          "id": "call-2b",
+          "type": "function"
         }
       ]
     },
@@ -1453,6 +1513,11 @@
       "content": "cedar\nriver\n",
       "role": "tool",
       "tool_call_id": "call-2"
+    },
+    {
+      "content": "river\n",
+      "role": "tool",
+      "tool_call_id": "call-2b"
     },
     {
       "content": null,
@@ -1747,6 +1812,14 @@
           },
           "id": "call-2",
           "type": "function"
+        },
+        {
+          "function": {
+            "arguments": "{\"file_path\":\"notes.txt\",\"offset\":2}",
+            "name": "Read"
+          },
+          "id": "call-2b",
+          "type": "function"
         }
       ]
     },
@@ -1754,6 +1827,11 @@
       "content": "cedar\nriver\n",
       "role": "tool",
       "tool_call_id": "call-2"
+    },
+    {
+      "content": "river\n",
+      "role": "tool",
+      "tool_call_id": "call-2b"
     },
     {
       "content": null,

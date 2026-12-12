@@ -2,8 +2,8 @@
 {"message":{"content":[{"text":"Update the field notes and report the check.","type":"text"}],"role":"user"},"type":"message"}
 {"message":{"content":[{"id":"call-1","input":{"command":"printf 'cedar\\nriver\\n' > notes.txt; printf 'seeded\\n'"},"name":"Bash","type":"tool_call"}],"role":"assistant"},"type":"message"}
 {"message":{"content":[{"id":"call-1","is_error":false,"output":"seeded","type":"tool_result"}],"role":"user"},"type":"message"}
-{"message":{"content":[{"id":"call-2","input":{"file_path":"notes.txt"},"name":"Read","type":"tool_call"}],"role":"assistant"},"type":"message"}
-{"message":{"content":[{"id":"call-2","is_error":false,"output":"cedar\nriver\n","type":"tool_result"}],"role":"user"},"type":"message"}
+{"message":{"content":[{"id":"call-2","input":{"file_path":"notes.txt"},"name":"Read","type":"tool_call"},{"id":"call-2b","input":{"file_path":"notes.txt","offset":2},"name":"Read","type":"tool_call"}],"role":"assistant"},"type":"message"}
+{"message":{"content":[{"id":"call-2","is_error":false,"output":"cedar\nriver\n","type":"tool_result"},{"id":"call-2b","is_error":false,"output":"river\n","type":"tool_result"}],"role":"user"},"type":"message"}
 {"message":{"content":[{"id":"call-3","input":{"file_path":"notes.txt","new_string":"willow","old_string":"cedar"},"name":"Edit","type":"tool_call"}],"role":"assistant"},"type":"message"}
 {"type":"change","n":0,"at":0,"call":"call-3","path":"<WORK>/notes.txt","before":{"sha256":"ddb4f724ea8f79eb09bb58f75e103c41dcd3e867af35af5ccab82dcc4a6c446b","text":"cedar\nriver\n"},"after":{"sha256":"67e6098f59e43e858b97bc71ca7f975faee3151eb81011d549acc8a7456c3d74"},"file":[0,0],"remote":false}
 {"message":{"content":[{"id":"call-3","is_error":false,"output":"edited <WORK>/notes.txt","type":"tool_result"}],"role":"user"},"type":"message"}

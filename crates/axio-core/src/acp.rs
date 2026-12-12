@@ -495,7 +495,8 @@ impl Server {
             peer: &peer,
             session: sid.clone(),
             cwd: s.agent.cwd.clone(),
-            pending: None,
+            pending: Vec::new(),
+            asking: false,
             current: None,
             files: self.files,
             stop: None,
@@ -1064,8 +1065,9 @@ struct Turn<'a> {
     peer: &'a Peer,
     session: String,
     cwd: PathBuf,
-    /// A call shown for a permission question, before it starts.
-    pending: Option<String>,
+    /// ACP IDs for tool uses previewed before they start.
+    pending: Vec<(String, String)>,
+    asking: bool,
     /// The running call and its kind.
     current: Option<(String, &'static str)>,
     files: Editor,
@@ -1151,26 +1153,27 @@ impl Turn<'_> {
 }
 
 impl Turn<'_> {
-    fn asking(&mut self, name: &str, input: &Value) {
+    fn asking(&mut self, call: &str, name: &str, input: &Value) {
         let (locations, content) = self.shown(name, input);
         let id = self.new_call();
         self.update(json!({"sessionUpdate": "tool_call", "toolCallId": id,
                            "title": title(name, input, &self.cwd), "kind": kind(name),
                            "status": "pending", "rawInput": input,
                            "locations": locations, "content": content}));
-        self.pending = Some(id);
+        self.pending.push((call.into(), id));
+        self.asking = true;
     }
 
-    fn tool_start(&mut self, name: &str, input: &Value) {
+    fn tool_start(&mut self, call: Option<&str>, name: &str, input: &Value) {
         self.gap = true;
         let (locations, content) = self.shown(name, input);
         let mut v = json!({"title": title(name, input, &self.cwd), "kind": kind(name),
                            "status": "in_progress", "rawInput": input,
                            "locations": locations, "content": content});
-        let id = match self.pending.take() {
-            Some(id) => {
+        let id = match call.and_then(|call| self.pending.iter().position(|(id, _)| call == id)) {
+            Some(index) => {
                 v["sessionUpdate"] = json!("tool_call_update");
-                id
+                self.pending.remove(index).1
             }
             None => {
                 v["sessionUpdate"] = json!("tool_call");
@@ -1310,8 +1313,8 @@ impl FrontEnd for Turn<'_> {
                 ("agent_message_chunk", t)
             }
             Event::ThinkingText(t) => ("agent_thought_chunk", t),
-            Event::PermissionPreview { name, input } => return self.asking(name, input),
-            Event::ToolStart { name, input } => return self.tool_start(name, input),
+            Event::PermissionPreview { id, name, input } => return self.asking(id, name, input),
+            Event::ToolStart { id, name, input } => return self.tool_start(id, name, input),
             Event::ToolEnd(result) => return self.tool_end(result),
             Event::Stopped(stop) => return self.stopped(stop),
             Event::Usage(usage) => return self.usage(usage),
@@ -1337,6 +1340,10 @@ impl FrontEnd for Turn<'_> {
 
     fn can_ask_permission(&self) -> bool {
         true
+    }
+
+    fn local_tool(&self, name: &str) -> bool {
+        name != "Read" || !self.files.read
     }
 
     /// Read, Write and Edit go through the client when it offers files, so
@@ -1378,15 +1385,17 @@ impl FrontEnd for Turn<'_> {
             ..
         }: Permission<'_>,
     ) -> Option<usize> {
-        let id = match &self.pending {
-            Some(id) => id.clone(),
-            None => {
-                let id = self.new_call();
-                self.update(json!({"sessionUpdate": "tool_call", "toolCallId": id,
+        let id = if std::mem::take(&mut self.asking) {
+            self.pending
+                .last()
+                .expect("a preview precedes its question")
+                .1
+                .clone()
+        } else {
+            let id = self.new_call();
+            self.update(json!({"sessionUpdate": "tool_call", "toolCallId": id,
                                    "title": question, "status": "pending"}));
-                self.pending = Some(id.clone());
-                id
-            }
+            id
         };
         let last = options.len().saturating_sub(1);
         let opts: Vec<Value> = options
@@ -1498,6 +1507,10 @@ fn list(home: &Path, params: &Value) -> Value {
 struct Quiet;
 
 impl FrontEnd for Quiet {
+    fn local_tool(&self, _: &str) -> bool {
+        true
+    }
+
     fn event(&mut self, _: Event<'_>) {}
 }
 

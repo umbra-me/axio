@@ -25,13 +25,16 @@ pub fn spec() -> crate::tool_types::ToolSpec {
 }
 
 pub fn fetch(input: &Value) -> Result<String, String> {
+    fetch_with(&crate::provider::http(Some(Duration::from_secs(30))), input)
+}
+
+pub(crate) fn fetch_with(agent: &ureq::Agent, input: &Value) -> Result<String, String> {
     let url = input["url"]
         .as_str()
         .ok_or("missing string argument: url")?;
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err("only http and https URLs can be fetched".into());
     }
-    let agent = crate::provider::http(Some(Duration::from_secs(30)));
     let mut url = url.to_string();
     let mut hops = 0;
     let resp = loop {

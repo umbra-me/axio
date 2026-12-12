@@ -393,6 +393,19 @@ class Model(http.server.BaseHTTPRequestHandler):
             return sent_at
 
         try:
+            if "BENCH_FETCH" in last and body["messages"][-1]["role"] == "user":
+                count = int(body["messages"][-1]["content"].split()[-1])
+                calls = [
+                    {"index": i, "id": f"fetch-{i}", "function": {
+                        "name": "WebFetch", "arguments": json.dumps({
+                            "url": f"http://127.0.0.1:{srv.server_port}/bench-fetch/{i}",
+                        }),
+                    }}
+                    for i in range(count)
+                ]
+                event({"tool_calls": calls}, "tool_calls")
+                self.wfile.write(b"data: [DONE]\n\n")
+                return
             if "BENCH_STREAM" in last:
                 for i in range(srv.tokens):
                     token = f"w{len(srv.sent):05d}"
@@ -750,6 +763,45 @@ def bench_first_frame(root, runs, exe=RELEASE_BIN):
         "prompt_ready": stats(ready, "ms", {"what": "fork to the drawn prompt with the cursor on it"}),
         "requests_before_first_frame": {"get": srv.gets, "post": len(srv.requests)},
     }
+
+
+class SlowPage(Model):
+    def do_GET(self):
+        if not self.path.startswith("/bench-fetch/"):
+            return super().do_GET()
+        self.server.gets.append(self.path)
+        time.sleep(self.server.interval)
+        self.send_response(200)
+        self.send_header("content-type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"bench page")
+
+
+def bench_tool_calls(root, runs, exe=RELEASE_BIN):
+    """Prompt to prompt again for one or two WebFetch calls, at 250 ms each."""
+    srv = stub(interval=0.25, handler=SlowPage)
+    out = {}
+    try:
+        for count, name in ((1, "one"), (2, "two")):
+            times = []
+            for _ in range(runs):
+                tui = Tui(root, srv, ["--no-session", "--profile", "full",
+                                      "--permission-mode", "bypassPermissions"], exe=exe)
+                try:
+                    _, offset = tui.wait_for(READY)
+                    before = len(srv.gets)
+                    start = tui.send(f"BENCH_FETCH {count}\r")
+                    end, _ = tui.wait_for(READY, offset)
+                    if len(srv.gets) != before + count:
+                        raise RuntimeError(f"expected {count} fetches: {bytes(tui.out[-600:])!r}")
+                    times.append((end - start) * 1000)
+                finally:
+                    tui.close()
+            out[name] = stats(times, "ms")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    return out
 
 
 class McpHttp(http.server.BaseHTTPRequestHandler):
@@ -1146,6 +1198,7 @@ def bench_tui(runs, samples, tokens, idle_runs):
             **({"idle_wakeups": stats([bench_idle_wakeups(root, (RELEASE_BIN,))[0] for _ in range(idle_runs)],
                                       "wakeups/s", {"window_s": 5})}
                if LINUX or sys.platform == "darwin" else {}),
+            "tool_calls": bench_tool_calls(root, runs),
             "typing_while_streaming": bench_typing(root, samples, tokens),
             "esc_to_stopped": bench_esc(root, max(5, runs // 2)),
         }

@@ -1,5 +1,5 @@
-"""Sub-agents in the terminal: the progress line, finished lines, and Esc stopping them all."""
-import http.server, json, os, pty, select, subprocess, sys, threading, time
+"""Sub-agent progress, ordered completion, and cancellation in the terminal."""
+import http.server, json, os, pty, re, select, subprocess, sys, threading, time
 import loopback  # noqa: F401  (skips a 35 s reverse lookup on macOS)
 BIN, HOME = sys.argv[1], sys.argv[2]
 # A private copy, so the pgrep for leftover sub-agents below sees only this
@@ -8,6 +8,7 @@ import shutil
 os.makedirs(HOME + '/bin', exist_ok=True)
 BIN = shutil.copy2(BIN, HOME + '/bin/axio')
 mode = {'slow': 1.0}
+started_tasks = []
 
 def sse(delta, fin):
     return ''.join(f'data: {json.dumps(c)}\n\n' for c in [{'choices': [{'delta': delta}]}, {'choices': [{'delta': {}, 'finish_reason': fin}]}]) + 'data: [DONE]\n\n'
@@ -21,6 +22,7 @@ class Stub(http.server.BaseHTTPRequestHandler):
         if child:
             n = sum(1 for m in body['messages'] if m['role'] == 'assistant')
             if n == 0:
+                started_tasks.append(next(m['content'] for m in body['messages'] if m['role'] == 'user'))
                 out = sse({'tool_calls': [{'index': 0, 'id': 'g', 'function': {'name': 'Glob', 'arguments': json.dumps({'pattern': '*.txt'})}}]}, 'tool_calls')
             else:
                 time.sleep(mode['slow'])
@@ -60,7 +62,7 @@ def session(keys_after_spin):
         return text.encode() in out
     until('› ')
     os.write(fd, b'go\r')
-    spun = until('2 agents', 6)
+    spun = until('explore · look A: Glob', 6)
     t0 = time.time()
     if keys_after_spin:
         os.write(fd, keys_after_spin)
@@ -75,12 +77,18 @@ def session(keys_after_spin):
     return spun, back, took, kids, out.decode(errors='replace')
 
 spun, done, took, kids, screen = session(None)
-results['progress line shows both agents'] = spun
+plain = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', screen)
+markers = ['explore · look A: Glob', '✓ explore · look A',
+           'explore · look B: Glob', '✓ explore · look B']
+positions = [plain.find(marker) for marker in markers]
+results['each agent shows progress and finishes in call order'] = spun and 0 <= positions[0] < positions[1] < positions[2] < positions[3]
 results['both finish and the main agent answers'] = done and 'all done' in screen
-results['finished lines'] = '✓' in screen and 'explore · look A' in screen and 'explore · look B' in screen
 mode['slow'] = 30
+before = len(started_tasks)
 spun, stopped, took, kids, screen = session(b'\x1b')
-results['Esc stops the turn within 3s'] = stopped and took < 3
+results['Esc stops the active agent and turn within 3s'] = spun and stopped and took < 3
+new_tasks = started_tasks[before:]
+results['Esc leaves the next agent unstarted'] = len(new_tasks) == 1 and 'find A' in new_tasks[0]
 results['no sub-agent processes left'] = kids == []
 for k, v in results.items():
     print(('PASS ' if v else 'FAIL ') + k)

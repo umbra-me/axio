@@ -206,6 +206,13 @@
         "slack": 5.0,
         "what": "start to the prompt with a delayed HTTP MCP server and a stdio one"
       },
+      "tui.tool_calls.*": {
+        "level": "warn",
+        "unit": "ms",
+        "margin": 0.2,
+        "slack": 30.0,
+        "what": "prompt to reply after one or two local HTTP fetches with 250 ms delay each"
+      },
       "tui.typing_while_streaming.stream_token_to_screen": {
         "level": "block",
         "unit": "ms",

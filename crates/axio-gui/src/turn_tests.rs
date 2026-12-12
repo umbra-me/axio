@@ -288,3 +288,18 @@ fn relayed_permission_detail_displays_both_lines_and_the_truncation_marker() {
     assert!(detail.len() > 64 * 1024);
     assert!(detail[..64 * 1024].contains("…truncated (64000 bytes more)"));
 }
+
+#[test]
+fn deprecated_parallel_setting_is_reported_in_the_transcript() {
+    let (tx, rx) = mpsc::channel();
+    let updates = Updates {
+        tx: Some(tx),
+        wake: Arc::default(),
+    };
+    GuiSetupHost(&updates).notice(Notice::DeprecatedSetting("subagents.parallel"));
+    let Update::Row(Item::Notice { text, error }) = rx.try_recv().unwrap() else {
+        panic!("expected a settings notice");
+    };
+    assert!(!error);
+    assert_eq!(text, "subagents.parallel is deprecated and ignored.");
+}

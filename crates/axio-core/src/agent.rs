@@ -143,6 +143,7 @@ impl Speed {
 
 /// How many times Stop hooks may send the model back to work in one turn.
 const MAX_STOP_CONTINUATIONS: usize = 8;
+const MAX_PARALLEL_TOOLS: usize = 8;
 
 pub type Complete = dyn Fn(&Request, &mut dyn FnMut(Delta)) -> Result<Reply, String> + Send + Sync;
 
@@ -238,6 +239,78 @@ enum WorkerEvent {
     Found(Result<String, String>),
     /// The reply, and when its first token arrived.
     Done(Result<Reply, String>, Option<std::time::Instant>),
+}
+
+struct ToolCall {
+    id: String,
+    name: String,
+    input: Value,
+}
+
+enum PreparedTool {
+    Run {
+        refusal: Option<String>,
+        context: Vec<String>,
+    },
+    Done {
+        result: Result<String, String>,
+        stop: Option<String>,
+    },
+}
+
+struct ReadBatch {
+    replies: std::vec::IntoIter<mpsc::Receiver<WorkerEvent>>,
+    cancel: Arc<AtomicBool>,
+    http: Option<ureq::Agent>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ReadBatch {
+    fn stop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Some(http) = self.http.take() {
+            http.shutdown();
+        }
+    }
+
+    fn join(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for ReadBatch {
+    fn drop(&mut self) {
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished())
+        {
+            self.stop();
+        }
+        self.join();
+    }
+}
+
+impl ToolCall {
+    fn start(&self, ui: &mut dyn FrontEnd) {
+        ui.event(Event::ToolStart {
+            id: Some(&self.id),
+            name: &self.name,
+            input: &self.input,
+        });
+    }
+}
+
+fn tool_result(id: String, result: Result<String, String>) -> Block {
+    let is_error = result.is_err();
+    let (Ok(output) | Err(output)) = result;
+    Block::ToolResult {
+        id,
+        output,
+        is_error,
+    }
 }
 
 impl Agent {
@@ -557,7 +630,13 @@ impl Agent {
     }
 
     /// The permission check after hooks: `Some(reason)` refuses the call.
-    fn check_permission(&self, name: &str, input: &Value, ui: &mut dyn FrontEnd) -> Option<String> {
+    fn check_permission(
+        &self,
+        id: &str,
+        name: &str,
+        input: &Value,
+        ui: &mut dyn FrontEnd,
+    ) -> Option<String> {
         use crate::permissions::{Rule, Verdict};
         let p = self.permissions();
         let (question, rule) = match p.decide(name, input, &self.cwd) {
@@ -614,7 +693,7 @@ impl Agent {
                 p.allow.push(r);
             }
         };
-        ui.event(Event::PermissionPreview { name, input });
+        ui.event(Event::PermissionPreview { id, name, input });
         match ui
             .permission(PermissionQuestion {
                 prompt: &question,
@@ -1063,6 +1142,7 @@ impl Agent {
                     *shown = true;
                     searching = true;
                     ui.event(Event::ToolStart {
+                        id: None,
                         name: tools::WEB_SEARCH,
                         input: &json!({ "query": query }),
                     });
@@ -1319,10 +1399,14 @@ impl Agent {
             let (msg, stop, usage) = reply.into_message();
             self.context = usage.context();
             ui.event(Event::Usage(usage));
-            let calls: Vec<(String, String, Value)> = msg
+            let calls: Vec<ToolCall> = msg
                 .tool_calls()
                 .into_iter()
-                .map(|(id, name, input)| (id.into(), name.into(), input.clone()))
+                .map(|(id, name, input)| ToolCall {
+                    id: id.into(),
+                    name: name.into(),
+                    input: input.clone(),
+                })
                 .collect();
             self.push(msg)?;
             rounds += 1;
@@ -1330,8 +1414,8 @@ impl Agent {
             if let (Some(max), false) = (over, calls.is_empty()) {
                 let content = calls
                     .into_iter()
-                    .map(|(id, _, _)| Block::ToolResult {
-                        id,
+                    .map(|call| Block::ToolResult {
+                        id: call.id,
                         output: TURN_LIMIT_REACHED.into(),
                         is_error: true,
                     })
@@ -1367,126 +1451,159 @@ impl Agent {
                 ui.event(Event::Stopped(&stop));
                 return Ok(());
             }
-            let mut results = Vec::new();
+            let mut results = Vec::with_capacity(calls.len());
             let mut stopped = false;
-            let mut hook_stop: Option<String> = None;
+            let mut hook_stop = None;
             let mut images = Vec::new();
-            // Agent calls start together after the loop: (result slot, id,
-            // input, context from PreToolUse, plan).
-            let mut pending: Vec<(usize, String, Value, Vec<String>, crate::subagent::Planned)> =
-                Vec::new();
-            for (id, name, input) in calls {
+            let mut calls = calls.into_iter();
+            let mut prepared = Vec::new().into_iter();
+            loop {
                 stopped = stopped || ui.interrupted();
-                let mut input_path = None;
-                // A reply cut off at max_tokens can end inside a tool call.
-                let result = if stopped {
-                    Err(SKIPPED_AFTER_STOP.into())
-                } else if let Some(reason) = &hook_stop {
-                    Err(format!(
-                        concat!(tool_status_text!(HOOK_ENDED_TURN_PREFIX), "{})"),
-                        reason
-                    ))
-                } else if !self.tools.iter().any(|t| t.name == name)
-                    && !self.held.iter().any(|t| t.name == name)
-                {
-                    Err(format!("no tool named {name} here"))
-                } else if name == LOAD_TOOLS {
-                    self.load_tools(&id, &input)
-                } else if stop == Stop::MaxTokens {
-                    Err("the reply hit the output limit before this call was complete".into())
-                } else if name == "Agent"
-                    && let Some(host) = self.subagents.clone()
-                {
-                    match self.plan_agent(&id, input, &host, ui) {
-                        Ok((input, context, plan)) => {
-                            pending.push((results.len(), id.clone(), input, context, plan));
-                            Ok(String::new())
-                        }
-                        Err((r, end)) => {
-                            hook_stop = end;
-                            r
-                        }
-                    }
-                } else {
-                    // The path as run, after any hook rewrote the input.
-                    let (r, end, ran) = self.run_tool(&id, &name, input, ui);
-                    input_path = ran["file_path"].as_str().map(String::from);
-                    stopped = matches!(&r, Err(e) if e.ends_with(STOPPED));
-                    hook_stop = end;
-                    r
-                };
-                let (output, is_error) = match result {
-                    Ok(o) => (o, false),
-                    Err(e) => (e, true),
-                };
-                if name == "Read" && !is_error && output.starts_with("[image") {
-                    let path = input_path.as_deref().unwrap_or_default();
-                    match crate::context::image_block(&tools::resolve(&self.cwd, path)) {
-                        Ok((block, _)) => images.push(block),
-                        Err(e) => images.push(Block::Text {
-                            text: format!("[{path}: {e}]"),
-                        }),
-                    }
-                }
-                results.push(Block::ToolResult {
-                    id,
-                    output,
-                    is_error,
-                });
-            }
-            if !pending.is_empty() {
-                let host = self.subagents.clone().expect("pending agents have a host");
-                // SubagentStart: context hooks return joins the brief.
-                for (_, id, _, _, plan) in pending.iter_mut() {
-                    let role = plan.role.clone();
-                    let o = self.hook(
-                        Hook::SubagentStart,
-                        Some(&role),
-                        json!({"agent_id": id, "agent_type": role}),
-                        ui,
-                    );
-                    for c in o.context {
-                        plan.spec
-                            .task
-                            .push_str(&format!("\n\n[Context from a SubagentStart hook:]\n{c}"));
-                    }
-                }
-                let plans: Vec<_> = pending.iter().map(|p| &p.4).collect();
-                let skip = |why: String| -> Vec<crate::subagent::Finished> {
-                    plans
-                        .iter()
-                        .map(|_| crate::subagent::Finished {
-                            result: Err(why.clone()),
-                            session: None,
-                            spend: Default::default(),
+                if prepared.as_slice().is_empty() {
+                    let Some(first) = calls.as_slice().first() else {
+                        break;
+                    };
+                    // Only a consecutive run of local reads can be approved
+                    // up front. Anything else checks the state left by the
+                    // preceding call, including when a hook rewrites input.
+                    let count = if !stopped && hook_stop.is_none() && self.parallel_tool(first, ui)
+                    {
+                        calls
+                            .as_slice()
+                            .iter()
+                            .take_while(|c| self.parallel_tool(c, ui))
+                            .count()
+                    } else {
+                        1
+                    };
+                    let mut pre_stop = None;
+                    prepared = calls
+                        .by_ref()
+                        .take(count)
+                        .map(|mut call| {
+                            stopped = stopped || ui.interrupted();
+                            let ready = self.prepare_tool(
+                                &mut call,
+                                &stop,
+                                pre_stop.as_deref().or(hook_stop.as_deref()),
+                                stopped,
+                                ui,
+                            );
+                            if let PreparedTool::Done {
+                                stop: Some(reason), ..
+                            } = &ready
+                            {
+                                pre_stop = Some(reason.clone());
+                            }
+                            (call, ready)
                         })
-                        .collect()
+                        .collect::<Vec<_>>()
+                        .into_iter();
+                    stopped = stopped || ui.interrupted();
+                }
+                let count = if stopped || hook_stop.is_some() {
+                    0
+                } else {
+                    prepared
+                        .as_slice()
+                        .iter()
+                        .take(MAX_PARALLEL_TOOLS)
+                        .take_while(|(call, _)| self.parallel_tool(call, ui))
+                        .count()
                 };
-                let outs = match (&hook_stop, stopped) {
-                    (Some(reason), _) => skip(format!(
-                        concat!(tool_status_text!(HOOK_ENDED_TURN_PREFIX), "{})"),
-                        reason
-                    )),
-                    (None, true) => skip(format!(
-                        concat!(tool_status_text!(NOT_RUN_PREFIX), " {}"),
-                        STOPPED
-                    )),
-                    (None, false) => host.run_all(&plans, self.mcp.clone(), ui),
-                };
-                for ((slot, id, input, context, plan), done) in pending.into_iter().zip(outs) {
-                    let out = self.subagent_stop(&host, &id, &plan, done, ui);
-                    stopped = stopped || matches!(&out, Err(e) if e.ends_with(STOPPED));
-                    let (out, end) = self.post_tool(&id, "Agent", &input, out, context, ui);
-                    hook_stop = hook_stop.or(end);
-                    let (output, is_error) = match out {
-                        Ok(o) => (o, false),
-                        Err(e) => (e, true),
+                let mut reads = self.start_reads(&prepared.as_slice()[..count]);
+                for (call, ready) in prepared.by_ref().take(count.max(1)) {
+                    let mut result = match ready {
+                        PreparedTool::Done { result, stop } => {
+                            hook_stop = hook_stop.or(stop);
+                            result
+                        }
+                        PreparedTool::Run { refusal, context } => {
+                            if stopped || hook_stop.is_some() {
+                                let ran = reads.as_mut().filter(|_| refusal.is_none()).is_some_and(
+                                    |reads| {
+                                        // Wait for cancelled workers to report. An in-flight fetch
+                                        // might already have reached the server without a reply.
+                                        reads.join();
+                                        matches!(
+                                            reads
+                                                .replies
+                                                .next()
+                                                .and_then(|reply| reply.try_recv().ok()),
+                                            Some(WorkerEvent::Found(_))
+                                        )
+                                    },
+                                );
+                                let reason = hook_stop.as_deref().filter(|_| !stopped);
+                                let error = match (ran, reason) {
+                                    (true, Some(reason)) => format!(
+                                        concat!(
+                                            tool_status_text!(DISCARDED_PREFIX),
+                                            " a hook ended the turn ({})"
+                                        ),
+                                        reason
+                                    ),
+                                    (true, None) => format!(
+                                        concat!(tool_status_text!(DISCARDED_PREFIX), " {}"),
+                                        STOPPED
+                                    ),
+                                    (false, Some(reason)) => format!(
+                                        concat!(tool_status_text!(HOOK_ENDED_TURN_PREFIX), "{})"),
+                                        reason
+                                    ),
+                                    (false, None) => format!(
+                                        concat!(tool_status_text!(NOT_RUN_PREFIX), " {}"),
+                                        STOPPED
+                                    ),
+                                };
+                                call.start(ui);
+                                let result = Err(error);
+                                ui.event(Event::ToolEnd(&result));
+                                result
+                            } else if call.name == "Agent"
+                                && let Some(host) = &self.subagents
+                            {
+                                let (result, end, cancelled) =
+                                    self.run_agent(&call, refusal, context, host, ui);
+                                stopped |= cancelled;
+                                hook_stop = end;
+                                result
+                            } else {
+                                let (result, end, cancelled) =
+                                    self.run_tool(&call, refusal, context, reads.as_mut(), ui);
+                                stopped |= cancelled;
+                                hook_stop = end;
+                                if (stopped || hook_stop.is_some())
+                                    && let Some(reads) = &mut reads
+                                {
+                                    reads.stop();
+                                }
+                                result
+                            }
+                        }
                     };
-                    results[slot] = Block::ToolResult {
-                        id,
-                        output,
-                        is_error,
-                    };
+                    if call.name == "Read"
+                        && matches!(&result, Ok(output) if output.starts_with("[image"))
+                    {
+                        let path = call.input["file_path"].as_str().unwrap_or_default();
+                        match crate::context::image_block_polled(
+                            &tools::resolve(&self.cwd, path),
+                            &mut || ui.interrupted(),
+                        ) {
+                            Ok((block, _)) => images.push(block),
+                            Err(e) if e == STOPPED => {
+                                stopped = true;
+                                if let Some(reads) = &mut reads {
+                                    reads.stop();
+                                }
+                                result = Err(e);
+                            }
+                            Err(e) => images.push(Block::Text {
+                                text: format!("[{path}: {e}]"),
+                            }),
+                        }
+                    }
+                    results.push(tool_result(call.id, result));
                 }
             }
             // Images a Read or an MCP tool returned follow the results.
@@ -1765,39 +1882,58 @@ impl Agent {
             again.spec.resume = Some(session);
             again.spec.history = None;
             again.spec.task = format!("[SubagentStop hook] {reason}");
-            done = host
-                .run_all(&[&again], self.mcp.clone(), ui)
-                .pop()
-                .expect("one result per plan");
+            done = host.run(&again, self.mcp.clone(), ui);
         }
     }
 
-    /// PreToolUse for one call: the input to run (a hook may rewrite it), a
-    /// refusal if the call must not run, and context hooks added. `Err` when
-    /// a hook ended the turn.
-    #[allow(clippy::type_complexity)]
-    fn pre_tool(
+    fn prepare_tool(
         &self,
-        id: &str,
-        name: &str,
-        mut input: Value,
+        call: &mut ToolCall,
+        stop: &Stop,
+        hook_stop: Option<&str>,
+        stopped: bool,
         ui: &mut dyn FrontEnd,
-    ) -> Result<(Value, Option<String>, Vec<String>), (Result<String, String>, Option<String>, Value)>
-    {
+    ) -> PreparedTool {
+        let result = if stopped {
+            Err(SKIPPED_AFTER_STOP.into())
+        } else if let Some(reason) = hook_stop {
+            Err(format!(
+                concat!(tool_status_text!(HOOK_ENDED_TURN_PREFIX), "{})"),
+                reason
+            ))
+        } else if !self
+            .tools
+            .iter()
+            .chain(&self.held)
+            .any(|t| t.name == call.name)
+        {
+            Err(format!("no tool named {} here", call.name))
+        } else if call.name == LOAD_TOOLS {
+            self.load_tools(&call.id, &call.input)
+        } else if *stop == Stop::MaxTokens {
+            Err("the reply hit the output limit before this call was complete".into())
+        } else {
+            return self.pre_tool(call, ui);
+        };
+        PreparedTool::Done { result, stop: None }
+    }
+
+    /// PreToolUse can rewrite the call before permission or scheduling.
+    fn pre_tool(&self, call: &mut ToolCall, ui: &mut dyn FrontEnd) -> PreparedTool {
+        let ToolCall { id, name, input } = call;
         let fields = json!({"tool_name": name, "tool_input": input, "tool_use_id": id});
         let pre = self.hook(Hook::PreToolUse, Some(name), fields, ui);
         if let Some(reason) = pre.stop {
-            return Err((
-                Err(format!(
+            return PreparedTool::Done {
+                result: Err(format!(
                     concat!(tool_status_text!(HOOK_ENDED_TURN_PREFIX), "{})"),
                     reason
                 )),
-                Some(reason),
-                input,
-            ));
+                stop: Some(reason),
+            };
         }
         if let Some(changed) = pre.updated_input {
-            input = changed;
+            *input = changed;
         }
         let refusal = match (pre.block, pre.permission) {
             (Some(reason), _) | (_, Some(Permission::Deny(reason))) => Some(format!(
@@ -1805,7 +1941,7 @@ impl Agent {
                 reason
             )),
             (None, Some(Permission::Allow)) => None,
-            (None, None) => self.check_permission(name, &input, ui),
+            (None, None) => self.check_permission(id, name, input, ui),
             (None, Some(Permission::Ask(reason))) => {
                 let why = if reason.is_empty() {
                     String::new()
@@ -1817,11 +1953,15 @@ impl Agent {
                     .or(input["file_path"].as_str())
                     .or(input["description"].as_str())
                     .unwrap_or("");
+                ui.event(Event::PermissionPreview { id, name, input });
                 (!ui.confirm(&format!("Allow {name} {summary}{why}?")))
                     .then(|| format!(concat!(tool_status_text!(USER_DECLINED), "{}"), why))
             }
         };
-        Ok((input, refusal, pre.context))
+        PreparedTool::Run {
+            refusal,
+            context: pre.context,
+        }
     }
 
     /// PostToolUse for one call: the result with anything hooks added, and
@@ -1867,115 +2007,214 @@ impl Agent {
         (result, post.stop)
     }
 
+    /// Adjacent local reads, searches and fetches can overlap. File changes
+    /// and shell calls are barriers, including aliases of the same path.
+    /// Tools with other side effects or front-end I/O stay in call order.
+    fn parallel_tool(&self, call: &ToolCall, ui: &dyn FrontEnd) -> bool {
+        matches!(call.name.as_str(), "Read" | "Grep" | "Glob" | "WebFetch")
+            && self.scope.is_none()
+            && self.tools.iter().any(|tool| tool.name == call.name)
+            && !self.mcp.owns(&call.name)
+            && ui.local_tool(&call.name)
+    }
+
+    fn start_reads(&self, batch: &[(ToolCall, PreparedTool)]) -> Option<ReadBatch> {
+        let allowed = batch.iter().filter_map(|(call, ready)| {
+            matches!(ready, PreparedTool::Run { refusal: None, .. }).then_some(call)
+        });
+        let first = allowed.clone().next()?;
+        if first.name != "WebFetch" && allowed.clone().nth(1).is_none() {
+            return None;
+        }
+        let http = (self.modules.web && allowed.clone().any(|call| call.name == "WebFetch"))
+            .then(|| provider::http(Some(Duration::from_secs(30))));
+        let (jobs, replies): (Vec<_>, Vec<_>) = allowed
+            .map(|call| {
+                let (tx, rx) = mpsc::channel();
+                ((call.name.clone(), call.input.clone(), tx), rx)
+            })
+            .unzip();
+        let cwd = self.cwd.clone();
+        let modules = self.modules;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let worker_http = http.clone();
+        let worker = std::thread::spawn(move || {
+            std::thread::scope(|workers| {
+                for (name, input, tx) in jobs {
+                    let (cwd, cancel, http) = (&cwd, &worker_cancel, &worker_http);
+                    workers.spawn(move || {
+                        let mut stopped = |_: Option<&str>| cancel.load(Ordering::Relaxed);
+                        if !stopped(None) {
+                            let result = match http {
+                                Some(http) if name == "WebFetch" => {
+                                    crate::web::fetch_with(http, &input)
+                                }
+                                _ => tools::run_with(modules, &name, &input, cwd, &mut stopped),
+                            };
+                            let _ = tx.send(WorkerEvent::Found(result));
+                        }
+                    });
+                }
+            });
+        });
+        Some(ReadBatch {
+            replies: replies.into_iter(),
+            cancel,
+            http,
+            worker: Some(worker),
+        })
+    }
+
     fn run_tool(
         &self,
-        id: &str,
-        name: &str,
-        input: Value,
+        call: &ToolCall,
+        refusal: Option<String>,
+        context: Vec<String>,
+        mut reads: Option<&mut ReadBatch>,
         ui: &mut dyn FrontEnd,
-    ) -> (Result<String, String>, Option<String>, Value) {
-        let (input, refusal, context) = match self.pre_tool(id, name, input, ui) {
-            Ok(x) => x,
-            Err(done) => return done,
-        };
+    ) -> (Result<String, String>, Option<String>, bool) {
+        let ToolCall { id, name, input } = call;
+        call.start(ui);
         let refusal = refusal.or_else(|| {
             self.scope
                 .as_ref()
-                .and_then(|s| s.refuse(name, &input, &self.cwd))
+                .and_then(|s| s.refuse(name, input, &self.cwd))
         });
-        let result = match refusal {
-            Some(r) => {
-                // Show refused calls too, so the user sees what was asked.
-                ui.event(Event::ToolStart {
-                    name,
-                    input: &input,
-                });
-                let r = Err(r);
-                ui.event(Event::ToolEnd(&r));
-                r
-            }
-            None => {
-                ui.event(Event::ToolStart {
-                    name,
-                    input: &input,
-                });
-                // What the file held, to record the call's change after it.
-                let touched = (matches!(name, "Write" | "Edit") && !self.mcp.owns(name))
-                    .then(|| input["file_path"].as_str())
-                    .flatten()
-                    .map(|p| tools::resolve(&self.cwd, p))
-                    .map(|p| (std::fs::read(&p).ok(), p));
-                let mut remote = false;
-                let r = if let Some((r, images)) = ui.remote_tool(name, &input) {
-                    self.keep_images(images);
-                    remote = true;
-                    r
-                } else if self.mcp.owns(name) {
-                    let (r, images) = self.mcp.call(name, &input, &mut || ui.interrupted());
-                    self.keep_images(images);
-                    r
-                } else {
-                    // The newest line the command printed, as last shown.
-                    let mut shown: Option<String> = None;
-                    let result =
-                        tools::run_with(self.modules, name, &input, &self.cwd, &mut |line| {
-                            if let Some(line) = line
-                                && shown.as_deref() != Some(line)
-                            {
-                                ui.event(Event::CommandLine(Some(line)));
-                                shown = Some(line.to_string());
-                            }
-                            ui.interrupted()
-                        });
-                    if shown.is_some() {
-                        ui.event(Event::CommandLine(None));
-                    }
-                    result
-                };
-                if let Some((old, path)) = touched
-                    && (!remote || r.is_ok())
-                {
-                    self.log().record(id, path, old, remote);
+        let mut result = if let Some(reason) = refusal {
+            Err(reason)
+        } else if let Some(reads) = &mut reads {
+            let read = reads.replies.next().expect("one receiver per call");
+            loop {
+                if ui.interrupted() {
+                    reads.stop();
+                    break Err(STOPPED.into());
                 }
-                let prompt = input["prompt"].as_str().filter(|p| !p.trim().is_empty());
-                let r = match (name, r, prompt) {
-                    ("WebFetch", Ok(page), Some(prompt)) => match self.digest(&page, prompt, ui) {
-                        Err(e) if e == ABORTED => Err(format!(
-                            concat!(tool_status_text!(NOT_FINISHED_PREFIX), " {}"),
-                            STOPPED
-                        )),
-                        Err(e) => Ok(format!(
-                            "{page}\n\n[answering the prompt failed ({e}); this is the whole page]"
-                        )),
-                        ok => ok,
-                    },
-                    (_, r, _) => r,
-                };
-                ui.event(Event::ToolEnd(&r));
-                r
+                match read.recv_timeout(Duration::from_millis(20)) {
+                    Ok(WorkerEvent::Found(result)) => break result,
+                    Err(RecvTimeoutError::Timeout) => {}
+                    _ => {
+                        break Err("the tool thread ended without a result".into());
+                    }
+                }
             }
+        } else {
+            self.run_local_or_remote(id, name, input, ui)
         };
-        let (result, stop) = self.post_tool(id, name, &input, result, context, ui);
-        (result, stop, input)
+        if name == "WebFetch"
+            && let Ok(page) = &result
+            && let Some(prompt) = input["prompt"].as_str().filter(|p| !p.trim().is_empty())
+        {
+            result = match self.digest(page, prompt, ui) {
+                Err(e) if e == ABORTED => {
+                    if let Some(reads) = reads {
+                        reads.stop();
+                    }
+                    Err(format!(
+                        concat!(tool_status_text!(NOT_FINISHED_PREFIX), " {}"),
+                        STOPPED
+                    ))
+                }
+                Err(e) => Ok(format!(
+                    "{page}\n\n[answering the prompt failed ({e}); this is the whole page]"
+                )),
+                ok => ok,
+            };
+        }
+        let stopped = matches!(&result, Err(e) if e.ends_with(STOPPED));
+        ui.event(Event::ToolEnd(&result));
+        let (result, end) = self.post_tool(id, name, input, result, context, ui);
+        (result, end, stopped)
     }
 
-    /// PreToolUse and planning for an Agent call. `Err` holds the finished
-    /// result (refused, invalid, or the turn ended) and any hook stop.
+    fn run_local_or_remote(
+        &self,
+        id: &str,
+        name: &str,
+        input: &Value,
+        ui: &mut dyn FrontEnd,
+    ) -> Result<String, String> {
+        let touched = (matches!(name, "Write" | "Edit") && !self.mcp.owns(name))
+            .then(|| input["file_path"].as_str())
+            .flatten()
+            .map(|p| tools::resolve(&self.cwd, p))
+            .map(|p| (std::fs::read(&p).ok(), p));
+        if let Some((result, images)) = ui.remote_tool(name, input) {
+            self.keep_images(images);
+            if result.is_ok()
+                && let Some((old, path)) = touched
+            {
+                self.log().record(id, path, old, true);
+            }
+            return result;
+        }
+        if self.mcp.owns(name) {
+            let (result, images) = self.mcp.call(name, input, &mut || ui.interrupted());
+            self.keep_images(images);
+            return result;
+        }
+        let mut shown: Option<String> = None;
+        let result = tools::run_with(self.modules, name, input, &self.cwd, &mut |line| {
+            if let Some(line) = line
+                && shown.as_deref() != Some(line)
+            {
+                ui.event(Event::CommandLine(Some(line)));
+                shown = Some(line.to_string());
+            }
+            ui.interrupted()
+        });
+        if shown.is_some() {
+            ui.event(Event::CommandLine(None));
+        }
+        if let Some((old, path)) = touched {
+            self.log().record(id, path, old, false);
+        }
+        result
+    }
+
+    fn run_agent(
+        &self,
+        call: &ToolCall,
+        refusal: Option<String>,
+        context: Vec<String>,
+        host: &crate::subagent::Host,
+        ui: &mut dyn FrontEnd,
+    ) -> (Result<String, String>, Option<String>, bool) {
+        let (context, mut plan) = match self.plan_agent(call, refusal, context, host, ui) {
+            Ok(plan) => plan,
+            Err((result, stop)) => return (result, stop, false),
+        };
+        let role = plan.role.clone();
+        let start = self.hook(
+            Hook::SubagentStart,
+            Some(&role),
+            json!({"agent_id": call.id, "agent_type": role}),
+            ui,
+        );
+        for context in start.context {
+            plan.spec.task.push_str(&format!(
+                "\n\n[Context from a SubagentStart hook:]\n{context}"
+            ));
+        }
+        let done = host.run(&plan, self.mcp.clone(), ui);
+        let result = self.subagent_stop(host, &call.id, &plan, done, ui);
+        let stopped = matches!(&result, Err(e) if e.ends_with(STOPPED));
+        let (result, end) = self.post_tool(&call.id, &call.name, &call.input, result, context, ui);
+        (result, end, stopped)
+    }
+
+    /// Plans an approved Agent call before starting its child.
     #[allow(clippy::type_complexity)]
     fn plan_agent(
         &self,
-        id: &str,
-        input: Value,
+        call: &ToolCall,
+        refusal: Option<String>,
+        context: Vec<String>,
         host: &crate::subagent::Host,
         ui: &mut dyn FrontEnd,
-    ) -> Result<
-        (Value, Vec<String>, crate::subagent::Planned),
-        (Result<String, String>, Option<String>),
-    > {
-        let (input, refusal, context) = match self.pre_tool(id, "Agent", input, ui) {
-            Ok(x) => x,
-            Err((r, end, _)) => return Err((r, end)),
-        };
+    ) -> Result<(Vec<String>, crate::subagent::Planned), (Result<String, String>, Option<String>)>
+    {
+        let ToolCall { id, input, .. } = call;
         let names: Vec<String> = self
             .tools
             .iter()
@@ -1993,12 +2232,9 @@ impl Agent {
         };
         let planned = match refusal {
             Some(r) => Err(r),
-            None => host.prepare(&input, &parent),
+            None => host.prepare(input, &parent),
         };
-        ui.event(Event::ToolStart {
-            name: "Agent",
-            input: &input,
-        });
+        call.start(ui);
         match planned {
             Ok(mut plan) => {
                 plan.call = id.to_string();
@@ -2021,12 +2257,12 @@ impl Agent {
                     let before = &self.messages[..self.messages.len().saturating_sub(1)];
                     plan.spec.history = Some(compact::transcript(before));
                 }
-                Ok((input, context, plan))
+                Ok((context, plan))
             }
             Err(e) => {
                 let r = Err(e);
                 ui.event(Event::ToolEnd(&r));
-                Err(self.post_tool(id, "Agent", &input, r, context, ui))
+                Err(self.post_tool(id, "Agent", input, r, context, ui))
             }
         }
     }
@@ -2058,7 +2294,8 @@ mod tests {
         );
         let refuse = |a: &Agent, mode, name: &str, input: Value| {
             a.set_mode(mode);
-            a.check_permission(name, &input, &mut Nobody).unwrap()
+            a.check_permission("test", name, &input, &mut Nobody)
+                .unwrap()
         };
         a.set_permissions(Permissions::default());
         let bash = json!({"command": "git diff --stat"});
@@ -2086,6 +2323,10 @@ mod tests {
         choices: Vec<Option<usize>>,
     }
     impl FrontEnd for Log {
+        fn local_tool(&self, _: &str) -> bool {
+            true
+        }
+
         fn can_ask_permission(&self) -> bool {
             true
         }
@@ -2199,7 +2440,7 @@ mod tests {
                     Event::ThinkingText(text) => format!("thought {text:?}"),
                     Event::ToolCallDelta(name) => format!("call {name}"),
                     Event::ToolInputDelta(part) => format!("input {part:?}"),
-                    Event::ToolStart { name, input } => {
+                    Event::ToolStart { name, input, .. } => {
                         self.1 = true;
                         format!("start {name} {input}")
                     }
@@ -2273,7 +2514,7 @@ mod tests {
                         "line"
                     }
                     Event::CommandLine(None) => "clear",
-                    Event::ToolEnd(Err(error)) if error.ends_with(tools::STOPPED) => "end",
+                    Event::ToolEnd(Err(error)) if error.ends_with(STOPPED) => "end",
                     Event::TurnError(ABORTED) => "error",
                     _ => return,
                 };
@@ -2922,6 +3163,525 @@ mod tests {
         assert_eq!(agent.context, 20);
     }
 
+    fn read_batch(count: usize) -> Agent {
+        agent(move |req, _| {
+            if req.messages.len() != 1 {
+                return reply(Vec::new(), Stop::EndTurn, 1);
+            }
+            reply(
+                (1..=count)
+                    .map(|line| Block::ToolCall {
+                        id: format!("read-{line}"),
+                        name: "Read".into(),
+                        input: json!({"file_path":"notes.txt", "offset":line, "limit":1}),
+                    })
+                    .collect(),
+                Stop::ToolUse,
+                1,
+            )
+        })
+    }
+
+    #[test]
+    fn a_stopping_post_tool_hook_only_runs_once_in_a_read_batch() {
+        let dir = std::env::temp_dir().join(format!("axio-stop-batch-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("notes.txt"), "one\ntwo\nthree\n").unwrap();
+        let mut agent = read_batch(3);
+        agent.cwd = dir.clone();
+        with_hooks(
+            &mut agent,
+            hook(
+                "PostToolUse",
+                "Read",
+                r#"echo '{"continue":false,"stopReason":"done reading","systemMessage":"read hook ran"}'"#,
+            ),
+        );
+        let mut ui = Log::default();
+        let result = agent.prompt("read three lines", &mut ui);
+        std::fs::remove_dir_all(&dir).unwrap();
+        result.unwrap();
+        assert_eq!(
+            ui.events.iter().filter(|e| *e == "read hook ran").count(),
+            1,
+            "{:?}",
+            ui.events
+        );
+        let Message::User { content } = &agent.messages[2] else {
+            panic!("expected tool results");
+        };
+        assert_eq!(content.len(), 3);
+        for (i, result) in content.iter().enumerate() {
+            assert!(
+                matches!(result, Block::ToolResult { id, .. } if id == &format!("read-{}", i + 1))
+            );
+        }
+    }
+
+    #[test]
+    fn twenty_reads_keep_hook_order_and_results_across_windows() {
+        let dir = std::env::temp_dir().join(format!("axio-read-windows-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let text: String = (1..=20).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(dir.join("notes.txt"), text).unwrap();
+        let trace = dir.join("post-tool.jsonl");
+        let mut agent = read_batch(20);
+        agent.cwd = dir.clone();
+        with_hooks(
+            &mut agent,
+            hook(
+                "PostToolUse",
+                "Read",
+                &format!("cat >> '{0}'; printf '\n' >> '{0}'", sh(&trace)),
+            ),
+        );
+        let result = agent.prompt("read the lines", &mut Log::default());
+        let log = std::fs::read_to_string(trace).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        result.unwrap();
+        let Message::User { content } = &agent.messages[2] else {
+            panic!("expected tool results");
+        };
+        assert_eq!(content.len(), 20);
+        assert_eq!(log.lines().count(), 20);
+        for (i, (result, entry)) in content.iter().zip(log.lines()).enumerate() {
+            let entry: Value = serde_json::from_str(entry).unwrap();
+            let n = i + 1;
+            let expected = format!("read-{n}");
+            assert_eq!(entry["tool_use_id"], expected);
+            assert!(
+                matches!(result, Block::ToolResult { id, output, is_error: false }
+                if id == &expected && output.starts_with(&format!("line {n}\n"))
+                && entry["tool_response"]["output"] == *output)
+            );
+        }
+    }
+
+    #[test]
+    fn fetch_permissions_precede_the_batch_and_a_denial_leaves_other_calls_running() {
+        use std::io::{BufRead, BufReader, Write as _};
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let check = listener.try_clone().unwrap();
+        let (answered, approvals) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            approvals.recv_timeout(Duration::from_secs(5)).unwrap();
+            let request = || {
+                let (stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let path = line.split_whitespace().nth(1).unwrap().to_string();
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                (stream, path)
+            };
+            let send = |mut stream: TcpStream, text: &str| {
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len()).unwrap();
+            };
+            std::thread::scope(|scope| {
+                let (first, first_path) = request();
+                let (received, other) = mpsc::channel();
+                scope.spawn(move || {
+                    let text = if other.recv_timeout(Duration::from_secs(3)).is_ok() {
+                        "both requests arrived"
+                    } else {
+                        "first request could not overlap the third"
+                    };
+                    send(first, text);
+                });
+                let (second, second_path) = request();
+                let _ = received.send(());
+                send(second, "both requests arrived");
+                let mut paths = [first_path, second_path];
+                paths.sort();
+                assert_eq!(paths, ["/first", "/third"]);
+            });
+        });
+        struct Approvals {
+            listener: TcpListener,
+            paths: Vec<String>,
+            done: Option<mpsc::Sender<()>>,
+        }
+        impl FrontEnd for Approvals {
+            fn event(&mut self, _: Event<'_>) {}
+            fn local_tool(&self, _: &str) -> bool {
+                true
+            }
+            fn can_ask_permission(&self) -> bool {
+                true
+            }
+            fn permission(&mut self, question: PermissionQuestion<'_>) -> Option<usize> {
+                match self.listener.accept() {
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    _ => panic!("a fetch began before all permission questions were answered"),
+                }
+                let url = question.tool.unwrap().1["url"].as_str().unwrap();
+                self.paths.push(url.rsplit('/').next().unwrap().into());
+                if self.paths.len() == 3 {
+                    self.listener.set_nonblocking(false).unwrap();
+                    self.done.take().unwrap().send(()).unwrap();
+                }
+                Some(if self.paths.len() == 2 {
+                    question.options.len() - 1
+                } else {
+                    0
+                })
+            }
+        }
+        let mut agent = agent(move |req, _| {
+            if req.messages.len() != 1 {
+                return reply(Vec::new(), Stop::EndTurn, 1);
+            }
+            reply(
+                ["first", "second", "third"]
+                    .into_iter()
+                    .map(|id| Block::ToolCall {
+                        id: id.into(),
+                        name: "WebFetch".into(),
+                        input: json!({"url":format!("{url}/{id}")}),
+                    })
+                    .collect(),
+                Stop::ToolUse,
+                1,
+            )
+        });
+        agent.set_tools(
+            Modules {
+                web: true,
+                ..Modules::default()
+            },
+            Mcp::default(),
+        );
+        agent.set_mode(crate::permissions::Mode::Default);
+        let mut ui = Approvals {
+            listener: check,
+            paths: Vec::new(),
+            done: Some(answered),
+        };
+        agent.prompt("fetch three pages", &mut ui).unwrap();
+        assert_eq!(ui.paths, ["first", "second", "third"]);
+        let Message::User { content } = &agent.messages[2] else {
+            panic!("expected tool results");
+        };
+        assert!(
+            matches!(&content[..], [
+            Block::ToolResult { id: first, output: first_page, is_error: false },
+            Block::ToolResult { id: denied, output: refusal, is_error: true },
+            Block::ToolResult { id: third, output: third_page, is_error: false },
+        ] if first == "first" && denied == "second" && third == "third"
+            && first_page.ends_with("both requests arrived")
+            && refusal == "the user declined this call"
+            && third_page.ends_with("both requests arrived")),
+            "{content:?}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn parallel_fetches_return_results_in_call_order() {
+        use std::io::{BufRead, BufReader, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (fast_done, wait_for_fast) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            std::thread::scope(|scope| {
+                let mut wait_for_fast = Some(wait_for_fast);
+                let mut fast_client = None;
+                let send = |mut client: std::net::TcpStream, body: &str| {
+                    write!(
+                        client,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                };
+                for _ in 0..2 {
+                    let (client, _) = listener.accept().unwrap();
+                    let mut line = String::new();
+                    BufReader::new(&client).read_line(&mut line).unwrap();
+                    if line.starts_with("GET /slow ") {
+                        let wait = wait_for_fast.take().unwrap();
+                        scope.spawn(move || {
+                            let body = match wait.recv_timeout(Duration::from_secs(3)) {
+                                Ok(()) => "slow finished second",
+                                Err(_) => "the other call did not run",
+                            };
+                            send(client, body);
+                        });
+                    } else {
+                        assert!(line.starts_with("GET /fast "), "{line}");
+                        fast_client = Some(client);
+                    }
+                }
+                send(fast_client.unwrap(), "fast finished first");
+                let _ = fast_done.send(());
+            });
+        });
+        let mut agent = agent(move |req, _| {
+            if req.messages.len() == 1 {
+                let calls = ["slow", "fast"]
+                    .into_iter()
+                    .map(|id| Block::ToolCall {
+                        id: id.into(),
+                        name: "WebFetch".into(),
+                        input: json!({"url": format!("{url}/{id}")}),
+                    })
+                    .collect();
+                return reply(calls, Stop::ToolUse, 1);
+            }
+            reply(Vec::new(), Stop::EndTurn, 1)
+        });
+        agent.set_tools(
+            Modules {
+                web: true,
+                ..Modules::default()
+            },
+            Mcp::default(),
+        );
+        agent
+            .prompt("fetch both pages", &mut Log::default())
+            .unwrap();
+        server.join().unwrap();
+        let Message::User { content } = &agent.messages[2] else {
+            panic!("expected tool results");
+        };
+        assert!(
+            matches!(&content[..], [
+                Block::ToolResult { id: first, output: slow, is_error: false },
+                Block::ToolResult { id: second, output: fast, is_error: false }
+            ] if first == "slow" && second == "fast"
+                && slow.ends_with("slow finished second") && fast.ends_with("fast finished first")),
+            "{content:?}"
+        );
+    }
+
+    #[test]
+    fn stopping_parallel_fetches_closes_both_connections_and_answers_both_calls() {
+        use std::io::{BufRead, BufReader, Read as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (started, waiting) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (client, _) = listener.accept().unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut client = BufReader::new(client);
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(client.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                requests.push(client);
+            }
+            started.send(()).unwrap();
+            for mut request in requests {
+                assert_eq!(request.read(&mut [0]).unwrap(), 0, "fetch still connected");
+            }
+        });
+        struct StopOnRequests(mpsc::Receiver<()>);
+        impl FrontEnd for StopOnRequests {
+            fn local_tool(&self, _: &str) -> bool {
+                true
+            }
+
+            fn interrupted(&mut self) -> bool {
+                self.0.try_recv().is_ok()
+            }
+
+            fn event(&mut self, _: Event<'_>) {}
+        }
+        let mut agent = agent(move |req, _| {
+            assert_eq!(
+                req.messages.len(),
+                1,
+                "an interrupted turn called the model"
+            );
+            let calls = ["first", "second"]
+                .into_iter()
+                .map(|id| Block::ToolCall {
+                    id: id.into(),
+                    name: "WebFetch".into(),
+                    input: json!({"url": format!("{url}/{id}")}),
+                })
+                .collect();
+            reply(calls, Stop::ToolUse, 1)
+        });
+        agent.set_tools(
+            Modules {
+                web: true,
+                ..Modules::default()
+            },
+            Mcp::default(),
+        );
+        assert_eq!(
+            agent
+                .prompt("fetch both", &mut StopOnRequests(waiting))
+                .unwrap_err(),
+            ABORTED
+        );
+        server.join().unwrap();
+        let Message::User { content } = agent.messages.last().unwrap() else {
+            panic!("expected tool results");
+        };
+        assert_eq!(content.len(), 3);
+        for (block, expected) in content.iter().zip(["first", "second"]) {
+            assert!(
+                matches!(block, Block::ToolResult { id, output, is_error: true }
+                    if id == expected && output.ends_with(STOPPED)),
+                "{block:?}"
+            );
+        }
+        assert!(
+            matches!(&content[1], Block::ToolResult { output, .. }
+            if output == &format!("ran; result discarded: {}", STOPPED)),
+            "{:?}",
+            content[1]
+        );
+    }
+
+    #[test]
+    fn pre_tool_hooks_observe_the_completed_write() {
+        let dir = std::env::temp_dir().join(format!("axio-tool-hook-order-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("note.txt"), "before").unwrap();
+        let mut agent = agent(|req, _| {
+            if req.messages.len() != 1 {
+                return reply(Vec::new(), Stop::EndTurn, 1);
+            }
+            let mut calls = vec![Block::ToolCall {
+                id: "write".into(),
+                name: "Write".into(),
+                input: json!({"file_path": "note.txt", "content": "after"}),
+            }];
+            calls.extend(bash("shell", "cat note.txt"));
+            calls.push(Block::ToolCall {
+                id: "read".into(),
+                name: "Read".into(),
+                input: json!({"file_path": "note.txt"}),
+            });
+            reply(calls, Stop::ToolUse, 1)
+        });
+        agent.cwd = dir.clone();
+        let command = format!(
+            r#"if grep -qx after '{}'; then printf '%s\n' '{{"systemMessage":"hook saw after"}}'; else printf '%s\n' '{{"systemMessage":"hook saw before"}}'; fi"#,
+            sh(&dir.join("note.txt"))
+        );
+        with_hooks(&mut agent, hook("PreToolUse", "Bash|Read", &command));
+        let mut log = Log::default();
+        let turn = agent.prompt("update and read the note", &mut log);
+        std::fs::remove_dir_all(dir).unwrap();
+        turn.unwrap();
+        assert_eq!(
+            log.events
+                .iter()
+                .filter(|event| event.starts_with("hook saw"))
+                .collect::<Vec<_>>(),
+            ["hook saw after", "hook saw after"]
+        );
+        let Message::User { content } = &agent.messages[2] else {
+            panic!("expected tool results");
+        };
+        assert!(
+            matches!(&content[2], Block::ToolResult { id, output, is_error: false }
+            if id == "read" && output == "after\n")
+        );
+    }
+
+    #[test]
+    fn effectful_calls_are_approved_and_run_in_order() {
+        let dir = std::env::temp_dir().join(format!("axio-tool-order-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut agent = agent(|req, _| {
+            if req.messages.len() != 1 {
+                return reply(Vec::new(), Stop::EndTurn, 1);
+            }
+            let calls = [
+                (
+                    "write",
+                    "Write",
+                    json!({"file_path": "note.txt", "content": "one"}),
+                ),
+                ("bash", "Bash", json!({"command": "cat note.txt"})),
+                (
+                    "edit",
+                    "Edit",
+                    json!({"file_path": "./note.txt", "old_string": "one", "new_string": "two"}),
+                ),
+                ("read", "Read", json!({"file_path": "note.txt"})),
+            ]
+            .into_iter()
+            .map(|(id, name, input)| Block::ToolCall {
+                id: id.into(),
+                name: name.into(),
+                input,
+            })
+            .collect();
+            reply(calls, Stop::ToolUse, 1)
+        });
+        agent.cwd = dir.clone();
+        agent.set_mode(crate::permissions::Mode::Default);
+        let mut log = Log {
+            choices: vec![Some(0); 3],
+            ..Log::default()
+        };
+        let turn = agent.prompt("update the file", &mut log);
+        let written = std::fs::read_to_string(dir.join("note.txt"));
+        std::fs::remove_dir_all(dir).unwrap();
+        turn.unwrap();
+        assert_eq!(written.unwrap(), "two");
+        for (index, question) in [
+            (0, "permission Write note.txt?"),
+            (3, "permission Run `cat note.txt`?"),
+            (6, "permission Edit ./note.txt?"),
+        ] {
+            assert!(log.events[index].starts_with(question), "{:?}", log.events);
+        }
+        for index in [0, 3, 6].into_iter().rev() {
+            log.events.remove(index);
+        }
+        assert_eq!(
+            log.events,
+            [
+                "tool Write",
+                "ok true",
+                "tool Bash",
+                "ok true",
+                "tool Edit",
+                "ok true",
+                "tool Read",
+                "ok true",
+                "stop EndTurn",
+            ]
+        );
+        let Message::User { content } = &agent.messages[2] else {
+            panic!("expected tool results");
+        };
+        assert!(
+            matches!(&content[1], Block::ToolResult { id, output, is_error: false }
+            if id == "bash" && output == "one")
+        );
+        assert!(
+            matches!(&content[3], Block::ToolResult { id, output, is_error: false }
+            if id == "read" && output == "two\n")
+        );
+    }
+
     #[test]
     fn stopping_during_a_reply_keeps_a_valid_history() {
         let mut agent = agent(|req, _| {
@@ -2976,10 +3736,10 @@ mod tests {
             }
         );
         assert!(
-            matches!(&content[0], Block::ToolResult { output, is_error: true, .. } if output.ends_with(tools::STOPPED))
+            matches!(&content[0], Block::ToolResult { output, is_error: true, .. } if output.ends_with(STOPPED))
         );
         assert!(
-            matches!(&content[1], Block::ToolResult { output, .. } if output.starts_with("not run"))
+            matches!(&content[1], Block::ToolResult { output, .. } if output == crate::tool_status::SKIPPED_AFTER_STOP)
         );
     }
 
@@ -3171,15 +3931,15 @@ mod tests {
     }
 
     #[test]
-    fn queued_agent_calls_do_not_start_once_the_turn_ends() {
+    fn an_agent_call_does_not_start_after_a_hook_stops_the_turn() {
         let mut agent = agent(|req, _| {
             if req.messages.len() == 1 {
-                let mut calls = vec![Block::ToolCall {
+                let mut calls = bash("b", "true");
+                calls.push(Block::ToolCall {
                     id: "a".into(),
                     name: "Agent".into(),
                     input: json!({"description": "d", "prompt": "p", "subagent_type": "explore"}),
-                }];
-                calls.extend(bash("b", "true"));
+                });
                 return reply(calls, Stop::ToolUse, 1);
             }
             reply(vec![Block::Text { text: "ok".into() }], Stop::EndTurn, 1)
@@ -3201,7 +3961,7 @@ mod tests {
             panic!("results")
         };
         assert!(
-            matches!(&content[0], Block::ToolResult { id, output, is_error: true } if id == "a" && output.contains("not run")),
+            matches!(&content[1], Block::ToolResult { id, output, is_error: true } if id == "a" && output.contains("not run")),
             "{content:?}"
         );
     }
