@@ -2,6 +2,7 @@
 //! and deny rules in Claude Code's syntax (`Bash(git log:*)`, `Edit(src/**)`,
 //! `WebFetch(domain:docs.rs)`, `mcp__github`).
 
+use crate::tool_status::{PLAN_MODE_DENIAL, tool_status_text};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -527,7 +528,7 @@ fn program(words: &[Word]) -> Option<Part> {
 /// Why a command cannot be checked against Bash deny rules, if it cannot:
 /// it must be plain shell (see `plain`), and every program in it known.
 fn unclear(command: &str) -> Option<&'static str> {
-    match plain(command) {
+    match plain(command, &mut |_| {}) {
         Err(why) => Some(why),
         Ok(commands) => commands
             .iter()
@@ -544,7 +545,7 @@ fn unclear(command: &str) -> Option<&'static str> {
 /// words (`>`, `>>`, `<`, `2>`, `&>`, `2>&1`); and `#` comments. Everything
 /// else (here-documents, backslashes, `!`, brackets, `$(…)`, `$((…))`,
 /// other expansions) is outside it.
-fn plain(command: &str) -> Result<Vec<Vec<Word>>, &'static str> {
+fn plain(command: &str, inspect: &mut dyn FnMut(&Word)) -> Result<Vec<Vec<Word>>, &'static str> {
     const OUTSIDE: &str = "uses shell syntax axio does not check";
     let mut commands: Vec<Vec<Word>> = vec![Vec::new()];
     let mut word = Word {
@@ -555,7 +556,7 @@ fn plain(command: &str) -> Result<Vec<Vec<Word>>, &'static str> {
     let mut in_word = false;
     let mut operand = false;
     let mut it = command.chars().peekable();
-    let end_word =
+    let mut end_word =
         |commands: &mut Vec<Vec<Word>>, word: &mut Word, in_word: &mut bool, operand: &mut bool| {
             if *in_word {
                 let w = std::mem::replace(
@@ -566,6 +567,7 @@ fn plain(command: &str) -> Result<Vec<Vec<Word>>, &'static str> {
                         split: false,
                     },
                 );
+                inspect(&w);
                 if !std::mem::take(operand) {
                     commands.last_mut().expect("never empty").push(w);
                 }
@@ -746,9 +748,12 @@ fn host(url: &str) -> Option<String> {
 
 /// `path` made absolute against `cwd`, with `.` and `..` worked out.
 fn normalize(path: &str, cwd: &Path) -> PathBuf {
-    let joined = cwd.join(path);
+    normalize_path(&cwd.join(path))
+}
+
+pub(crate) fn normalize_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
-    for c in joined.components() {
+    for c in path.components() {
         match c {
             std::path::Component::ParentDir => {
                 out.pop();
@@ -848,8 +853,21 @@ pub struct Permissions {
 
 impl Permissions {
     pub fn decide(&self, tool: &str, input: &Value, cwd: &Path) -> Verdict {
+        let protected = match tool {
+            "Write" | "Edit" => input["file_path"]
+                .as_str()
+                .is_some_and(|p| crate::sandbox::dispatch_protected(&cwd.join(p))),
+            "Bash" => check_dispatch_bash(input["command"].as_str().unwrap_or(""), cwd).is_err(),
+            _ => false,
+        };
+        if protected {
+            return Verdict::Deny(DISPATCH_DENIED.into());
+        }
         if let Some(r) = self.deny.iter().find(|r| denies(r, tool, input, cwd)) {
-            return Verdict::Deny(format!("denied by the rule {r}"));
+            return Verdict::Deny(format!(
+                concat!(tool_status_text!(DENY_RULE_PREFIX), "{}"),
+                r
+            ));
         }
         if matches!(
             tool,
@@ -859,10 +877,7 @@ impl Permissions {
         }
         let changes = matches!(tool, "Write" | "Edit" | "Bash");
         if self.mode == Mode::Plan && changes {
-            return Verdict::Deny(
-                "plan mode: files and commands are read-only; propose a plan instead, and the user will switch modes to carry it out"
-                    .into(),
-            );
+            return Verdict::Deny(PLAN_MODE_DENIAL.into());
         }
         // Deny rules hold in every mode, so a command they cannot be checked
         // against asks first, even when bypassing permissions.
@@ -1001,6 +1016,58 @@ impl Permissions {
     }
 }
 
+pub(crate) const DISPATCH_DENIED: &str = "Axio dispatch state is protected from tool writes";
+
+pub(crate) fn check_dispatch_bash(command: &str, cwd: &Path) -> Result<(), &'static str> {
+    let user = ["USER", "LOGNAME", "USERNAME"]
+        .into_iter()
+        .find_map(|key| std::env::var(key).ok().filter(|value| !value.is_empty()));
+    check_dispatch_bash_paths(
+        command,
+        cwd,
+        &crate::context::home().join("dispatch"),
+        crate::context::user_home().as_deref(),
+        user.as_deref(),
+    )
+}
+
+fn check_dispatch_bash_paths(
+    command: &str,
+    cwd: &Path,
+    dispatch: &Path,
+    home: Option<&Path>,
+    user: Option<&str>,
+) -> Result<(), &'static str> {
+    let mut denied = false;
+    // Use the same literal words and redirections as the Bash deny checker.
+    // A general shell command needs the full profile's sandbox.
+    let _ = plain(command, &mut |word| {
+        if denied || word.text.is_empty() {
+            return;
+        }
+        let tilde = word
+            .text
+            .strip_prefix('~')
+            .and_then(|text| text.split_once('/'));
+        if tilde.is_some_and(|(name, _)| !name.is_empty() && Some(name) == user) {
+            // Bash may get a named home from the account database rather than HOME.
+            denied = true;
+            return;
+        }
+        // The scanner represents both $HOME and its braced form as $HOME.
+        let home_tail = tilde
+            .map(|(_, tail)| tail)
+            .or_else(|| word.text.strip_prefix("$HOME/"));
+        let candidate = if let Some(tail) = home_tail {
+            home.map(|dir| dir.join(tail.trim_start_matches('/')))
+        } else {
+            (!word.dynamic).then(|| cwd.join(&word.text))
+        };
+        denied = candidate.is_some_and(|path| crate::sandbox::is_dispatch_path(&path, dispatch));
+    });
+    if denied { Err(DISPATCH_DENIED) } else { Ok(()) }
+}
+
 /// A deny rule refuses a command if it covers any part of it.
 fn denies(rule: &Rule, tool: &str, input: &Value, cwd: &Path) -> bool {
     if tool == "Bash"
@@ -1020,11 +1087,16 @@ fn denies(rule: &Rule, tool: &str, input: &Value, cwd: &Path) -> bool {
 /// `permissions.json` rather than the repository, so a cloned project cannot
 /// grant itself permissions.
 pub fn project_rules(home: &Path, root: &Path) -> Vec<Rule> {
+    // A path that isn't UTF-8 has no exact key: its lossy form is shared
+    // with other paths, so it gets no project rules at all.
+    let Some(key) = root.to_str() else {
+        return Vec::new();
+    };
     let doc: Value = std::fs::read_to_string(home.join("permissions.json"))
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
-    doc["projects"][root.display().to_string()]
+    doc["projects"][key]
         .as_array()
         .into_iter()
         .flatten()
@@ -1033,6 +1105,12 @@ pub fn project_rules(home: &Path, root: &Path) -> Vec<Rule> {
 }
 
 pub fn save_project_rule(home: &Path, root: &Path, rule: &Rule) -> Result<(), String> {
+    let Some(key) = root.to_str() else {
+        return Err(format!(
+            "{} is not valid UTF-8, so a rule for it can't be kept apart from other projects",
+            root.display()
+        ));
+    };
     let path = home.join("permissions.json");
     // A file that is there but doesn't read is someone's saved rules with a
     // typo in them: writing over it would lose every rule, so say so instead.
@@ -1046,19 +1124,23 @@ pub fn save_project_rule(home: &Path, root: &Path, rule: &Rule) -> Result<(), St
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({"projects": {}}),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
+    // Valid JSON of another shape is still someone's file: indexing it to
+    // add a rule would abort, and replacing it would lose what is there.
+    if !doc.is_object() {
+        return Err(format!(
+            "{} is not a JSON object; fix it and the rule will be saved",
+            path.display()
+        ));
+    }
     if !doc["projects"].is_object() {
         doc["projects"] = serde_json::json!({});
     }
-    let key = root.display().to_string();
-    let list = doc["projects"][&key]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let list = doc["projects"][key].as_array().cloned().unwrap_or_default();
     let text = rule.to_string();
     if !list.iter().any(|v| v.as_str() == Some(&text)) {
         let mut list = list;
         list.push(Value::String(text));
-        doc["projects"][&key] = Value::Array(list);
+        doc["projects"][key] = Value::Array(list);
     }
     crate::private::dir(home).map_err(|e| e.to_string())?;
     crate::private::write(&path, format!("{doc:#}\n").as_bytes())
@@ -1080,6 +1162,91 @@ mod tests {
 
     fn bash(c: &str) -> Value {
         json!({"command": c})
+    }
+
+    #[test]
+    fn dispatch_bash_checks_home_forms_in_redirects_and_arguments() {
+        let home = std::env::temp_dir().join("axio-dispatch-home-policy-fixture");
+        let protected = home.join(".axio/agent/dispatch");
+        for base in ["~", "$HOME", "${HOME}"] {
+            let word = format!("{base}/.axio/agent/dispatch/jobs.json");
+            for command in [
+                format!("printf x > {word}"),
+                format!("cp fixture.txt {word}"),
+                format!("tee {word}"),
+                format!("mv backup {word}"),
+                format!("ln -f fixture.txt {word}"),
+            ] {
+                assert!(
+                    check_dispatch_bash_paths(
+                        &command,
+                        Path::new("."),
+                        &protected,
+                        Some(&home),
+                        None
+                    )
+                    .is_err(),
+                    "{command}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dispatch_bash_checks_named_tilde_paths() {
+        let home = std::env::temp_dir().join("axio-dispatch-named-home-fixture");
+        let protected = home.join(".axio/agent/dispatch");
+        for command in [
+            "mv backup ~fixture-user/.axio/agent/dispatch/jobs.json",
+            "ln -f fixture.txt ~fixture-user/.axio/agent/dispatch/jobs.json",
+            "tee ~current-user/elsewhere",
+        ] {
+            assert!(
+                check_dispatch_bash_paths(
+                    command,
+                    Path::new("."),
+                    &protected,
+                    Some(&home),
+                    Some("current-user")
+                )
+                .is_err(),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn built_in_dispatch_deny_holds_in_bypass_mode() {
+        let home = crate::context::home();
+        let cwd = std::env::current_dir().unwrap();
+        let protected = std::path::absolute(home.join("dispatch/jobs.json")).unwrap();
+        let policy = Permissions {
+            mode: Mode::Bypass,
+            ..Permissions::default()
+        };
+        for tool in ["Write", "Edit"] {
+            assert!(matches!(
+                policy.decide(tool, &json!({"file_path": protected}), &cwd),
+                Verdict::Deny(_)
+            ));
+        }
+        let command = format!("printf fixture > '{}'", protected.display());
+        assert!(matches!(
+            policy.decide("Bash", &bash(&command), &cwd),
+            Verdict::Deny(_)
+        ));
+        assert_eq!(
+            policy.decide(
+                "Write",
+                &json!({"file_path": home.join("notes.json")}),
+                &cwd
+            ),
+            Verdict::Allow
+        );
+        assert_eq!(
+            policy.decide("Bash", &bash("printf fixture"), &cwd),
+            Verdict::Allow
+        );
     }
 
     #[test]
@@ -1781,6 +1948,56 @@ mod tests {
         save_project_rule(&home, root, &rule("Bash(cargo test:*)")).unwrap();
         assert_eq!(project_rules(&home, root), [rule("Bash(cargo test:*)")]);
         assert!(project_rules(&home, Path::new("/other")).is_empty());
+    }
+
+    #[test]
+    fn a_permissions_file_that_is_not_an_object_is_never_overwritten() {
+        // JSON, but not the object axio writes: indexing it to add a rule
+        // used to abort the process.
+        for (i, body) in ["[]\n", "\"rules\"\n", "3\n", "null\n"].iter().enumerate() {
+            let home =
+                std::env::temp_dir().join(format!("axio-perm-shape-{}-{i}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::write(home.join("permissions.json"), body).unwrap();
+            let err =
+                save_project_rule(&home, Path::new("/work/app"), &rule("Bash(ls:*)")).unwrap_err();
+            assert!(err.contains("permissions.json"), "{err}");
+            assert_eq!(
+                std::fs::read_to_string(home.join("permissions.json")).unwrap(),
+                *body,
+                "the file is left exactly as it was"
+            );
+            let _ = std::fs::remove_dir_all(&home);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_project_path_that_is_not_utf8_never_shares_another_projects_rules() {
+        use std::os::unix::ffi::OsStrExt;
+        // Both paths print as "/work/�"; keyed by that, a rule saved for one
+        // would be applied to the other.
+        let one = Path::new(std::ffi::OsStr::from_bytes(b"/work/\x80"));
+        let other = Path::new(std::ffi::OsStr::from_bytes(b"/work/\x81"));
+        let home = std::env::temp_dir().join(format!("axio-perm-utf8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let saved = save_project_rule(&home, one, &rule("Bash(cargo test:*)"));
+        assert!(
+            saved.is_err(),
+            "a rule for a path that can't be keyed exactly is refused"
+        );
+        assert!(project_rules(&home, other).is_empty());
+        // A file that already holds the lossy key is not read for either path.
+        std::fs::write(
+            home.join("permissions.json"),
+            "{\"projects\": {\"/work/\u{fffd}\": [\"Bash(cargo test:*)\"]}}\n",
+        )
+        .unwrap();
+        assert!(project_rules(&home, one).is_empty());
+        assert!(project_rules(&home, other).is_empty());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

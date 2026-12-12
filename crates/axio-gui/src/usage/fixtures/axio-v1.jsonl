@@ -1,0 +1,4 @@
+{"type":"session","version":1,"cwd":"/fixture/library","created_ms":1793491200000}
+{"type":"message","message":{"role":"user","content":[{"type":"text","text":"Synthetic prompt"}]}}
+{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"Synthetic reply"}]}}
+{"type":"rewind","keep":1}

@@ -5,11 +5,11 @@
   "measures": {
     "size.release_bytes": {
       "unit": "bytes",
-      "held": 3845688,
+      "held": 3846048,
       "slack": 0,
       "source": "bench",
       "what": "the release binary, x86_64 Linux (glibc), as bench.yml builds it",
-      "raised": "open the prompt while MCP servers connect (#229): +31,280 B for the background join, its notices and the TUI polling; then lowered by #235 (opt-level s with the session, JSON and TUI crates at 3) to 3,849,272 B, under 0.14.0's 4,429,760 B; then #233 (termios in place of stty) to 3,843,768 B; then +128 B for #236 (synchronized output, mode 2026, around each redraw); then +1,792 B for #239 (kitty keyboard flags 1: unambiguous Esc, Ctrl and Alt keys)"
+      "raised": "open the prompt while MCP servers connect (#229): +31,280 B for the background join, its notices and the TUI polling; then lowered by #235 (opt-level s with the session, JSON and TUI crates at 3) to 3,849,272 B, under 0.14.0's 4,429,760 B; then #233 (termios in place of stty) to 3,843,768 B; then +128 B for #236 (synchronized output, mode 2026, around each redraw); then +1,792 B for #239 (kitty keyboard flags 1: unambiguous Esc, Ctrl and Alt keys); then +360 B for #225 (refuse a nested setting whose parent is not an object)"
     },
     "memory.idle_rss": {
       "unit": "MiB",

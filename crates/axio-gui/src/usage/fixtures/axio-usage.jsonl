@@ -1,0 +1,5 @@
+{"type":"session","version":2,"cwd":"/fixture/library","created_ms":1793491200000}
+{"type":"usage","message_id":"axio-fixture-1","timestamp_ms":1793491200123,"provider":"openrouter","model":"fixture-model","usage":{"input":4,"output":5,"cache_read":6,"cache_write":7,"cost_nanos":17000000}}
+{"type":"usage","message_id":"axio-fixture-1","timestamp_ms":1793491200123,"provider":"openrouter","model":"fixture-model","usage":{"input":4,"output":5,"cache_read":6,"cache_write":7,"cost_nanos":17000000}}
+{"type":"usage","message_id":"axio-fixture-2","timestamp_ms":1793491201000,"provider":"openrouter","model":"fixture-model","usage":{"input":2,"output":3,"cost_nanos":0}}
+{"type":"usage","message_id":"axio-fixture-unpriced","timestamp_ms":1793491202000,"provider":"openrouter","model":"fixture-model","usage":{"input":2,"output":4}}

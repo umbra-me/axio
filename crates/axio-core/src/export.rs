@@ -2,6 +2,7 @@
 
 use crate::message::{Block, Message};
 use crate::session::{self, Entry};
+use crate::tool_status::NOT_RUN_MARKER;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::BufRead;
@@ -132,7 +133,7 @@ pub fn markdown(path: &Path, full: bool) -> Result<String, String> {
                     let (_, detail) = crate::text::tool_title(name, input, &cwd);
                     let result = results.get(id.as_str());
                     let ended = match result {
-                        Some((output, true)) if output.starts_with("not run:") => " (not run)",
+                        Some((output, true)) if output.starts_with(NOT_RUN_MARKER) => " (not run)",
                         Some((_, true)) => " (failed)",
                         _ => "",
                     };

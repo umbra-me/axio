@@ -1,0 +1,63 @@
+name: dictate
+
+# A draft runs only the Linux check; macOS and Windows run when the pull
+# request is marked ready, or with the full-ci label set before a push.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths: &dictate-paths
+      - "crates/axio-dictate/**"
+      - ".github/workflows/dictate.yml"
+  push:
+    branches: [main]
+    paths: *dictate-paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dictate-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check-linux:
+    name: dictate check (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps: &check-steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: dictate
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy -p axio-dictate --all-targets --locked -- -D warnings
+      - run: cargo test -p axio-dictate --locked
+      - name: Check the release cleanup budget
+        if: runner.os == 'Linux'
+        run: cargo test -p axio-dictate --release --locked --test cleanup cleans_one_thousand_words_within_budget -- --exact --nocapture
+
+  check-macos:
+    name: dictate check (macos-latest)
+    if: >-
+      github.event_name != 'pull_request' ||
+      !github.event.pull_request.draft ||
+      contains(github.event.pull_request.labels.*.name, 'full-ci')
+    needs: check-linux
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps: *check-steps
+
+  check-windows:
+    name: dictate check (windows-latest)
+    if: >-
+      github.event_name != 'pull_request' ||
+      !github.event.pull_request.draft ||
+      contains(github.event.pull_request.labels.*.name, 'full-ci')
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps: *check-steps

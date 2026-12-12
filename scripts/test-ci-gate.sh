@@ -19,9 +19,12 @@ mkdir -p "$tmp/run/base/.github/scripts"
 printf 'import os, sys\nprint("classifier asked")\nsys.exit(int(os.environ["VERDICT"]))\n' > "$tmp/run/base/.github/scripts/ci-unacquired.py"
 
 failures=0
+# FULL and FULL_RESULTS (Windows and the Linux terminal job) default to a
+# full run where both passed; a draft sets FULL=false.
 gate() {
   want=$1 name=$2 event=$3 code=$4 macos=$5 results=$6 macos_results=$7 verdict=${8:-1}
   if out=$(cd "$tmp/run" && EVENT=$event CODE=$code MACOS=$macos CHANGES=success \
+      FULL=${FULL:-true} FULL_RESULTS=${FULL_RESULTS:-success success} \
       RESULTS=$results MACOS_RESULTS=$macos_results REPO=o/r RUN=7 VERDICT=$verdict \
       bash --noprofile --norc -eo pipefail "$tmp/gate.sh" 2>&1); then
     got=pass
@@ -36,7 +39,14 @@ gate() {
     failures=$((failures + 1))
   fi
 }
-ok4="success success success success"
+ok4="success success"
+
+# A draft supplies the actual Linux dependency step's outcome as result two.
+# Failed, cancelled and absent audits must all hold a code change.
+for outcome in failure cancelled skipped; do
+  FULL=false FULL_RESULTS="skipped skipped" gate fail "draft dependency audit $outcome" pull_request true true "success $outcome" "skipped skipped"
+done
+unset FULL FULL_RESULTS
 
 gate pass "everything passed" pull_request true true "$ok4" "success success"
 gate pass "macOS skipped by scope" pull_request true false "$ok4" "skipped skipped"
@@ -48,7 +58,17 @@ gate fail "a macOS job the classifier does not excuse" pull_request true true "$
 gate fail "a failed macOS job the classifier does not excuse" pull_request true true "$ok4" "failure success" 1
 gate fail "a macOS job GitHub never ran, on main" push true true "$ok4" "success abandoned" 0
 gate fail "a macOS job GitHub never ran, nightly" schedule true true "$ok4" "success abandoned" 0
-gate fail "a failed Linux job" pull_request true true "success failure success success" "success abandoned" 0
+gate fail "a failed Linux job" pull_request true true "failure success" "success abandoned" 0
+FULL_RESULTS="success failure" gate fail "a failed Windows job" pull_request true true "$ok4" "success success"
+FULL_RESULTS="skipped skipped" gate fail "Windows and terminal skipped on a ready PR" pull_request true true "$ok4" "success success"
+
+# A draft runs the Linux check and supply-chain only.
+FULL=false FULL_RESULTS="skipped skipped" gate pass "a draft" pull_request true true "$ok4" "skipped skipped"
+FULL=false FULL_RESULTS="skipped skipped" gate fail "a draft whose Linux check failed" pull_request true true "failure success" "skipped skipped"
+FULL=false FULL_RESULTS="skipped skipped" gate fail "a draft whose Linux check was skipped for code" pull_request true true "skipped success" "skipped skipped"
+FULL=false FULL_RESULTS="skipped skipped" gate pass "a docs-only draft" pull_request false true "skipped skipped" "skipped skipped"
+FULL=false FULL_RESULTS="skipped skipped" gate fail "the short path on main" push true true "$ok4" "skipped skipped"
+FULL=false FULL_RESULTS="skipped skipped" gate fail "the short path nightly" schedule true true "$ok4" "skipped skipped"
 rm "$tmp/run/base/.github/scripts/ci-unacquired.py"
 gate fail "no classifier on the base branch" pull_request true true "$ok4" "success abandoned" 0
 

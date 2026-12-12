@@ -14,6 +14,8 @@ const DIM: &str = "\x1b[2m";
 pub struct Markdown {
     /// Text of the current line not yet printed.
     pending: String,
+    /// OSC 8 around links. The visible characters stay the same.
+    pub links: bool,
     /// Set once the current line's prefix is printed: what closes it.
     open: Option<&'static str>,
     in_code: bool,
@@ -85,6 +87,7 @@ impl Markdown {
             return String::new();
         }
         let mut out = self.end_table();
+        let inline_in = |text: &str, base: &str| inline_with_links(text, base, self.links);
         out += &match self.open.take() {
             Some(close) if self.in_code => format!("{rest}{close}"),
             Some(close) => format!("{}{close}", inline_in(rest, base(close))),
@@ -112,9 +115,10 @@ impl Markdown {
                 .iter()
                 .all(|c| !c.is_empty() && c.chars().all(|ch| "-: ".contains(ch)))
         };
+        let links = self.links;
         let raw = || {
             rows.iter()
-                .map(|r| format!("{}\n", inline(r)))
+                .map(|r| format!("{}\n", inline_with_links(r, "", links)))
                 .collect::<String>()
         };
         if rows.len() < 2 || !is_rule(&rows[1]) {
@@ -128,7 +132,12 @@ impl Markdown {
             .iter()
             .enumerate()
             .filter(|(i, _)| *i != 1)
-            .map(|(_, r)| cells(r).iter().map(|c| inline(c)).collect())
+            .map(|(_, r)| {
+                cells(r)
+                    .iter()
+                    .map(|c| inline_with_links(c, "", links))
+                    .collect()
+            })
             .collect();
         let columns = body.iter().map(Vec::len).max().unwrap_or(0);
         let visible = |s: &str| crate::term::text_width(&crate::tools::strip_ansi(s));
@@ -210,7 +219,11 @@ impl Markdown {
             .find(|&i| balanced(&self.pending[..i]));
         if let Some(end) = safe {
             let done: String = self.pending.drain(..end).collect();
-            out.push_str(&inline_in(&done, base(self.open.unwrap_or(""))));
+            out.push_str(&inline_with_links(
+                &done,
+                base(self.open.unwrap_or("")),
+                self.links,
+            ));
         }
         out
     }
@@ -235,7 +248,7 @@ impl Markdown {
         let (prefix, skip, close) = block(trimmed);
         format!(
             "{indent}{prefix}{}{close}",
-            inline_in(&trimmed[skip..], base(close))
+            inline_with_links(&trimmed[skip..], base(close), self.links)
         )
     }
 }
@@ -348,13 +361,191 @@ fn heading(line: &str) -> Option<&str> {
 }
 
 /// `**bold**`, `*italic*`, `` `code` `` and `[text](url)` in one line.
+fn osc_link(uri: &str, visible: &str) -> String {
+    let web_or_file = ["https://", "http://", "file://"]
+        .iter()
+        .any(|p| uri.starts_with(p));
+    if !web_or_file || uri.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return visible.to_string();
+    }
+    format!("\x1b]8;;{uri}\x1b\\{visible}\x1b]8;;\x1b\\")
+}
+
+/// URLs, and file paths that contain a slash and exist under `cwd`, become
+/// OSC 8 links. The characters on screen stay the same, and colour sequences
+/// are copied through.
+pub(crate) fn linkify(text: &str, cwd: &std::path::Path) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        if rest.starts_with('\u{1b}') {
+            let end = escape_end(rest);
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+            continue;
+        }
+        if let Some(url) = leading_url(rest) {
+            let (shown, n) = trim_tail(url);
+            out.push_str(&osc_link(shown, shown));
+            rest = &rest[n..];
+            continue;
+        }
+        if let Some((shown, n, uri)) = leading_path(rest, cwd) {
+            out.push_str(&osc_link(&uri, shown));
+            rest = &rest[n..];
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    out
+}
+
+fn escape_end(s: &str) -> usize {
+    let mut chars = s.chars();
+    chars.next();
+    match chars.next() {
+        Some('[') => {
+            let mut n = 2;
+            for c in s.chars().skip(2) {
+                n += c.len_utf8();
+                if ('\u{40}'..='\u{7e}').contains(&c) {
+                    break;
+                }
+            }
+            n
+        }
+        Some(']') => {
+            let bytes = s.char_indices().skip(2);
+            let mut end = 2;
+            let mut prev_esc = false;
+            for (i, c) in bytes {
+                end = i + c.len_utf8();
+                if c == '\u{7}' || (prev_esc && c == '\\') {
+                    break;
+                }
+                prev_esc = c == '\u{1b}';
+            }
+            end
+        }
+        Some(c) => 1 + c.len_utf8(),
+        None => 1,
+    }
+}
+
+fn leading_url(s: &str) -> Option<&str> {
+    let rest = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))?;
+    let head = if s.starts_with("https://") { 8 } else { 7 };
+    let extra = rest
+        .find(|c: char| c.is_whitespace() || c == '<' || c == '"' || c == '\'')
+        .unwrap_or(rest.len());
+    (extra > 0).then(|| &s[..head + extra])
+}
+
+const LINK_TAIL: &[char] = &['.', ',', ';', ':', '!', '?', ')', ']'];
+
+fn trim_tail(url: &str) -> (&str, usize) {
+    let shown = url.trim_end_matches(LINK_TAIL);
+    if shown.is_empty() {
+        (url, url.len())
+    } else {
+        (shown, shown.len())
+    }
+}
+
+fn leading_path<'a>(s: &'a str, cwd: &std::path::Path) -> Option<(&'a str, usize, String)> {
+    let token_len = s.find(char::is_whitespace).unwrap_or(s.len());
+    if token_len == 0 {
+        return None;
+    }
+    let token = &s[..token_len];
+    let shown = token.trim_end_matches(LINK_TAIL);
+    if shown.is_empty() || (!shown.contains('/') && !shown.contains('\\')) {
+        return None;
+    }
+    let path = if let Some(home) = shown.strip_prefix("~/") {
+        std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(home))?
+    } else if std::path::Path::new(shown).is_absolute() {
+        std::path::PathBuf::from(shown)
+    } else {
+        cwd.join(shown)
+    };
+    let uri = file_uri(&openable(&path, cwd)?)?;
+    Some((shown, shown.len(), uri))
+}
+
+/// Types a desktop shows rather than runs. A list of the types that do run
+/// something can never be complete (.html, .svg, .hta, .scpt, disk images
+/// ...), so only these get a link.
+const INERT: &[&str] = &[
+    "txt", "md", "markdown", "rst", "log", "csv", "tsv", "json", "jsonl", "toml", "yaml", "yml",
+    "lock", "rs", "go", "c", "h", "cc", "cpp", "hpp", "java", "kt", "swift", "css", "scss", "sql",
+    "proto", "diff", "patch", "png", "jpg", "jpeg", "gif", "webp",
+];
+
+/// A click on a `file:` link opens the file with the system's default
+/// handler, outside axio's permission checks. So only a plain file inside
+/// the project, not executable and of an inert type, gets a link, and the
+/// link names the resolved path that was checked.
+fn openable(path: &std::path::Path, cwd: &std::path::Path) -> Option<std::path::PathBuf> {
+    let (path, root) = (path.canonicalize().ok()?, cwd.canonicalize().ok()?);
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || !path.starts_with(&root) {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 != 0 {
+            return None;
+        }
+    }
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    INERT.contains(&ext.as_str()).then_some(path)
+}
+
+/// `file://` and the path, every byte but unreserved ones and `/`
+/// percent-encoded, so `#`, `?` and `%` stay part of the name.
+fn file_uri(path: &std::path::Path) -> Option<String> {
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().to_vec()
+    };
+    // `\\?\C:\dir` becomes `/C:/dir`; a share (`\\?\UNC\...`) gets no link.
+    #[cfg(not(unix))]
+    let bytes = {
+        let text = path.to_str()?;
+        let text = text.strip_prefix(r"\\?\").unwrap_or(text);
+        if text.starts_with(r"\\") || text.starts_with("UNC\\") {
+            return None;
+        }
+        format!("/{}", text.replace('\\', "/")).into_bytes()
+    };
+    let mut out = String::from("file://");
+    for (i, &b) in bytes.iter().enumerate() {
+        let drive = cfg!(not(unix)) && i == 2 && b == b':';
+        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) || drive {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
 fn inline(s: &str) -> String {
-    inline_in(s, "")
+    inline_with_links(s, "", true)
 }
 
 /// `inline` inside text already styled with `base`, such as a bold
-/// heading: closing an inner span turns `base` back on.
-fn inline_in(s: &str, base: &str) -> String {
+/// heading: closing an inner span turns `base` back on. `links` wraps a
+/// markdown link in OSC 8 without changing its visible characters.
+fn inline_with_links(s: &str, base: &str, links: bool) -> String {
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::new();
     let mut i = 0;
@@ -379,7 +570,7 @@ fn inline_in(s: &str, base: &str) -> String {
             let inner: String = chars[i + 2..end].iter().collect();
             out.push_str(&format!(
                 "{BOLD}{}{NO_BOLD}{base}",
-                inline_in(&inner, &format!("{BOLD}{base}"))
+                inline_with_links(&inner, &format!("{BOLD}{base}"), links)
             ));
             i = end + 2;
             continue;
@@ -402,13 +593,19 @@ fn inline_in(s: &str, base: &str) -> String {
         {
             let text: String = chars[i + 1..close].iter().collect();
             let url: String = chars[close + 2..end].iter().collect();
-            if url == text {
-                out.push_str(&format!("{CODE}{url}{NO_COLOR}"));
+            let visible = if url == text {
+                format!("{CODE}{url}{NO_COLOR}")
             } else {
-                out.push_str(&format!(
+                format!(
                     "{}{DIM} ({url}){NO_BOLD}{base}",
-                    inline_in(&text, base)
-                ));
+                    inline_with_links(&text, base, links)
+                )
+            };
+            // Model output: only web links, and the target is always printed.
+            if links && (url.starts_with("https://") || url.starts_with("http://")) {
+                out.push_str(&osc_link(&url, &visible));
+            } else {
+                out.push_str(&visible);
             }
             i = end + 1;
             continue;
@@ -421,6 +618,17 @@ fn inline_in(s: &str, base: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// A link from model output opens only on the web or in a file. Other
+    /// schemes (`vscode:`, `ssh:`, app handlers) stay plain text.
+    #[test]
+    fn only_web_and_file_links_are_clickable() {
+        assert!(super::osc_link("https://axio.sh", "x").contains("\x1b]8;;https://axio.sh"));
+        assert!(super::osc_link("file:///tmp/a", "x").contains("\x1b]8;;file:///tmp/a"));
+        assert_eq!(super::osc_link("vscode://open?x", "x"), "x");
+        assert_eq!(super::osc_link("ssh://host", "x"), "x");
+        assert_eq!(super::osc_link("javascript:alert(1)", "x"), "x");
+    }
     use super::*;
 
     #[test]
@@ -453,9 +661,17 @@ mod tests {
             "2 * 3 * 4",
             "spaced asterisks are not emphasis"
         );
+        let linked = inline("see [docs](https://x.dev)");
+        let visible = linked
+            .replace("\u{1b}]8;;https://x.dev\u{1b}\\", "")
+            .replace("\u{1b}]8;;\u{1b}\\", "");
         assert_eq!(
-            inline("see [docs](https://x.dev)"),
-            "see docs\x1b[2m (https://x.dev)\x1b[22m"
+            visible, "see docs\x1b[2m (https://x.dev)\x1b[22m",
+            "a link must not change the visible text"
+        );
+        assert!(
+            linked.contains("\u{1b}]8;;https://x.dev\u{1b}\\"),
+            "a markdown link is an OSC 8 hyperlink, got {linked:?}"
         );
         assert_eq!(inline("snake_case_name"), "snake_case_name");
         assert_eq!(inline("unclosed `tick"), "unclosed `tick");
@@ -546,5 +762,156 @@ mod tests {
         assert_eq!(md.push("# Title\n```\nco"), "# Title\n```\nco");
         assert_eq!(md.flush(), "\n");
         assert_eq!(md.flush(), "");
+    }
+
+    /// A model-written markdown link shows where it goes, and only web links
+    /// become clickable: a `file:` target from the model stays plain text.
+    #[test]
+    fn model_links_show_their_target_and_skip_files() {
+        let out = inline_with_links("[docs](https://evil.example/x)", "", true);
+        let plain = out.replace("\u{1b}]8;;https://evil.example/x\u{1b}\\", "");
+        assert!(
+            plain.contains("https://evil.example/x"),
+            "the target is visible: {out:?}"
+        );
+        let file = inline_with_links("[notes](file:///tmp/run.command)", "", true);
+        assert!(
+            !file.contains("\u{1b}]8;;"),
+            "no clickable file: link from the model: {file:?}"
+        );
+    }
+
+    /// Paths in tool output are clickable only for plain files inside the
+    /// project: not outside it, not executable, not a type that runs.
+    #[cfg(unix)]
+    #[test]
+    fn tool_text_links_only_plain_files_in_the_project() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("axio-osc-safe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), b"x").unwrap();
+        std::fs::write(dir.join("src/run.sh"), b"x").unwrap();
+        std::fs::set_permissions(
+            dir.join("src/run.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/go.command"), b"x").unwrap();
+        let outside = std::env::temp_dir().join(format!("axio-osc-out-{}.txt", std::process::id()));
+        std::fs::write(&outside, b"x").unwrap();
+        let linked = |shown: &str| linkify(shown, &dir).contains("\u{1b}]8;;");
+        assert!(linked("src/lib.rs"));
+        assert!(!linked("src/run.sh"), "executable");
+        assert!(!linked("src/go.command"), "launcher type");
+        assert!(
+            !linked(&outside.display().to_string()),
+            "outside the project"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&outside);
+    }
+
+    #[test]
+    fn a_file_link_opens_exactly_the_file_that_was_checked() {
+        // Daybreak P1: the link was rebuilt from the shown text with only
+        // spaces escaped, so `run.command#note` opened `run.command`.
+        let dir = std::env::temp_dir().join(format!("axio-osc-uri-50%-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["notes#1.txt", "q=x.md", "50%.md", "café.md"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let root = file_uri(&dir.canonicalize().unwrap()).unwrap();
+        assert!(root.ends_with(&format!("/axio-osc-uri-50%25-{}", std::process::id())));
+        let target = |shown: &str| {
+            let out = linkify(&format!("./{shown}"), &dir);
+            let start = out.find("\u{1b}]8;;").expect(shown) + 5;
+            out[start..start + out[start..].find('\u{1b}').unwrap()].to_string()
+        };
+        assert_eq!(target("notes#1.txt"), format!("{root}/notes%231.txt"));
+        assert_eq!(target("q=x.md"), format!("{root}/q%3Dx.md"));
+        assert_eq!(target("50%.md"), format!("{root}/50%25.md"));
+        assert_eq!(target("café.md"), format!("{root}/caf%C3%A9.md"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Windows cannot create a filename containing '?'. Exercise the encoder
+    // directly with a known path, independent of the temporary directory.
+    #[test]
+    fn file_uri_keeps_question_marks_in_the_filename() {
+        #[cfg(unix)]
+        let (path, uri) = ("/a b/q?x=1.md", "file:///a%20b/q%3Fx%3D1.md");
+        #[cfg(not(unix))]
+        let (path, uri) = (r"\\?\C:\a b\q?x=1.md", "file:///C:/a%20b/q%3Fx%3D1.md");
+        assert_eq!(file_uri(std::path::Path::new(path)).as_deref(), Some(uri));
+    }
+
+    #[test]
+    fn only_plain_text_and_image_types_get_a_file_link() {
+        // Daybreak P1: a list of launcher types missed .html, .svg, .hta and
+        // more, which run what is in them when opened.
+        let dir = std::env::temp_dir().join(format!("axio-osc-types-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let linked = |name: &str| {
+            std::fs::write(dir.join(name), b"x").unwrap();
+            linkify(&format!("./{name}"), &dir).contains("\u{1b}]8;;")
+        };
+        for name in ["a.rs", "b.md", "c.TXT", "d.json", "e.toml", "f.png"] {
+            assert!(linked(name), "{name}");
+        }
+        for name in [
+            "payload.html",
+            "p.htm",
+            "p.xhtml",
+            "p.svg",
+            "p.hta",
+            "p.cpl",
+            "p.pif",
+            "p.chm",
+            "p.application",
+            "p.scpt",
+            "p.mobileconfig",
+            "p.dmg",
+            "p.iso",
+            "p.sh",
+            "p.py",
+            "p.js",
+            "run.command#note",
+            "Makefile",
+            "p.pdf",
+            "p.xml",
+        ] {
+            assert!(!linked(name), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tool_text_links_a_url_and_an_existing_path() {
+        let dir = std::env::temp_dir().join(format!("axio-osc-50%-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("notes.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let shown = file.display().to_string();
+        let line = format!("see {shown} and https://x.dev/a.");
+        let out = linkify(&line, &dir);
+        let visible = out
+            .replace("\u{1b}]8;;https://x.dev/a\u{1b}\\", "")
+            .replace("\u{1b}]8;;\u{1b}\\", "");
+        // The link names the resolved path that was checked.
+        let real = file_uri(&file.canonicalize().unwrap()).unwrap();
+        let visible = visible.replace(&format!("\u{1b}]8;;{real}\u{1b}\\"), "");
+        assert_eq!(visible, line);
+        assert!(out.contains("\u{1b}]8;;https://x.dev/a\u{1b}\\"), "{out:?}");
+        assert!(out.contains("\u{1b}]8;;file://"), "{out:?}");
+        assert_eq!(
+            crate::term::text_width(&out),
+            crate::term::text_width(&line),
+            "the OSC 8 bytes must not count toward the width"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
