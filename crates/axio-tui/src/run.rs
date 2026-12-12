@@ -715,6 +715,7 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
         cwd,
         mut prompt,
         prepared,
+        terminal,
     } = launch;
     let workspace::Prepared {
         mut agent,
@@ -723,6 +724,7 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
         project,
         profile,
         mut status_line,
+        theme,
         mut servers,
         mcp_failed: _,
         role_list,
@@ -730,13 +732,19 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
         source,
     } = prepared;
     let sessions = session::dir_for(&home, &cwd);
-    let mut term = crate::term_for(&cwd);
-    // Live speed is part of the default status line only. A settings file
-    // that sets statusLine keeps the spinner it has today.
+    // After setup, its terminal and key reader carry on, and its sign-in
+    // was the offer: Esc there is not asked again here.
+    let after_setup = terminal.is_some();
+    let (mut term, _raw, mut models) = match terminal {
+        Some(t) => (t.term, t.raw, t.models),
+        None => {
+            let mut term = crate::term_for(&cwd, theme.as_deref());
+            let raw = term::RawMode::enter().ok_or("could not configure the terminal")?;
+            term.keys = Some(term::Keys::spawn());
+            (term, raw, interactive::ModelCache::new())
+        }
+    };
     term.live_speed = status_line.after_turn.is_none();
-
-    let _raw = term::RawMode::enter().ok_or("could not configure the terminal")?;
-    term.keys = Some(term::Keys::spawn());
     agent.start(source, &mut term)?;
     eprintln!(
         "{} {}",
@@ -775,12 +783,11 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
     editor.history = load_history();
     editor.cwd = Some(cwd.clone());
     editor.commands = command_list(&library);
-    let mut models = interactive::ModelCache::new();
     editor.color = term.color;
     // With no credential for the model's provider there is nothing to talk
     // to yet: offer every way to sign in, a subscription included, before
     // the first prompt. Leaving the list still gets a prompt.
-    if auth::missing_key(&agent.model.provider) {
+    if !after_setup && auth::missing_key(&agent.model.provider) {
         eprintln!(
             "{}",
             term.dim(&format!("not signed in to {} yet", agent.model.provider))
