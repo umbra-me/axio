@@ -590,7 +590,12 @@ const BUILTINS: &[(&str, &str, &str, &str)] = &[
         "copy this session so far and continue in the copy",
         "Session",
     ),
-    ("compact", "", "summarize the conversation now", "Session"),
+    (
+        "compact",
+        "[focus]",
+        "summarize the conversation now, on what you name",
+        "Session",
+    ),
     (
         "undo",
         "[path]",
@@ -944,10 +949,7 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
             }
             continue;
         }
-        match input
-            .split_once(' ')
-            .map_or((input, ""), |(c, r)| (c, r.trim()))
-        {
+        match axio_core::skills::split_command(input) {
             ("", _) => continue,
             ("/queue", "") => {
                 let rows = term.follow_ups.lines();
@@ -986,7 +988,7 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                 }
                 term.dim_line("new session");
             }
-            ("/compact", _) => match agent.compact("manual", &mut term) {
+            ("/compact", focus) => match agent.compact("manual", focus, &mut term) {
                 Ok(true) => {}
                 Ok(false) => term.dim_line("nothing older to compact"),
                 Err(e) => eprintln!("axio: {}", term::clean(&e)),
