@@ -5,7 +5,7 @@
   "measures": {
     "size.release_bytes": {
       "unit": "bytes",
-      "held": 3761880,
+      "held": 3759688,
       "slack": 0,
       "source": "bench",
       "what": "the release binary, x86_64 Linux (glibc), as bench.yml builds it",

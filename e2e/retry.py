@@ -16,7 +16,11 @@ class Stub(http.server.BaseHTTPRequestHandler):
         self.send_response(200); self.send_header('content-type', 'text/event-stream'); self.end_headers()
         self.wfile.write(f'data: {json.dumps({"choices": [{"delta": {"content": "recovered"}, "finish_reason": "stop"}]})}\n\ndata: [DONE]\n\n'.encode())
 srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Stub)
-threading.Thread(target=srv.serve_forever, daemon=True).start()
+# Esc can disconnect a request while its handler is still writing.
+# Join the handlers before Python closes stderr.
+srv.daemon_threads = False
+server = threading.Thread(target=srv.serve_forever, daemon=True)
+server.start()
 env = dict(os.environ, AXIO_HOME=HOME, AXIO_MODEL='stub/test', STUB_BASE_URL=f'http://127.0.0.1:{srv.server_port}', NO_COLOR='1', TERM='xterm')
 pid, fd = pty.fork()
 if pid == 0: os.execve(BIN, [BIN, '--no-session'], env)
@@ -38,3 +42,6 @@ ok('recovered', 'recovered' in s and 1.8 < time.time() - t0 < 6)
 mark = len(out); os.write(fd, b'stuck\r'); pump(3, '(1 of 4)'); t1 = time.time(); os.write(fd, b'\x1b'); pump(3, 'stopped')
 ok('esc stops a retry wait', 'stopped' in out[mark:].decode(errors='replace') and time.time() - t1 < 1)
 os.write(fd, b'\x04'); pump(1)
+srv.shutdown()
+server.join()
+srv.server_close()

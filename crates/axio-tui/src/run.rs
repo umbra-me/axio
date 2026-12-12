@@ -347,6 +347,59 @@ fn history_path() -> std::path::PathBuf {
     context::home().join("history.jsonl")
 }
 
+/// Notices for loads that finish after the prompt is on screen.
+#[derive(Default)]
+struct LateHost {
+    painted: bool,
+    notices: Vec<String>,
+}
+
+fn clear_prompt() {
+    print!("\r\x1b[J");
+    let _ = io::stdout().flush();
+}
+
+impl LateHost {
+    fn clear(&mut self) {
+        if std::mem::take(&mut self.painted) {
+            clear_prompt();
+        }
+    }
+}
+
+impl workspace::SetupHost for LateHost {
+    fn notice(&mut self, notice: workspace::Notice<'_>) {
+        self.notices.push(workspace::notice_line(notice));
+    }
+
+    fn trust_project(
+        &mut self,
+        _: &std::path::Path,
+        _: &[std::path::PathBuf],
+    ) -> Result<bool, String> {
+        Err("the project is already open".into())
+    }
+
+    fn pick_session(&mut self, _: &[crate::session::Summary]) -> Result<usize, String> {
+        Err("the project is already open".into())
+    }
+
+    fn review_imports(
+        &mut self,
+        _: workspace::ImportReview<'_>,
+    ) -> Result<workspace::ImportDecision, String> {
+        Err("the project is already open".into())
+    }
+
+    fn choose_import(&mut self, _: &axio_core::import::Item) -> Result<bool, String> {
+        Err("the project is already open".into())
+    }
+
+    fn executable(&mut self) -> Result<std::path::PathBuf, String> {
+        std::env::current_exe().map_err(|e| format!("cannot find axio itself: {e}"))
+    }
+}
+
 fn load_history() -> Vec<String> {
     let text = std::fs::read_to_string(history_path()).unwrap_or_default();
     let mut all: Vec<String> = text
@@ -391,13 +444,15 @@ fn with_queue(status: &str, queue: &Queue) -> String {
 /// last one back to edit.
 fn read_prompt(
     editor: &mut editor::Editor,
-    keys: &mut term::Keys,
-    queue: &mut Queue,
+    term: &mut ui::Term,
     cycle: &mut dyn FnMut(&mut Agent) -> String,
     agent: &mut Agent,
     pastes: &std::path::Path,
     raw: &term::RawMode,
+    (mut painted, mut initial_key): (bool, Option<term::Key>),
 ) -> Input {
+    let keys = term.keys.as_mut().expect("keys");
+    let queue = &mut term.follow_ups;
     let mut status = std::mem::take(&mut editor.footer);
     // Follow-ups taken back with Up during the turn continue here.
     let mut back = keys.take_recalled();
@@ -410,16 +465,24 @@ fn read_prompt(
     }
     editor.footer = with_queue(&status, queue);
     let (boot, mut watch) = agent.poll_mcp();
+    if painted && !boot.is_empty() {
+        clear_prompt();
+        painted = false;
+    }
     for line in boot {
         eprintln!("axio: {line}");
     }
     let mut width = term::width();
     let mut drawn = editor.layout(width);
-    print!("{}", drawn.redraw(0));
-    let _ = io::stdout().flush();
+    if !painted {
+        print!("{}", drawn.redraw(0));
+        let _ = io::stdout().flush();
+    }
     let mut last_interrupt: Option<Instant> = None;
     loop {
-        let key = if watch {
+        let key = if let Some(key) = initial_key.take() {
+            key
+        } else if watch {
             match keys.next_for(Duration::from_millis(200)) {
                 None => return Input::Exit,
                 Some(None) => {
@@ -847,21 +910,6 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
         prepared,
         terminal,
     } = launch;
-    let workspace::Prepared {
-        mut agent,
-        library,
-        sources,
-        project,
-        profile,
-        mut status_line,
-        theme,
-        notify,
-        mut servers,
-        mcp_failed: _,
-        role_list,
-        resumed,
-        source,
-    } = prepared;
     let sessions = session::dir_for(&home, &cwd);
     // After setup, its terminal and key reader carry on, and its sign-in
     // was the offer: Esc there is not asked again here.
@@ -869,27 +917,24 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
     let (mut term, raw, mut models) = match terminal {
         Some(t) => (t.term, t.raw, t.models),
         None => {
-            let mut term = crate::term_for(&cwd, theme.as_deref());
+            let mut term = crate::term_for(&cwd, prepared.theme.as_deref());
             let raw = term::RawMode::enter().ok_or("could not configure the terminal")?;
             term.keys = Some(term::Keys::spawn());
             (term, raw, interactive::ModelCache::new())
         }
     };
-    // Live speed is part of the default status line only. A settings file
-    // that sets statusLine keeps the spinner it has today.
-    term.live_speed = status_line.after_turn.is_none();
-    term.notify = notify;
-    if notify != settings::Notify::Off {
+    let mut prepared = prepared;
+    term.notify = prepared.notify;
+    if term.notify != settings::Notify::Off {
         term::enable_focus_reporting();
     }
-    agent.start(source, &mut term)?;
     eprintln!(
         "{} {}",
         term.paint("\x1b[1m", program_title(option_env!("AXIO_DEV"))),
         term.dim(&format!(
             "{} · {}{} · {}",
-            model_line(&agent),
-            profile.name,
+            model_line(&prepared.agent),
+            prepared.profile.name,
             git_branch(&cwd)
                 .map(|name| format!(" · {name}"))
                 .unwrap_or_default(),
@@ -899,37 +944,113 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
             )
         ))
     );
-    let resumed = match resumed {
+    let resumed_line = match prepared.resumed {
         0 => String::new(),
         n => format!("resumed {n} message{} · ", if n == 1 { "" } else { "s" }),
     };
-    term.dim_line(&format!("{resumed}Esc stops a turn · /help · Ctrl-D exits"));
-    let recap = ui::recap(&agent.messages);
+    term.dim_line(&format!(
+        "{resumed_line}Esc stops a turn · /help · Ctrl-D exits"
+    ));
+    let recap = ui::recap(&prepared.agent.messages);
     if !recap.is_empty() {
         eprintln!();
         for line in recap {
             term.dim_line(&line);
         }
     }
-    // `!` commands run since the last message, for the model with the next.
     let mut shell_notes: Vec<String> = Vec::new();
     let mut editor = editor::Editor::default();
     editor.history = load_history();
     editor.cwd = Some(cwd.clone());
-    editor.commands = command_list(&library);
     editor.color = term.color;
     // With no credential for the model's provider there is nothing to talk
     // to yet: offer every way to sign in, a subscription included, before
     // the first prompt. Leaving the list still gets a prompt.
-    if !after_setup && auth::missing_key(&agent.model.provider) {
-        term.dim_line(&format!("not signed in to {} yet", agent.model.provider));
-        interactive::login(&mut agent, &mut term, &mut models, "");
-        if auth::missing_key(&agent.model.provider) {
+    if !after_setup && auth::missing_key(&prepared.agent.model.provider) {
+        term.dim_line(&format!(
+            "not signed in to {} yet",
+            prepared.agent.model.provider
+        ));
+        interactive::login(&mut prepared.agent, &mut term, &mut models, "");
+        if auth::missing_key(&prepared.agent.model.provider) {
             term.dim_line(
                 "still not signed in: /login signs in, and /model picks another provider's model",
             );
         }
     }
+    let mut late = LateHost::default();
+    // The prompt is on screen before skills, instructions and connectors load,
+    // and only when there is nothing to run yet. A prompt argument is the
+    // first turn: drawing now would leave it under the reply.
+    if prompt.is_empty() {
+        println!();
+        editor.footer = footer(
+            &prepared.agent,
+            &panels::shown(&prepared.status_line.under_prompt, &panels::UNDER_PROMPT),
+        );
+        print!("{}", editor.layout(term::width()).redraw(0));
+        let _ = io::stdout().flush();
+        late.painted = true;
+    }
+    let mut initial_key = None;
+    let finished = if late.painted && prepared.background_startup() {
+        std::thread::scope(|scope| {
+            let loading = scope.spawn(|| prepared.finish(&mut late));
+            let keys = term.keys.as_mut().expect("keys");
+            // Echo typing while startup reads files. Keep the first editing
+            // command or submission for the regular prompt loop.
+            while !loading.is_finished() {
+                match keys.next_for(Duration::from_millis(10)) {
+                    Some(Some(key @ (term::Key::Char(_) | term::Key::Paste(_)))) => {
+                        let width = term::width();
+                        let previous = editor.layout(width).cursor_row;
+                        editor.handle(key);
+                        print!("{}", editor.layout(width).redraw(previous));
+                        let _ = io::stdout().flush();
+                    }
+                    Some(Some(key)) => {
+                        initial_key = Some(key);
+                        break;
+                    }
+                    Some(None) => {}
+                    None => break,
+                }
+            }
+            loading.join().expect("workspace startup")
+        })
+    } else {
+        prepared.finish(&mut late)
+    };
+    if finished.is_err()
+        || !late.notices.is_empty()
+        || prepared
+            .agent
+            .hooks
+            .has(axio_core::hooks::Event::SessionStart)
+    {
+        late.clear();
+    }
+    for notice in late.notices.drain(..) {
+        eprintln!("{notice}");
+    }
+    finished?;
+    let source = prepared.source;
+    prepared.agent.start(source, &mut term)?;
+    editor.commands = command_list(&prepared.library);
+    let workspace::Prepared {
+        mut agent,
+        library,
+        sources,
+        project,
+        profile,
+        mut status_line,
+        mut servers,
+        mcp_failed: _,
+        role_list,
+        ..
+    } = prepared;
+    term.live_speed = status_line.after_turn.is_none();
+    let mut first_frame = true;
     loop {
         if prompt.is_empty()
             && let Some(next) = term.follow_ups.next()
@@ -939,25 +1060,31 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
             prompt = next;
         }
         if prompt.is_empty() {
-            println!();
-            editor.footer = footer(
+            if !first_frame {
+                println!();
+            }
+            let status = footer(
                 &agent,
                 &panels::shown(&status_line.under_prompt, &panels::UNDER_PROMPT),
             );
-            let keys = term.keys.as_mut().expect("keys");
+            if editor.footer != status {
+                late.clear();
+                editor.footer = status;
+            }
             let items = panels::shown(&status_line.under_prompt, &panels::UNDER_PROMPT);
             let mut cycle = |agent: &mut Agent| {
                 agent.set_mode(agent.permissions().mode.next());
                 footer(agent, &items)
             };
+            let painted = std::mem::take(&mut late.painted);
             match read_prompt(
                 &mut editor,
-                keys,
-                &mut term.follow_ups,
+                &mut term,
                 &mut cycle,
                 &mut agent,
                 &sessions,
                 &raw,
+                (painted, initial_key.take()),
             ) {
                 Input::Line(line) => {
                     save_history(&line);
@@ -972,6 +1099,7 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                 Input::Error(error) => return Err(error.into()),
             }
         }
+        first_frame = false;
         let input = std::mem::take(&mut prompt);
         let input = input.trim();
         if input.starts_with('!') {
