@@ -162,7 +162,7 @@ pub const COMMANDS: &[Command] = &[
     command("update", &[], &["--check"]),
     command("doctor", &[], &[]),
     command("app", &[], &[]),
-    command_offered("gui", &[], &[], cfg!(feature = "gui")),
+    command("gui", &[], &[]),
     command(
         "export",
         &[],
