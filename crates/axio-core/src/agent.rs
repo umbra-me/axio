@@ -1,3 +1,4 @@
+use crate::changes::{Base, Hash, Refusal, TurnFile};
 use crate::compact;
 use crate::front_end::{Event, FrontEnd, Permission as PermissionQuestion};
 use crate::hooks::{self, Event as Hook, Hooks, Permission};
@@ -5,9 +6,12 @@ use crate::mcp::Mcp;
 use crate::message::{Block, Message};
 use crate::provider::{self, Delta, Model, Reply, Request, Stop};
 use crate::session::Session;
+use crate::tool_status::{
+    SKIPPED_AFTER_STOP, STOPPED, TURN_LIMIT_REACHED, USER_DECLINED, tool_status_text,
+};
 use crate::tools::{self, Modules, ToolSpec};
 use serde_json::{Map, Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -30,10 +34,10 @@ fn spec_size(t: &ToolSpec) -> usize {
 }
 
 fn load_tools_spec() -> ToolSpec {
-    ToolSpec {
-        name: LOAD_TOOLS.into(),
-        description: "Loads MCP tools from the list in the system prompt. Call them in your next reply; nothing else is needed in between. They stay loaded for the rest of the session.".into(),
-        schema: json!({
+    ToolSpec::with_schema(
+        LOAD_TOOLS,
+        "Loads MCP tools from the list in the system prompt. Call them in your next reply; nothing else is needed in between. They stay loaded for the rest of the session.",
+        r#"{
             "type": "object",
             "properties": {
                 "names": {
@@ -43,9 +47,11 @@ fn load_tools_spec() -> ToolSpec {
                 }
             },
             "required": ["names"]
-        }),
-    }
+        }"#,
+    )
 }
+
+const HELD_MARK: &str = "\n\nThese MCP tools are not loaded yet.";
 
 /// The system prompt's list of held-back tools: each name with the first
 /// sentence of its description.
@@ -69,12 +75,30 @@ fn held_section(held: &[ToolSpec]) -> String {
     )
 }
 
+/// The text of a prompt the user typed, or `None` for any other message:
+/// notes axio adds (hooks, interruptions, summaries) are bracketed or
+/// tagged, and the user's text is not. Out of line, as replay and
+/// `prompts` each took a copy.
+#[inline(never)]
+pub(crate) fn prompt_text(m: &Message) -> Option<&str> {
+    let Message::User { content } = m else {
+        return None;
+    };
+    if content
+        .iter()
+        .any(|b| matches!(b, Block::ToolResult { .. }))
+    {
+        return None;
+    }
+    let text = content.iter().find_map(|b| match b {
+        Block::Text { text } => Some(text.as_str()),
+        _ => None,
+    })?;
+    (!text.starts_with('[') && !text.starts_with('<')).then_some(text)
+}
+
 /// Sent with the last tool results a turn limit allows.
 pub const TURN_LIMIT_NOTE: &str = "[axio] You have reached your turn limit. Do not call any more tools; reply now with your final answer from what you have found.";
-
-/// A file a turn changed: the index of the user message whose turn it
-/// was, the path, and its bytes before (`None`: the turn created it).
-type FileChange = (usize, PathBuf, Option<Vec<u8>>);
 
 /// How fast the model answers: output tokens over the time from the first
 /// streamed token to the end of each reply, and the wait for that token.
@@ -130,6 +154,8 @@ pub struct Agent {
     pub ultra: bool,
     pub cwd: PathBuf,
     pub system: String,
+    /// Git snapshot to insert at the end of the base prompt on the first turn.
+    pub(crate) git_context: Option<(bool, usize)>,
     pub messages: Vec<Message>,
     pub session: Option<Session>,
     /// Context size after the latest reply, in tokens.
@@ -157,9 +183,6 @@ pub struct Agent {
     pub fast_refused: AtomicBool,
     /// The provider refused web search in this session.
     search_refused: AtomicBool,
-    /// Files the latest turn wrote or edited, with what they held before
-    /// (`None`: the turn created them), for /undo.
-    changed: std::sync::Mutex<Vec<(PathBuf, Option<Vec<u8>>)>>,
     /// When tools may run without asking.
     permissions: std::sync::Mutex<crate::permissions::Permissions>,
     /// Where "always in this project" saves rules: the user's axio home and
@@ -170,11 +193,9 @@ pub struct Agent {
     session_speed: std::sync::Mutex<Speed>,
     /// What this session's model calls, and its sub-agents', have cost.
     spend: std::sync::Mutex<crate::cost::Spend>,
-    /// Every file Write and Edit changed, with the index of the user
-    /// message whose turn changed it and what it held before, for /rewind.
-    file_log: std::sync::Mutex<Vec<FileChange>>,
-    /// The index of the user message the running turn answers.
-    turn_at: std::sync::atomic::AtomicUsize,
+    /// Each change Write and Edit made, by call, for /undo, /rewind and
+    /// review; the session file keeps them too.
+    pub(crate) changes: std::sync::Mutex<crate::changes::Log>,
     /// Images MCP tools returned in this round, sent after the results.
     tool_images: std::sync::Mutex<Vec<Block>>,
     mcp: Arc<Mcp>,
@@ -188,7 +209,12 @@ pub struct Agent {
     pub scope: Option<Arc<crate::scope::Scope>>,
     /// MCP tools held back until the model loads them (see `set_tools`).
     held: Vec<ToolSpec>,
+    /// Where the held tools' section starts in `system`.
+    held_at: Option<usize>,
     complete: Arc<Complete>,
+    /// A test's scripted replies stand in for the provider.
+    #[cfg(test)]
+    scripted: bool,
 }
 
 /// How often one turn sends a paused reply back before it gives up.
@@ -222,6 +248,7 @@ impl Agent {
             ultra: false,
             cwd,
             system,
+            git_context: None,
             messages: Vec::new(),
             session: None,
             context: 0,
@@ -234,7 +261,10 @@ impl Agent {
             subagents: None,
             tools: tools::specs(),
             held: Vec::new(),
+            held_at: None,
             complete: Arc::new(provider::complete),
+            #[cfg(test)]
+            scripted: false,
             max_retries: 4,
             retry_unit: Duration::from_secs(1),
             max_turns: None,
@@ -244,10 +274,8 @@ impl Agent {
             fast: false,
             fast_refused: AtomicBool::new(false),
             search_refused: AtomicBool::new(false),
-            changed: Default::default(),
             tool_images: Default::default(),
-            file_log: Default::default(),
-            turn_at: Default::default(),
+            changes: Default::default(),
             spend: Default::default(),
             turn_speed: Default::default(),
             session_speed: Default::default(),
@@ -270,10 +298,27 @@ impl Agent {
         self.held = mcp.specs.clone();
         if !self.held.is_empty() {
             self.tools.push(load_tools_spec());
+        }
+        self.write_held();
+        self.mcp = Arc::new(mcp);
+    }
+
+    /// Replaces the held tools' section at the end of the system prompt,
+    /// and only that, even when the prompt quotes its heading.
+    fn write_held(&mut self) {
+        if let Some(i) = self.held_at.take()
+            && self
+                .system
+                .get(i..)
+                .is_some_and(|s| s.starts_with(HELD_MARK))
+        {
+            self.system.truncate(i);
+        }
+        if !self.held.is_empty() {
+            self.held_at = Some(self.system.len());
             self.system.push_str("\n\n");
             self.system.push_str(&held_section(&self.held));
         }
-        self.mcp = Arc::new(mcp);
     }
 
     /// Holds servers that are still starting. The first request joins them.
@@ -291,6 +336,21 @@ impl Agent {
     /// take servers that have finished since.
     pub fn join_mcp(&mut self, ui: &mut dyn FrontEnd) {
         self.settle_mcp(ui, true);
+    }
+
+    /// Changes the tools available for this session.
+    pub fn set_mcp_enabled(
+        &mut self,
+        config: &crate::mcp::ServerConfig,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let mcp = Arc::get_mut(&mut self.mcp).ok_or("MCP servers are in use")?;
+        if let Some(connecting) = &mut self.connecting {
+            connecting.cancel(&config.name);
+        }
+        mcp.set_enabled(config, enabled);
+        self.sync_held();
+        Ok(())
     }
 
     /// Servers that finished in the background, without waiting. `true` while
@@ -359,18 +419,8 @@ impl Agent {
     /// servers that have connected so far.
     fn sync_held(&mut self) {
         let specs = self.mcp.specs.clone();
-        if self.held.len() == specs.len()
-            && self
-                .held
-                .iter()
-                .zip(&specs)
-                .all(|(a, b)| a.name == b.name && a.description == b.description)
-        {
+        if self.held == specs {
             return;
-        }
-        const MARK: &str = "\n\nThese MCP tools are not loaded yet.";
-        if let Some(i) = self.system.find(MARK) {
-            self.system.truncate(i);
         }
         self.tools.retain(|t| t.name != LOAD_TOOLS);
         self.held = specs;
@@ -380,9 +430,8 @@ impl Agent {
                 Some(i) => self.tools.insert(i, spec),
                 None => self.tools.push(spec),
             }
-            self.system.push_str("\n\n");
-            self.system.push_str(&held_section(&self.held));
         }
+        self.write_held();
     }
 
     /// The held-back MCP tools the conversation has loaded or called,
@@ -530,7 +579,13 @@ impl Agent {
                 format!("--permission-mode bypassPermissions, or {rule}")
             };
             return Some(format!(
-                "not run: {name} needs permission and there is no one to ask; the user can allow it with {how}"
+                concat!(
+                    tool_status_text!(NOT_RUN_PREFIX),
+                    " {}",
+                    tool_status_text!(PERMISSION_WITHOUT_PROMPT),
+                    " the user can allow it with {}"
+                ),
+                name, how
             ));
         }
         #[derive(Clone)]
@@ -589,7 +644,7 @@ impl Agent {
                 add(r);
                 None
             }
-            Some(Act::No) | None => Some("the user declined this call".into()),
+            Some(Act::No) | None => Some(USER_DECLINED.into()),
         }
     }
 
@@ -650,6 +705,17 @@ impl Agent {
         f: impl Fn(&Request, &mut dyn FnMut(Delta)) -> Result<Reply, String> + Send + Sync + 'static,
     ) {
         self.complete = Arc::new(f);
+        self.scripted = true;
+    }
+
+    /// The line naming `ax setup` when a turn needs a key the model's
+    /// provider does not have.
+    pub fn sign_in_hint(&self) -> Option<String> {
+        #[cfg(test)]
+        if self.scripted {
+            return None;
+        }
+        crate::first_run::hint(&self.model.provider)
     }
 
     pub fn tool_names(&self) -> Vec<&str> {
@@ -700,7 +766,7 @@ impl Agent {
         let ask = format!("<page>\n{text}\n</page>\n\nQuestion: {prompt}");
         let reply = self.call(
             DIGEST_SYSTEM,
-            vec![Message::user_text(ask)],
+            &Arc::new(vec![Message::user_text(ask)]),
             Vec::new(),
             false,
             model.as_ref(),
@@ -743,7 +809,34 @@ impl Agent {
     /// The files the latest turn wrote or edited, with what they held
     /// before (`None`: the turn created them).
     pub fn changed_files(&self) -> Vec<(PathBuf, Option<Vec<u8>>)> {
-        self.changed.lock().map(|c| c.clone()).unwrap_or_default()
+        (self.log().latest().into_iter())
+            .filter_map(|g| Some((g.bytes().ok()?.map(<[u8]>::to_vec), g.path)))
+            .map(|(b, p)| (p, b))
+            .collect()
+    }
+
+    fn log(&self) -> std::sync::MutexGuard<'_, crate::changes::Log> {
+        self.changes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The records without a lock, which `&mut self` makes needless.
+    fn log_mut(&mut self) -> &mut crate::changes::Log {
+        self.changes.get_mut().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Writes the records made since the last call to the session file.
+    fn save_changes(&mut self) -> Result<(), String> {
+        let want = self.session.is_some();
+        let lines = self.log_mut().unsaved(want);
+        match &mut self.session {
+            Some(s) if !lines.is_empty() => s.write_line(&lines),
+            _ => Ok(()),
+        }
+    }
+
+    /// How many files the latest turn wrote or edited, without copying them.
+    pub fn changed_file_count(&self) -> usize {
+        self.log().latest().len()
     }
 
     /// Compaction starts at 85% of the window, or AXIO_COMPACT_AT tokens.
@@ -774,7 +867,7 @@ impl Agent {
     fn call(
         &self,
         system: &str,
-        messages: Vec<Message>,
+        messages: &Arc<Vec<Message>>,
         tools: Vec<ToolSpec>,
         stream: bool,
         side: Option<&Model>,
@@ -785,7 +878,7 @@ impl Agent {
             let mut shown = false;
             let err = match self.call_once(
                 system,
-                messages.clone(),
+                Arc::clone(messages),
                 tools.clone(),
                 stream,
                 side,
@@ -860,7 +953,7 @@ impl Agent {
     fn call_once(
         &self,
         system: &str,
-        messages: Vec<Message>,
+        messages: Arc<Vec<Message>>,
         tools: Vec<ToolSpec>,
         stream: bool,
         side: Option<&Model>,
@@ -923,6 +1016,9 @@ impl Agent {
                     }
                 });
             });
+            // The history goes back before the reply arrives, so the turn
+            // can take it back without a copy.
+            drop(messages);
             let _ = tx.send(WorkerEvent::Done(result, first));
         });
         // A search shown as started, whose end has not come.
@@ -1036,15 +1132,21 @@ impl Agent {
     }
 
     /// Replaces the history with recent requests and a summary. Returns
-    /// whether there was anything to compact. `trigger` is "manual" or "auto".
-    pub fn compact(&mut self, trigger: &str, ui: &mut dyn FrontEnd) -> Result<bool, String> {
+    /// whether there was anything to compact. `trigger` is "manual" or "auto";
+    /// `instructions` are the user's, from `/compact <instructions>`.
+    pub fn compact(
+        &mut self,
+        trigger: &str,
+        instructions: &str,
+        ui: &mut dyn FrontEnd,
+    ) -> Result<bool, String> {
         if !compact::worthwhile(&self.messages) {
             return Ok(false);
         }
         let pre = self.hook(
             Hook::PreCompact,
             None,
-            json!({"trigger": trigger, "custom_instructions": ""}),
+            json!({"trigger": trigger, "custom_instructions": instructions}),
             ui,
         );
         if let Some(reason) = pre.block.or(pre.stop) {
@@ -1055,21 +1157,22 @@ impl Agent {
         }
         ui.event(Event::Notice("compacting the conversation…"));
         let mut instruction = compact::INSTRUCTION.to_string();
+        if !instructions.is_empty() {
+            instruction.push_str("\n\nThe user's instructions for this summary: ");
+            instruction.push_str(instructions);
+        }
         for c in pre.context {
             instruction.push_str("\n\n");
             instruction.push_str(&c);
         }
-        let prompt = format!(
-            "<transcript>\n{}</transcript>\n\n{instruction}",
-            compact::transcript(&self.messages),
-        );
+        let prompt = compact::prompt(&self.messages, &instruction);
         let side = self
             .compact_model
             .as_deref()
             .and_then(|m| self.side_model(m));
         let reply = self.call(
             SUMMARY_SYSTEM,
-            vec![Message::user_text(prompt)],
+            &Arc::new(vec![Message::user_text(prompt)]),
             Vec::new(),
             false,
             side.as_ref(),
@@ -1087,9 +1190,7 @@ impl Agent {
         let before = self.context.max(self.estimated_context());
         compact::apply(&mut self.messages, &summary);
         // Message indexes change; file changes before this point stay.
-        if let Ok(mut log) = self.file_log.lock() {
-            log.clear();
-        }
+        self.log_mut().compact();
         if let Some(s) = &mut self.session {
             s.compaction(&summary)?;
         }
@@ -1134,19 +1235,22 @@ impl Agent {
         let submit = self.hook(Hook::UserPromptSubmit, None, json!({"prompt": text}), ui);
         if let Some(reason) = submit.block.or(submit.stop) {
             ui.event(Event::Notice(&format!(
-                "prompt blocked by a hook: {reason}"
+                concat!("prompt ", tool_status_text!(HOOK_BLOCKED), ": {}"),
+                reason
             )));
             return Ok(());
         }
+        if let Some((trusted, offset)) = self.git_context.take()
+            && let Some(section) = crate::git::summary(&self.cwd, trusted)
+        {
+            self.system.insert_str(offset, &section);
+        }
         if self.context >= self.compact_at() {
-            match self.compact("auto", ui) {
+            match self.compact("auto", "", ui) {
                 Err(e) if e == ABORTED => return Err(e),
                 Err(e) => ui.event(Event::Notice(&format!("compaction failed: {e}"))),
                 Ok(_) => {}
             }
-        }
-        if let Ok(mut changed) = self.changed.lock() {
-            changed.clear();
         }
         if let Ok(mut s) = self.turn_speed.lock() {
             *s = Speed::default();
@@ -1171,8 +1275,8 @@ impl Agent {
             });
         }
         self.push(Message::User { content })?;
-        self.turn_at
-            .store(self.messages.len() - 1, Ordering::Relaxed);
+        let at = self.messages.len() - 1;
+        self.log_mut().prompt(at);
         let result = self.run_turn(ui);
         if matches!(&result, Err(e) if e == ABORTED) {
             self.push(Message::user_text(compact::INTERRUPTED))?;
@@ -1189,6 +1293,9 @@ impl Agent {
             // Servers that are still connecting are joined here, once, up to
             // the cap. Later rounds only take what has finished since.
             self.settle_mcp(ui, true);
+            if rounds == 0 && Arc::get_mut(&mut self.mcp).is_some_and(Mcp::refresh) {
+                self.sync_held();
+            }
             // A paused reply goes back as the last message, with nothing
             // after it.
             let resumed = std::mem::take(&mut resuming);
@@ -1198,14 +1305,17 @@ impl Agent {
                     self.push(Message::user_text(note))?;
                 }
             }
-            let reply = self.call(
-                &self.system,
-                self.messages.clone(),
-                self.offered(),
-                true,
-                None,
-                ui,
-            )?;
+            let tools = self.offered();
+            // The worker borrows the history for the call rather than a
+            // copy of it, and gives it back when the call ends. A panic in
+            // the call (a front end's callback) puts it back before going
+            // on up, so a caller that catches the panic keeps it.
+            let history = Arc::new(std::mem::take(&mut self.messages));
+            let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.call(&self.system, &history, tools, true, None, ui)
+            }));
+            self.messages = Arc::try_unwrap(history).unwrap_or_else(|left| (*left).clone());
+            let reply = reply.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
             let (msg, stop, usage) = reply.into_message();
             self.context = usage.context();
             ui.event(Event::Usage(usage));
@@ -1222,7 +1332,7 @@ impl Agent {
                     .into_iter()
                     .map(|(id, _, _)| Block::ToolResult {
                         id,
-                        output: "not run: the turn limit was reached".into(),
+                        output: TURN_LIMIT_REACHED.into(),
                         is_error: true,
                     })
                     .collect();
@@ -1270,9 +1380,12 @@ impl Agent {
                 let mut input_path = None;
                 // A reply cut off at max_tokens can end inside a tool call.
                 let result = if stopped {
-                    Err("not run: the user stopped the turn".into())
+                    Err(SKIPPED_AFTER_STOP.into())
                 } else if let Some(reason) = &hook_stop {
-                    Err(format!("not run: a hook ended the turn ({reason})"))
+                    Err(format!(
+                        concat!(tool_status_text!(HOOK_ENDED_TURN_PREFIX), "{})"),
+                        reason
+                    ))
                 } else if !self.tools.iter().any(|t| t.name == name)
                     && !self.held.iter().any(|t| t.name == name)
                 {
@@ -1298,7 +1411,7 @@ impl Agent {
                     // The path as run, after any hook rewrote the input.
                     let (r, end, ran) = self.run_tool(&id, &name, input, ui);
                     input_path = ran["file_path"].as_str().map(String::from);
-                    stopped = matches!(&r, Err(e) if e.ends_with(tools::STOPPED));
+                    stopped = matches!(&r, Err(e) if e.ends_with(STOPPED));
                     hook_stop = end;
                     r
                 };
@@ -1350,13 +1463,19 @@ impl Agent {
                         .collect()
                 };
                 let outs = match (&hook_stop, stopped) {
-                    (Some(reason), _) => skip(format!("not run: a hook ended the turn ({reason})")),
-                    (None, true) => skip(format!("not run: {}", tools::STOPPED)),
+                    (Some(reason), _) => skip(format!(
+                        concat!(tool_status_text!(HOOK_ENDED_TURN_PREFIX), "{})"),
+                        reason
+                    )),
+                    (None, true) => skip(format!(
+                        concat!(tool_status_text!(NOT_RUN_PREFIX), " {}"),
+                        STOPPED
+                    )),
                     (None, false) => host.run_all(&plans, self.mcp.clone(), ui),
                 };
                 for ((slot, id, input, context, plan), done) in pending.into_iter().zip(outs) {
                     let out = self.subagent_stop(&host, &id, &plan, done, ui);
-                    stopped = stopped || matches!(&out, Err(e) if e.ends_with(tools::STOPPED));
+                    stopped = stopped || matches!(&out, Err(e) if e.ends_with(STOPPED));
                     let (out, end) = self.post_tool(&id, "Agent", &input, out, context, ui);
                     hook_stop = hook_stop.or(end);
                     let (output, is_error) = match out {
@@ -1392,6 +1511,7 @@ impl Agent {
                     text: format!("[The user wrote this while you were working:]\n{text}"),
                 });
             }
+            self.save_changes()?;
             self.push(Message::User { content: results })?;
             if stopped {
                 return Err(ABORTED.into());
@@ -1404,62 +1524,20 @@ impl Agent {
         }
     }
 
-    /// One tool call with its PreToolUse and PostToolUse hooks. Returns the
-    /// result and, when a hook ended the turn, its reason.
-    /// Keeps a file's contents from before this turn first changed it.
-    fn remember_original(&self, input: &Value) {
-        let Some(path) = input["file_path"]
-            .as_str()
-            .map(|p| tools::resolve(&self.cwd, p))
-        else {
-            return;
-        };
-        let at = self.turn_at.load(Ordering::Relaxed);
-        if let Ok(mut log) = self.file_log.lock()
-            && !log.iter().any(|(i, p, _)| *i == at && *p == path)
-        {
-            log.push((at, path.clone(), std::fs::read(&path).ok()));
-        }
-        if let Ok(mut changed) = self.changed.lock()
-            && !changed.iter().any(|(p, _)| *p == path)
-        {
-            let before = std::fs::read(&path).ok();
-            changed.push((path, before));
-        }
-    }
-
-    /// Puts back the files the latest turn wrote or edited, and tells the
-    /// model. Returns what was restored (`true`) or removed (`false`).
     /// The user's own prompts in the conversation, oldest first, with the
     /// index of the message each is in.
     pub fn prompts(&self) -> Vec<(usize, String)> {
-        self.messages
-            .iter()
-            .enumerate()
-            .filter_map(|(i, m)| match m {
-                Message::User { content }
-                    if !content
-                        .iter()
-                        .any(|b| matches!(b, Block::ToolResult { .. })) =>
-                {
-                    let text = content.iter().find_map(|b| match b {
-                        Block::Text { text } => Some(text.clone()),
-                        _ => None,
-                    })?;
-                    // Notes axio adds (hooks, interruptions, summaries) are
-                    // bracketed or tagged; the user's text is not.
-                    (!text.starts_with('[') && !text.starts_with('<')).then_some((i, text))
-                }
-                _ => None,
-            })
+        (self.messages.iter().enumerate())
+            .filter_map(|(i, m)| Some((i, prompt_text(m)?.to_string())))
             .collect()
     }
 
     /// Goes back to just before message `at`, which must be one of
     /// `prompts`: the conversation is cut there (and the session records
     /// it), and with `files` every file Write and Edit changed since is put
-    /// back. Returns the prompt, to edit and send again, and what was
-    /// restored (`true`) or removed (`false`).
+    /// back. A file that changed since its turn refuses the whole rewind,
+    /// before anything is cut or written. Returns the prompt, to edit and
+    /// send again, and what was restored (`true`) or removed (`false`).
     #[allow(clippy::type_complexity)]
     pub fn rewind(
         &mut self,
@@ -1477,50 +1555,31 @@ impl Agent {
             .unwrap_or(&text)
             .to_string();
         let mut restored = Vec::new();
-        let later: Vec<FileChange> = {
-            let mut log = self.file_log.lock().map_err(|e| e.to_string())?;
-            let (mut later, mut kept): (Vec<_>, Vec<_>) =
-                log.drain(..).partition(|(i, ..)| *i >= at);
-            if !files {
-                // The files stay as the cut turns left them: those changes
-                // now count as made just before `at`, so a deeper rewind
-                // can still put them back.
-                for e in &mut later {
-                    e.0 = at;
-                }
-                kept.append(&mut later);
-            }
-            *log = kept;
-            later
-        };
         if files {
-            // The first record of each file since `at` holds what it was then.
-            let mut seen: Vec<PathBuf> = Vec::new();
-            for (_, path, before) in later {
-                if seen.contains(&path) {
-                    continue;
+            let groups = self.log_mut().since(at);
+            // Every file is checked before any is written; a retry after a
+            // failed write finds the ones already put back done.
+            for write in [false, true] {
+                let refused: Vec<String> = (groups.iter())
+                    .filter_map(|g| {
+                        let put = (g.bytes()).and_then(|b| {
+                            crate::changes::replace(&g.path, g.expected, g.file, b, write)
+                        });
+                        Some(format!("{} {}", g.path.display(), put.err()?))
+                    })
+                    .collect();
+                if !refused.is_empty() {
+                    return Err(format!("not rewound: {}", refused.join("; ")));
                 }
-                seen.push(path.clone());
-                let result = match &before {
-                    Some(bytes) => std::fs::write(&path, bytes),
-                    None => std::fs::remove_file(&path).or_else(|e| {
-                        if e.kind() == std::io::ErrorKind::NotFound {
-                            Ok(())
-                        } else {
-                            Err(e)
-                        }
-                    }),
-                };
-                result.map_err(|e| format!("{}: {e}", path.display()))?;
-                restored.push((path, before.is_some()));
+            }
+            for g in groups {
+                restored.push((g.path, g.before != Base::Absent));
             }
         }
+        self.log_mut().rewind(at, files);
         self.messages.truncate(at);
         if let Some(s) = &mut self.session {
-            s.rewind(at)?;
-        }
-        if let Ok(mut changed) = self.changed.lock() {
-            changed.clear();
+            s.rewind(at, files)?;
         }
         self.context = self.estimated_context();
         Ok((text, restored))
@@ -1528,43 +1587,118 @@ impl Agent {
 
     /// Files Write and Edit changed since message `at`.
     pub fn files_changed_since(&self, at: usize) -> Vec<PathBuf> {
-        let mut paths: Vec<PathBuf> = Vec::new();
-        if let Ok(log) = self.file_log.lock() {
-            for (i, p, _) in log.iter() {
-                if *i >= at && !paths.contains(p) {
-                    paths.push(p.clone());
-                }
-            }
-        }
-        paths
+        self.log().since(at).into_iter().map(|g| g.path).collect()
     }
 
-    pub fn undo(&mut self) -> Result<Vec<(PathBuf, bool)>, String> {
-        let changed = std::mem::take(&mut *self.changed.lock().map_err(|e| e.to_string())?);
-        if changed.is_empty() {
-            return Err("nothing to undo: the last turn wrote or edited no files".into());
+    /// Drops /undo and /rewind file state. A fork is a new session, so it
+    /// must not put the parent's files back.
+    pub fn detach_edits(&mut self) {
+        *self.log_mut() = Default::default();
+    }
+
+    /// The files turn `at` (an index from `prompts`) changed, one row each,
+    /// for a front end's review: Write and Edit calls, not commands.
+    pub fn turn_changes(&self, at: usize) -> Vec<TurnFile> {
+        self.log().turn(at).into_iter().map(|g| g.file()).collect()
+    }
+
+    /// What `path` held before turn `at`, and what it holds now, for a
+    /// front end to diff (`None`: absent).
+    #[allow(clippy::type_complexity)]
+    pub fn turn_file(
+        &self,
+        at: usize,
+        path: &Path,
+    ) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>), Refusal> {
+        let g = self.log().turn(at).into_iter().find(|g| g.path == path);
+        let before = g.ok_or(Refusal::NotKept)?.old()?.map(<[u8]>::to_vec);
+        Ok((before, std::fs::read(path).ok()))
+    }
+
+    /// The one write path for a review: puts `bytes` in `path` (`None`
+    /// removes it), a file turn `of` changed, only while it is still the
+    /// file the turn left and hashes to `expected`, its
+    /// `TurnFile::expected`. A path no record lists is refused. Already
+    /// holding `bytes` is not an error. A write is recorded, so a rewind past
+    /// it still puts back what it replaced. Returns the file's new hash.
+    pub fn put_file(
+        &mut self,
+        of: usize,
+        path: &Path,
+        expected: Option<Hash>,
+        bytes: Option<&[u8]>,
+    ) -> Result<Option<Hash>, Refusal> {
+        let file = match self.log_mut().turn(of).iter().find(|g| g.path == path) {
+            None => return Err(Refusal::NotInTurn),
+            Some(g) if g.remote => return Err(Refusal::Remote),
+            Some(g) => g.file,
+        };
+        self.write_back(of, path, expected, file, bytes)?;
+        Ok(bytes.map(crate::crypto::sha256))
+    }
+
+    /// Writes back a file of turn `of` that the last record left as `file`,
+    /// saying whether it wrote.
+    fn write_back(
+        &mut self,
+        of: usize,
+        path: &Path,
+        expected: Option<Hash>,
+        file: Option<crate::changes::FileId>,
+        bytes: Option<&[u8]>,
+    ) -> Result<bool, Refusal> {
+        let Some(old) = crate::changes::replace(path, expected, file, bytes, true)? else {
+            return Ok(false);
+        };
+        let at = self.messages.len().saturating_sub(1);
+        self.log_mut().review(of, at, path, old, bytes);
+        self.save_changes().map_err(Refusal::Io)?;
+        Ok(true)
+    }
+
+    /// Continues the session in `path`: its history, its file changes, and
+    /// new lines appended to it. Kept out of line: at opt-level 3 each of
+    /// its callers took a copy.
+    #[inline(never)]
+    pub fn resume(&mut self, path: PathBuf) -> Result<(), String> {
+        let (messages, log) = crate::session::load_all(&path)?;
+        self.session = Some(Session::open(path)?);
+        self.messages = messages;
+        *self.log_mut() = log;
+        Ok(())
+    }
+
+    /// Puts back the files the latest turn wrote or edited, or only `only`,
+    /// and tells the model. A file that changed since the turn is refused
+    /// and named. Returns what was restored (`true`) or removed (`false`);
+    /// after a failure, /undo again does the rest.
+    pub fn undo(&mut self, only: Option<&Path>) -> Result<Vec<(PathBuf, bool)>, String> {
+        let (at, mut groups) = {
+            let log = self.log_mut();
+            (log.at, log.latest())
+        };
+        groups.retain(|g| only.is_none_or(|p| g.path == p));
+        if groups.is_empty() {
+            return Err(match only {
+                Some(p) => format!(
+                    "nothing to undo: the last turn did not write or edit {}",
+                    p.display()
+                ),
+                None => "nothing to undo: the last turn wrote or edited no files".into(),
+            });
         }
-        // Try every file; keep the ones that failed so /undo can be retried.
-        let (mut done, mut failed, mut errors) = (Vec::new(), Vec::new(), Vec::new());
-        for (path, before) in changed.into_iter().rev() {
-            let result = match &before {
-                Some(bytes) => std::fs::write(&path, bytes),
-                None => std::fs::remove_file(&path).or_else(|e| {
-                    if e.kind() == std::io::ErrorKind::NotFound {
-                        Ok(())
-                    } else {
-                        Err(e)
-                    }
-                }),
-            };
-            match result {
-                Ok(()) => done.push((path, before.is_some())),
-                Err(e) => {
-                    errors.push(format!("{}: {e}", path.display()));
-                    failed.push((path, before));
-                }
+        let (mut done, mut errors) = (Vec::new(), Vec::new());
+        for g in groups.iter().rev() {
+            match g
+                .bytes()
+                .and_then(|b| self.write_back(at, &g.path, g.expected, g.file, b))
+            {
+                Ok(true) => done.push((g.path.clone(), g.before != Base::Absent)),
+                Ok(false) => {}
+                Err(e) => errors.push(format!("{} {e}", g.path.display())),
             }
         }
+        let errors = errors.join("; ");
         if !done.is_empty() {
             let names: Vec<String> = done.iter().map(|(p, _)| p.display().to_string()).collect();
             let mut note = format!(
@@ -1572,26 +1706,21 @@ impl Agent {
                 names.join(", ")
             );
             if !errors.is_empty() {
-                note.push_str(&format!(
-                    " These could not be put back: {}.",
-                    errors.join("; ")
-                ));
+                note.push_str(&format!(" These could not be put back: {errors}."));
             }
             note.push(']');
             self.push(Message::user_text(note))?;
         }
-        if !failed.is_empty() {
-            failed.reverse();
-            if let Ok(mut changed) = self.changed.lock() {
-                *changed = failed;
+        match (done.len(), errors.is_empty()) {
+            (0, true) => {
+                Err("nothing to undo: the last turn's files are already as they were".into())
             }
-            return Err(format!(
-                "restored {} file(s); could not put back: {} (run /undo again once fixed)",
-                done.len(),
-                errors.join("; ")
-            ));
+            (_, true) => Ok(done),
+            (0, false) => Err(format!("{errors}; not undone")),
+            (n, false) => Err(format!(
+                "restored {n} file(s); could not put back: {errors} (run /undo again once fixed)"
+            )),
         }
-        Ok(done)
     }
 
     /// SubagentStop: a hook that blocks sends the sub-agent back to work in
@@ -1610,7 +1739,7 @@ impl Agent {
             let Some(session) = done.session.clone() else {
                 return done.result;
             };
-            if matches!(&done.result, Err(e) if e.ends_with(tools::STOPPED)) {
+            if matches!(&done.result, Err(e) if e.ends_with(STOPPED)) {
                 return done.result;
             }
             let o = self.hook(
@@ -1659,7 +1788,10 @@ impl Agent {
         let pre = self.hook(Hook::PreToolUse, Some(name), fields, ui);
         if let Some(reason) = pre.stop {
             return Err((
-                Err(format!("not run: a hook ended the turn ({reason})")),
+                Err(format!(
+                    concat!(tool_status_text!(HOOK_ENDED_TURN_PREFIX), "{})"),
+                    reason
+                )),
                 Some(reason),
                 input,
             ));
@@ -1668,9 +1800,10 @@ impl Agent {
             input = changed;
         }
         let refusal = match (pre.block, pre.permission) {
-            (Some(reason), _) | (_, Some(Permission::Deny(reason))) => {
-                Some(format!("blocked by a hook: {reason}"))
-            }
+            (Some(reason), _) | (_, Some(Permission::Deny(reason))) => Some(format!(
+                concat!(tool_status_text!(HOOK_BLOCKED), ": {}"),
+                reason
+            )),
             (None, Some(Permission::Allow)) => None,
             (None, None) => self.check_permission(name, &input, ui),
             (None, Some(Permission::Ask(reason))) => {
@@ -1685,7 +1818,7 @@ impl Agent {
                     .or(input["description"].as_str())
                     .unwrap_or("");
                 (!ui.confirm(&format!("Allow {name} {summary}{why}?")))
-                    .then(|| format!("the user declined this call{why}"))
+                    .then(|| format!(concat!(tool_status_text!(USER_DECLINED), "{}"), why))
             }
         };
         Ok((input, refusal, pre.context))
@@ -1714,7 +1847,10 @@ impl Agent {
             ui,
         );
         if let Some(reason) = post.block {
-            extra.push(format!("[PostToolUse hook] {reason}"));
+            extra.push(format!(
+                concat!(tool_status_text!(POST_TOOL_USE_MARKER), " {}"),
+                reason
+            ));
         }
         extra.extend(post.context);
         if !extra.is_empty() {
@@ -1763,11 +1899,16 @@ impl Agent {
                     name,
                     input: &input,
                 });
-                if matches!(name, "Write" | "Edit") && !self.mcp.owns(name) {
-                    self.remember_original(&input);
-                }
+                // What the file held, to record the call's change after it.
+                let touched = (matches!(name, "Write" | "Edit") && !self.mcp.owns(name))
+                    .then(|| input["file_path"].as_str())
+                    .flatten()
+                    .map(|p| tools::resolve(&self.cwd, p))
+                    .map(|p| (std::fs::read(&p).ok(), p));
+                let mut remote = false;
                 let r = if let Some((r, images)) = ui.remote_tool(name, &input) {
                     self.keep_images(images);
+                    remote = true;
                     r
                 } else if self.mcp.owns(name) {
                     let (r, images) = self.mcp.call(name, &input, &mut || ui.interrupted());
@@ -1791,10 +1932,18 @@ impl Agent {
                     }
                     result
                 };
+                if let Some((old, path)) = touched
+                    && (!remote || r.is_ok())
+                {
+                    self.log().record(id, path, old, remote);
+                }
                 let prompt = input["prompt"].as_str().filter(|p| !p.trim().is_empty());
                 let r = match (name, r, prompt) {
                     ("WebFetch", Ok(page), Some(prompt)) => match self.digest(&page, prompt, ui) {
-                        Err(e) if e == ABORTED => Err(format!("not finished: {}", tools::STOPPED)),
+                        Err(e) if e == ABORTED => Err(format!(
+                            concat!(tool_status_text!(NOT_FINISHED_PREFIX), " {}"),
+                            STOPPED
+                        )),
                         Err(e) => Ok(format!(
                             "{page}\n\n[answering the prompt failed ({e}); this is the whole page]"
                         )),
@@ -1882,6 +2031,9 @@ impl Agent {
         }
     }
 }
+
+#[cfg(test)]
+mod wire_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2537,7 +2689,7 @@ mod tests {
         });
         agent.prompt("go", &mut Log::default()).unwrap();
         std::fs::set_permissions(&b, std::fs::Permissions::from_mode(0o444)).unwrap();
-        let err = agent.undo().unwrap_err();
+        let err = agent.undo(None).unwrap_err();
         assert!(err.contains("b.txt") && err.contains("restored 1"), "{err}");
         assert_eq!(
             std::fs::read_to_string(&a).unwrap(),
@@ -2546,12 +2698,36 @@ mod tests {
         );
         std::fs::set_permissions(&b, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(
-            agent.undo().unwrap(),
+            agent.undo(None).unwrap(),
             [(b.clone(), true)],
             "retry does the rest"
         );
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "b1");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fork_drops_the_parent_undo_and_rewind_log() {
+        let mut agent = Agent::new(
+            crate::provider::Model::parse("stub/test"),
+            PathBuf::from("/w"),
+            String::new(),
+        );
+        let dir = std::env::temp_dir().join(format!("axio-fork-undo-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("edited.txt");
+        std::fs::write(&path, "new").unwrap();
+        agent
+            .log_mut()
+            .record("edit", path.clone(), Some(b"old".to_vec()), false);
+        assert_eq!(agent.changed_file_count(), 1);
+        assert_eq!(agent.changed_files().len(), 1);
+        assert_eq!(agent.files_changed_since(0), vec![path]);
+        std::fs::remove_dir_all(dir).unwrap();
+        agent.detach_edits();
+        assert_eq!(agent.changed_file_count(), 0);
+        assert!(agent.changed_files().is_empty());
+        assert!(agent.files_changed_since(0).is_empty());
     }
 
     #[test]
@@ -2600,7 +2776,7 @@ mod tests {
         agent.cwd = dir.clone();
         agent.prompt("go", &mut Log::default()).unwrap();
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "three\n");
-        let done = agent.undo().unwrap();
+        let done = agent.undo(None).unwrap();
         assert_eq!(done, [(b.clone(), false), (a.clone(), true)]);
         assert_eq!(
             std::fs::read_to_string(&a).unwrap(),
@@ -2616,7 +2792,7 @@ mod tests {
                 .text()
                 .contains("undid the file changes")
         );
-        assert!(agent.undo().is_err(), "only once");
+        assert!(agent.undo(None).is_err(), "only once");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2808,6 +2984,31 @@ mod tests {
     }
 
     #[test]
+    fn a_front_end_that_panics_mid_call_leaves_the_history() {
+        struct Panics;
+        impl FrontEnd for Panics {
+            fn event(&mut self, event: Event<'_>) {
+                if let Event::Waiting(_) = event {
+                    panic!("the front end failed");
+                }
+            }
+        }
+        let mut a = agent(|_, _| reply(vec![Block::Text { text: "ok".into() }], Stop::EndTurn, 1));
+        a.messages = vec![
+            Message::user_text("one"),
+            Message::Assistant {
+                content: vec![Block::Text { text: "two".into() }],
+            },
+        ];
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = a.prompt("three", &mut Panics);
+        }));
+        assert!(caught.is_err());
+        let texts: Vec<String> = a.messages.iter().map(Message::text).collect();
+        assert_eq!(texts, ["one", "two", "three"]);
+    }
+
+    #[test]
     fn compaction_estimate_counts_the_system_prompt() {
         let mut agent = agent(|req, _| {
             let text = if req.system == SUMMARY_SYSTEM {
@@ -2823,11 +3024,39 @@ mod tests {
         });
         agent.system = "s".repeat(40_000);
         agent.prompt("old", &mut Log::default()).unwrap();
-        assert!(agent.compact("manual", &mut Log::default()).unwrap());
+        assert!(agent.compact("manual", "", &mut Log::default()).unwrap());
         assert!(
             agent.context >= 10_000,
             "the system prompt still counts after compacting, got {}",
             agent.context
+        );
+    }
+
+    #[test]
+    fn compact_passes_the_users_instructions_to_the_summary_request() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let mut agent = agent(move |req, _| {
+            let text = if req.system == SUMMARY_SYSTEM {
+                seen.lock().unwrap().push(req.messages[0].text());
+                "<summary>old work</summary>"
+            } else {
+                "ok"
+            };
+            reply(vec![Block::Text { text: text.into() }], Stop::EndTurn, 10)
+        });
+        agent.prompt("old", &mut Log::default()).unwrap();
+        let focus = "focus on the parser";
+        assert!(agent.compact("manual", focus, &mut Log::default()).unwrap());
+        agent.prompt("newer", &mut Log::default()).unwrap();
+        assert!(agent.compact("manual", "", &mut Log::default()).unwrap());
+        let asked = asked.lock().unwrap();
+        let (with, bare) = (&asked[0], &asked[1]);
+        let (_, after) = with.split_once(compact::INSTRUCTION).unwrap();
+        assert!(after.contains(focus), "{after}");
+        assert!(
+            bare.ends_with(compact::INSTRUCTION),
+            "bare /compact asks as before"
         );
     }
 
@@ -3031,7 +3260,7 @@ mod tests {
         agent.effort = Some("high".into());
         agent.compact_model = Some("fast".into());
         agent.prompt("old", &mut Log::default()).unwrap();
-        assert!(agent.compact("manual", &mut Log::default()).unwrap());
+        assert!(agent.compact("manual", "", &mut Log::default()).unwrap());
         let models = models.lock().unwrap();
         assert_eq!(models[0], ("claude-opus-5-5".into(), Some("high".into())));
         assert_eq!(models[1], ("claude-haiku-4-5".into(), None));
@@ -3138,6 +3367,59 @@ mod tests {
                 .collect(),
             _ => Vec::new(),
         }
+    }
+
+    #[test]
+    fn mcp_tool_list_changes_between_user_turns() {
+        let mut config = crate::mcp::Config::default();
+        config.add(
+            &json!({"mcpServers": {"stub": {
+                "command": std::env::current_exe().unwrap(),
+                "args": ["--exact", "mcp::tests::stub_server", "--nocapture", "--quiet", "--test-threads=1"],
+                "env": {"AXIO_MCP_STUB": "1"}
+            }}}),
+            None,
+            std::path::Path::new("mcp.json"),
+        );
+        let old = "mcp__stub__echo";
+        let new = "mcp__stub__new";
+        let requests = std::sync::atomic::AtomicUsize::new(0);
+        let mut agent = agent(move |req, _| {
+            let requests = requests.fetch_add(1, Ordering::Relaxed) + 1;
+            match requests {
+                1 | 2 => {
+                    assert!(req.system.contains(old));
+                    assert!(!req.system.contains(new));
+                    if requests == 2 {
+                        assert_eq!(results(req), ["changed"]);
+                    }
+                }
+                _ => {
+                    assert!(!req.system.contains(old), "{}", req.system);
+                    assert!(req.system.contains("mcp__stub__new: 1"), "{}", req.system);
+                    assert!(!offered(req).iter().any(|name| name == old));
+                }
+            }
+            if requests == 1 {
+                reply(
+                    vec![Block::ToolCall {
+                        id: "change".into(),
+                        name: old.into(),
+                        input: json!({"change": true}),
+                    }],
+                    Stop::ToolUse,
+                    1,
+                )
+            } else {
+                reply(vec![Block::Text { text: "ok".into() }], Stop::EndTurn, 1)
+            }
+        });
+        let mcp = Mcp::start(&config, &agent.cwd);
+        agent.set_tools(Modules::default(), mcp);
+        let mut ui = Log::default();
+        agent.prompt("change", &mut ui).unwrap();
+        agent.prompt("next", &mut ui).unwrap();
+        agent.prompt("again", &mut ui).unwrap();
     }
 
     #[test]
@@ -3249,6 +3531,22 @@ mod tests {
     }
 
     #[test]
+    fn the_held_tool_list_replaces_only_its_own_section() {
+        let mut agent = agent(|_, _| reply(Vec::new(), Stop::EndTurn, 1));
+        // A custom system prompt may quote the heading of axio's own list.
+        agent.system = "Quote: \"\n\nThese MCP tools are not loaded yet.\"\n\n<project-instructions>Indent with tabs.</project-instructions>\n\nWorking directory: /w".into();
+        let custom = agent.system.clone();
+        agent.set_tools(Modules::default(), mcp_with(&[("mcp__a__one", 10)]));
+        agent.mcp = Arc::new(mcp_with(&[("mcp__b__two", 10)]));
+        agent.sync_held();
+        let system = &agent.system;
+        assert!(system.starts_with(&custom), "{system}");
+        assert!(system.contains("mcp__b__two"), "{system}");
+        assert!(!system.contains("mcp__a__one"), "{system}");
+        assert_eq!(system.matches("Call LoadTools").count(), 1, "{system}");
+    }
+
+    #[test]
     fn every_mcp_tool_waits_until_the_model_loads_it() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
@@ -3340,7 +3638,7 @@ mod tests {
         agent.fast = true;
         agent.compact_model = Some("fast".into());
         agent.prompt("old", &mut Log::default()).unwrap();
-        assert!(agent.compact("manual", &mut Log::default()).unwrap());
+        assert!(agent.compact("manual", "", &mut Log::default()).unwrap());
         assert_eq!(*seen.lock().unwrap(), [(false, true), (true, false)]);
     }
 
@@ -3394,7 +3692,7 @@ mod tests {
         agent.compact_model = Some("fast".into());
         agent.prompt("old", &mut Log::default()).unwrap();
         assert_eq!(agent.spent().label(), "~$0.60");
-        assert!(agent.compact("manual", &mut Log::default()).unwrap());
+        assert!(agent.compact("manual", "", &mut Log::default()).unwrap());
         // Haiku 4.5 (the fast model here): 0.10 + 0.05.
         assert_eq!(agent.spent().label(), "~$0.75");
     }
@@ -3453,11 +3751,20 @@ mod tests {
 
     #[test]
     fn output_speed_is_measured_from_the_first_token() {
-        let mut agent = agent(|_, on| {
+        use std::time::Instant;
+
+        // Sleep may overshoot under load. Bound the two intervals by the
+        // actual callback times, independently of the agent's clock readings.
+        let (tx, rx) = mpsc::channel();
+        let mut agent = agent(move |_, on| {
+            let entered = Instant::now();
             std::thread::sleep(Duration::from_millis(150));
+            let before = Instant::now();
             on(Delta::Text("he"));
+            let after = Instant::now();
             std::thread::sleep(Duration::from_millis(300));
             on(Delta::Text("llo"));
+            tx.send((entered, before, after, Instant::now())).unwrap();
             Ok(Reply {
                 content: vec![Block::Text {
                     text: "hello".into(),
@@ -3469,18 +3776,19 @@ mod tests {
                 },
             })
         });
+        let start = Instant::now();
         agent.prompt("go", &mut Log::default()).unwrap();
+        let end = Instant::now();
+        let (entered, before, after, last) = rx.try_recv().unwrap();
         let turn = agent.turn_speed();
+        assert_eq!(turn.tokens, 150);
         let rate = turn.rate().expect("enough tokens and time to measure");
-        assert!(
-            (350.0..=650.0).contains(&rate),
-            "about 150 tokens in 0.3s, got {rate}"
-        );
+        let slowest = 150.0 / (end - before).as_secs_f64();
+        let fastest = 150.0 / (last - after).as_secs_f64();
+        assert!((slowest..=fastest).contains(&rate), "{rate} tok/s");
         let first = turn.first_token().unwrap();
-        assert!(
-            (0.1..=0.4).contains(&first),
-            "about 0.15s to the first token, got {first}"
-        );
+        let wait = (before - entered).as_secs_f64()..=(after - start).as_secs_f64();
+        assert!(wait.contains(&first), "first token after {first}s");
         assert!(turn.label().unwrap().contains("tok/s"));
         assert_eq!(agent.session_speed().calls, 1);
         // A tiny reply is too short to time.
@@ -3694,7 +4002,7 @@ mod tests {
         agent.modules.websearch = true;
         agent.prompt("two", &mut Log::default()).unwrap();
         // A side job, here the summary for compaction, never searches.
-        assert!(agent.compact("manual", &mut Log::default()).unwrap());
+        assert!(agent.compact("manual", "", &mut Log::default()).unwrap());
         let mut p = agent.permissions();
         p.deny
             .push(crate::permissions::Rule::parse("WebSearch").unwrap());

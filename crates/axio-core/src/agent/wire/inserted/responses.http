@@ -1,0 +1,302 @@
+POST /responses HTTP/1.1
+accept-encoding: gzip
+content-length: 7402
+user-agent: ureq/3.5.1
+accept: */*
+host: 127.0.0.1:PORT
+authorization: Bearer t-wire
+content-type: application/json; charset=utf-8
+
+{
+  "model": "gpt-5.5",
+  "instructions": "You are \"axio\".\nBe brief ✓",
+  "input": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "Fix the \"parser\" in src/a.rs\nand run tests ✓ — naïve 😀 \u0001 </tag> \\ /"
+        },
+        {
+          "type": "input_image",
+          "image_url": "data:image/png;base64,iVBORw0KGgo="
+        },
+        {
+          "type": "input_text",
+          "text": ""
+        },
+        {
+          "type": "input_text",
+          "text": "second paragraph\ttab"
+        }
+      ]
+    },
+    {
+      "type": "reasoning",
+      "id": "rs_1",
+      "encrypted_content": "enc",
+      "summary": []
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "output_text",
+          "text": "I'll read it."
+        }
+      ]
+    },
+    {
+      "type": "function_call",
+      "call_id": "call_1",
+      "name": "Read",
+      "arguments": "{\"path\":\"src/a.rs\",\"limit\":20,\"z\":null,\"a\":[1.5,true]}"
+    },
+    {
+      "type": "function_call",
+      "call_id": "call_2",
+      "name": "Bash",
+      "arguments": "{\"command\":\"cargo test\""
+    },
+    {
+      "type": "function_call_output",
+      "call_id": "call_1",
+      "output": "fn main() {}\n// sixty lines\r\n"
+    },
+    {
+      "type": "function_call_output",
+      "call_id": "call_2",
+      "output": "error: test failed\n"
+    },
+    {
+      "type": "function_call",
+      "call_id": "call_3",
+      "name": "Odd",
+      "arguments": "[1,2]"
+    },
+    {
+      "type": "function_call_output",
+      "call_id": "call_3",
+      "output": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "and keep going"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "output_text",
+          "text": "It was "
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "output_text",
+          "text": "1916"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "output_text",
+          "text": ", in Petoskey."
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "next"
+        }
+      ]
+    }
+  ],
+  "tools": [
+    {
+      "type": "function",
+      "name": "Read",
+      "description": "Reads a file.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      }
+    },
+    {
+      "type": "function",
+      "name": "Bash",
+      "description": "Runs a command.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  ],
+  "tool_choice": "auto",
+  "stream": true,
+  "store": false,
+  "include": [
+    "reasoning.encrypted_content"
+  ],
+  "reasoning": {
+    "summary": "auto",
+    "effort": "xhigh"
+  }
+}
+=====
+POST /responses HTTP/1.1
+accept-encoding: gzip
+content-length: 6424
+user-agent: ureq/3.5.1
+accept: */*
+host: 127.0.0.1:PORT
+authorization: Bearer t-wire
+content-type: application/json; charset=utf-8
+
+{
+  "model": "gpt-5.5",
+  "instructions": "You write compaction summaries of a coding agent's session.",
+  "input": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "<transcript>\nUser: Fix the \"parser\" in src/a.rs\nand run tests ✓ — naïve 😀 \u0001 </tag> \\ /\n\nUser: [an image]\n\nUser: \n\nUser: second paragraph\ttab\n\nAssistant: I'll read it.\n\nAssistant called Read: {\"path\":\"src/a.rs\",\"limit\":20,\"z\":null,\"a\":[1.5,true]}\n\nAssistant called Bash: \"{\\\"command\\\":\\\"cargo test\\\"\"\n\nTool result: fn main() {}\n// sixty lines\r\n\n\nTool error: error: test failed\n\n\nAssistant called Odd: [1,2]\n\nTool result: éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé […]\n\nUser: and keep going\n\nAssistant: It was \n\nAssistant: 1916\n\nAssistant: , in Petoskey.\n\nUser: next\n\nAssistant: done\n\n</transcript>\n\nSummarize the transcript inside <summary></summary> tags. Include relevant information in the summary such that this conversation will be continued by a new context window without needing to redo work or be reprovided with relevant constraints or context. Be sure to preserve: (1) any difficulties or problems that came up, and how they were handled or resolved; (2) any possibilities, options, or approaches that were raised, tried, or set aside, and why; (3) anything that was asked for, decided, agreed, ruled out, or established as a preference, constraint, or boundary - stated exactly; (4) exactly where things stand now - what has been covered, settled, or completed so far; (5) anything still open, unresolved, promised, or expected to happen next; (6) specific details that would be hard to reconstruct - names, numbers, dates, exact wording, links or references - kept exactly. Be complete on these even at the cost of length; keep everything else concise. Weight the two voices differently: keep what the user said, asked for, shared, or established carefully and close to their own words; your own explanations and reasoning can be condensed much further, to what they concluded or produced - as long as nothing in the six items above is dropped. Do not call any tools while writing this summary; respond with text only."
+        }
+      ]
+    }
+  ],
+  "tools": [],
+  "tool_choice": "auto",
+  "stream": true,
+  "store": false,
+  "include": [
+    "reasoning.encrypted_content"
+  ],
+  "reasoning": {
+    "summary": "auto",
+    "effort": "xhigh"
+  }
+}
+=====
+POST /responses HTTP/1.1
+accept-encoding: gzip
+content-length: 1758
+user-agent: ureq/3.5.1
+accept: */*
+host: 127.0.0.1:PORT
+authorization: Bearer t-wire
+content-type: application/json; charset=utf-8
+
+{
+  "model": "gpt-5.5",
+  "instructions": "You are \"axio\".\nBe brief ✓",
+  "input": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "Fix the \"parser\" in src/a.rs\nand run tests ✓ — naïve 😀 \u0001 </tag> \\ /"
+        },
+        {
+          "type": "input_text",
+          "text": ""
+        },
+        {
+          "type": "input_text",
+          "text": "second paragraph\ttab"
+        },
+        {
+          "type": "input_text",
+          "text": "and keep going"
+        },
+        {
+          "type": "input_text",
+          "text": "next"
+        },
+        {
+          "type": "input_text",
+          "text": "This session was compacted. The user's recent requests are above, verbatim. Summary of the work so far:\n<summary>\nthe summary\n</summary>"
+        },
+        {
+          "type": "input_text",
+          "text": "after"
+        }
+      ]
+    }
+  ],
+  "tools": [
+    {
+      "type": "function",
+      "name": "Read",
+      "description": "Reads a file.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      }
+    },
+    {
+      "type": "function",
+      "name": "Bash",
+      "description": "Runs a command.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  ],
+  "tool_choice": "auto",
+  "stream": true,
+  "store": false,
+  "include": [
+    "reasoning.encrypted_content"
+  ],
+  "reasoning": {
+    "summary": "auto",
+    "effort": "xhigh"
+  }
+}

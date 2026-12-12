@@ -2,6 +2,7 @@
 //! and Grok Build share. A hook reads one JSON object on stdin and answers
 //! through its exit code and optional JSON on stdout.
 
+use crate::tool_status::HOOK_BLOCKED;
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -289,7 +290,7 @@ impl Outcome {
                     let reason = r.stderr.trim();
                     o.block.get_or_insert_with(|| {
                         if reason.is_empty() {
-                            "blocked by a hook".into()
+                            HOOK_BLOCKED.into()
                         } else {
                             reason.into()
                         }
@@ -328,10 +329,7 @@ impl Outcome {
             }
             if j["decision"] == "block" {
                 o.block.get_or_insert_with(|| {
-                    j["reason"]
-                        .as_str()
-                        .unwrap_or("blocked by a hook")
-                        .to_string()
+                    j["reason"].as_str().unwrap_or(HOOK_BLOCKED).to_string()
                 });
             }
             let specific = &j["hookSpecificOutput"];

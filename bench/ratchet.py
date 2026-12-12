@@ -6,9 +6,10 @@ A measure fails when its median in the report's head samples (bench/compare.py
 --out) is past held + slack. The measures with source "cargo test" are held
 by crates/axio/tests/golden.rs instead. With --base-ratchet, a held value or
 slack that went up, or a measure that went away, fails unless the measure
-carries a new "raised" reason. Prints a markdown table, appends it to
-$GITHUB_STEP_SUMMARY when set, and exits 1 on any failure. Python 3.9+
-standard library only.
+carries a new "raised" reason. A report compare.py stopped before its
+timed rounds (a size over held) is judged on the measures it took. Prints a
+markdown table, appends it to $GITHUB_STEP_SUMMARY when set, and exits 1 on
+any failure. Python 3.9+ standard library only.
 """
 import argparse
 import json
@@ -79,12 +80,16 @@ def main(argv=None):
     ap.add_argument("--base-ratchet", type=Path, help="the base branch's ratchet.json, if it has one")
     a = ap.parse_args(argv)
     measures = json.loads(a.ratchet.read_text())["measures"]
-    head = json.loads(a.report.read_text())["head"]
-    rows = check(measures, head)
+    report = json.loads(a.report.read_text())
+    head = report["head"]
+    taken = {k: m for k, m in measures.items() if k in head} if report.get("stopped") else measures
+    rows = check(taken, head)
     raised = []
     if a.base_ratchet and a.base_ratchet.is_file():
         raised = raised_without_reason(json.loads(a.base_ratchet.read_text())["measures"], measures)
     text = table(rows, raised)
+    if report.get("stopped"):
+        text += f"\nThe timed rounds did not run ({report['stopped']}), so only the measures taken are judged.\n"
     print(text)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:

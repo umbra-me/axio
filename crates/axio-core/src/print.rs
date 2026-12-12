@@ -5,6 +5,7 @@
 use crate::agent::Agent;
 use crate::front_end::{Event, FrontEnd};
 use crate::provider::Usage;
+use crate::tool_status::NOT_RUN_MARKER;
 use serde_json::{Value, json};
 use std::io::Write;
 
@@ -48,6 +49,12 @@ struct Lines<'a> {
 
 impl Lines<'_> {
     fn emit(&mut self, v: Value) {
+        #[cfg(feature = "ordered-json")]
+        let v = {
+            let mut v = v;
+            v.sort_all_objects();
+            v
+        };
         if writeln!(self.out, "{v}")
             .and_then(|_| self.out.flush())
             .is_err()
@@ -94,7 +101,7 @@ impl Lines<'_> {
         self.step(json!({"type": "tool_end", "ok": ok, "text": text}));
         if let Some((name, input)) = self.call.take()
             && !ok
-            && text.starts_with("not run:")
+            && text.starts_with(NOT_RUN_MARKER)
         {
             self.refused
                 .push(json!({"name": name, "input": input, "reason": text}));
@@ -174,6 +181,13 @@ pub fn run(
     }
     lines.emit(last);
     ok
+}
+
+/// A run stopped before its turn, such as one with no sign-in: the
+/// `error` object that ends either format, alone.
+pub fn stopped(model: &str, message: &str, out: &mut dyn Write) {
+    let last = json!({"type": "error", "model": model, "session": null, "message": message});
+    let _ = writeln!(out, "{last}").and_then(|_| out.flush());
 }
 
 #[cfg(test)]

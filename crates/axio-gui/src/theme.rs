@@ -78,6 +78,13 @@ pub struct Space {
     pub radius: Pixels,
     /// The width of a list row's leading label.
     pub gutter: Pixels,
+    pub composer_width: Pixels,
+    pub composer_radius: Pixels,
+    pub prompt_min: Pixels,
+    pub prompt_height: Pixels,
+    pub dialog_width: Pixels,
+    pub control: Pixels,
+    pub send_size: Pixels,
 }
 
 /// The tokens in use, as a GPUI global.
@@ -147,6 +154,13 @@ impl Theme {
                 xl: px(24.),
                 radius: px(6.),
                 gutter: px(52.),
+                composer_width: px(760.),
+                composer_radius: px(12.),
+                prompt_min: px(44.),
+                prompt_height: px(224.),
+                dialog_width: px(580.),
+                control: px(28.),
+                send_size: px(32.),
             },
         }
     }
@@ -197,6 +211,16 @@ mod tests {
                 assert!(contrast(c.text, bg) >= 4.5, "{mode:?} text");
                 assert!(contrast(c.muted, bg) >= 4.5, "{mode:?} muted");
                 assert!(contrast(c.error, bg) >= 4.5, "{mode:?} error");
+            }
+            // The diff view paints `text` (marks and line numbers) on these
+            // washes: accent or error at 16% over `surface`. Body text needs
+            // 4.5:1 on the composited colour, in both modes.
+            for wash in [c.accent.opacity(0.16), c.error.opacity(0.16)] {
+                let ground = c.surface.blend(wash);
+                assert!(
+                    contrast(c.text, ground) >= 4.5,
+                    "{mode:?} text on diff wash"
+                );
             }
         }
     }

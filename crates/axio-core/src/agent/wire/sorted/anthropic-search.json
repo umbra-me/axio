@@ -1,0 +1,321 @@
+{
+  "cache_control": {
+    "type": "ephemeral"
+  },
+  "max_tokens": 64000,
+  "messages": [
+    {
+      "content": [
+        {
+          "text": "Fix the \"parser\" in src/a.rs\nand run tests ✓ — naïve 😀 \u0001 </tag> \\ /",
+          "type": "text"
+        },
+        {
+          "source": {
+            "data": "iVBORw0KGgo=",
+            "media_type": "image/png",
+            "type": "base64"
+          },
+          "type": "image"
+        },
+        {
+          "text": "second paragraph\ttab",
+          "type": "text"
+        }
+      ],
+      "role": "user"
+    },
+    {
+      "content": [
+        {
+          "signature": "sig",
+          "thinking": "plan",
+          "type": "thinking"
+        },
+        {
+          "text": "I'll read it.",
+          "type": "text"
+        },
+        {
+          "id": "call_1",
+          "input": {
+            "a": [
+              1.5,
+              true
+            ],
+            "limit": 20,
+            "path": "src/a.rs",
+            "z": null
+          },
+          "name": "Read",
+          "type": "tool_use"
+        },
+        {
+          "id": "call_2",
+          "input": {},
+          "name": "Bash",
+          "type": "tool_use"
+        }
+      ],
+      "role": "assistant"
+    },
+    {
+      "content": [
+        {
+          "content": "fn main() {}\n// sixty lines\r\n",
+          "is_error": false,
+          "tool_use_id": "call_1",
+          "type": "tool_result"
+        },
+        {
+          "content": "error: test failed\n",
+          "is_error": true,
+          "tool_use_id": "call_2",
+          "type": "tool_result"
+        }
+      ],
+      "role": "user"
+    },
+    {
+      "content": [
+        {
+          "id": "call_3",
+          "input": {},
+          "name": "Odd",
+          "type": "tool_use"
+        }
+      ],
+      "role": "assistant"
+    },
+    {
+      "content": [
+        {
+          "content": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "is_error": false,
+          "tool_use_id": "call_3",
+          "type": "tool_result"
+        },
+        {
+          "text": "and keep going",
+          "type": "text"
+        }
+      ],
+      "role": "user"
+    },
+    {
+      "content": [
+        {
+          "id": "srv_1",
+          "input": {
+            "query": "q"
+          },
+          "name": "web_search",
+          "type": "server_tool_use"
+        },
+        {
+          "content": [],
+          "tool_use_id": "srv_1",
+          "type": "web_search_tool_result"
+        },
+        {
+          "text": "It was ",
+          "type": "text"
+        },
+        {
+          "citations": [
+            {
+              "cited_text": "1916",
+              "title": "E",
+              "type": "web_search_result_location",
+              "url": "https://e.x"
+            }
+          ],
+          "text": "1916",
+          "type": "text"
+        },
+        {
+          "text": ", in Petoskey.",
+          "type": "text"
+        }
+      ],
+      "role": "assistant"
+    },
+    {
+      "content": [
+        {
+          "text": "next",
+          "type": "text"
+        }
+      ],
+      "role": "user"
+    }
+  ],
+  "model": "claude-opus-5-5",
+  "output_config": {
+    "effort": "max"
+  },
+  "speed": "fast",
+  "stream": true,
+  "system": "You are \"axio\".\nBe brief ✓",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive"
+  },
+  "tools": [
+    {
+      "description": "Reads a file.",
+      "eager_input_streaming": true,
+      "input_schema": {
+        "properties": {
+          "limit": {
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "name": "Read"
+    },
+    {
+      "description": "Runs a command.",
+      "eager_input_streaming": true,
+      "input_schema": {
+        "properties": {
+          "command": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "Bash"
+    },
+    {
+      "max_uses": 5,
+      "name": "web_search",
+      "type": "web_search_20250305"
+    }
+  ]
+}
+=====
+{
+  "cache_control": {
+    "type": "ephemeral"
+  },
+  "max_tokens": 64000,
+  "messages": [
+    {
+      "content": [
+        {
+          "text": "<transcript>\nUser: Fix the \"parser\" in src/a.rs\nand run tests ✓ — naïve 😀 \u0001 </tag> \\ /\n\nUser: [an image]\n\nUser: \n\nUser: second paragraph\ttab\n\nAssistant: I'll read it.\n\nAssistant called Read: {\"a\":[1.5,true],\"limit\":20,\"path\":\"src/a.rs\",\"z\":null}\n\nAssistant called Bash: \"{\\\"command\\\":\\\"cargo test\\\"\"\n\nTool result: fn main() {}\n// sixty lines\r\n\n\nTool error: error: test failed\n\n\nAssistant called Odd: [1,2]\n\nTool result: éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé […]\n\nUser: and keep going\n\nAssistant: It was \n\nAssistant: 1916\n\nAssistant: , in Petoskey.\n\nUser: next\n\nAssistant: done\n\n</transcript>\n\nSummarize the transcript inside <summary></summary> tags. Include relevant information in the summary such that this conversation will be continued by a new context window without needing to redo work or be reprovided with relevant constraints or context. Be sure to preserve: (1) any difficulties or problems that came up, and how they were handled or resolved; (2) any possibilities, options, or approaches that were raised, tried, or set aside, and why; (3) anything that was asked for, decided, agreed, ruled out, or established as a preference, constraint, or boundary - stated exactly; (4) exactly where things stand now - what has been covered, settled, or completed so far; (5) anything still open, unresolved, promised, or expected to happen next; (6) specific details that would be hard to reconstruct - names, numbers, dates, exact wording, links or references - kept exactly. Be complete on these even at the cost of length; keep everything else concise. Weight the two voices differently: keep what the user said, asked for, shared, or established carefully and close to their own words; your own explanations and reasoning can be condensed much further, to what they concluded or produced - as long as nothing in the six items above is dropped. Do not call any tools while writing this summary; respond with text only.",
+          "type": "text"
+        }
+      ],
+      "role": "user"
+    }
+  ],
+  "model": "claude-opus-5-5",
+  "output_config": {
+    "effort": "max"
+  },
+  "speed": "fast",
+  "stream": true,
+  "system": "You write compaction summaries of a coding agent's session.",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive"
+  },
+  "tools": []
+}
+=====
+{
+  "cache_control": {
+    "type": "ephemeral"
+  },
+  "max_tokens": 64000,
+  "messages": [
+    {
+      "content": [
+        {
+          "text": "Fix the \"parser\" in src/a.rs\nand run tests ✓ — naïve 😀 \u0001 </tag> \\ /",
+          "type": "text"
+        },
+        {
+          "text": "second paragraph\ttab",
+          "type": "text"
+        },
+        {
+          "text": "and keep going",
+          "type": "text"
+        },
+        {
+          "text": "next",
+          "type": "text"
+        },
+        {
+          "text": "This session was compacted. The user's recent requests are above, verbatim. Summary of the work so far:\n<summary>\nthe summary\n</summary>",
+          "type": "text"
+        },
+        {
+          "text": "after",
+          "type": "text"
+        }
+      ],
+      "role": "user"
+    }
+  ],
+  "model": "claude-opus-5-5",
+  "output_config": {
+    "effort": "max"
+  },
+  "speed": "fast",
+  "stream": true,
+  "system": "You are \"axio\".\nBe brief ✓",
+  "thinking": {
+    "display": "summarized",
+    "type": "adaptive"
+  },
+  "tools": [
+    {
+      "description": "Reads a file.",
+      "eager_input_streaming": true,
+      "input_schema": {
+        "properties": {
+          "limit": {
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "name": "Read"
+    },
+    {
+      "description": "Runs a command.",
+      "eager_input_streaming": true,
+      "input_schema": {
+        "properties": {
+          "command": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "Bash"
+    },
+    {
+      "max_uses": 5,
+      "name": "web_search",
+      "type": "web_search_20250305"
+    }
+  ]
+}

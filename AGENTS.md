@@ -88,15 +88,15 @@ start or respond, or heavier in memory than `main` past `bench/budgets.json`;
 
 - `crates/axio-core/`: the harness without a front end: the turn loop, the tools and permissions, sub-agents, messages, sessions, settings, startup, the ACP and JSON protocols, the built-in modules, the providers, the credential store, MCP, and the roles and skills
 - `crates/axio-dev/`: the `axd` binary, which builds and runs a dev copy of axio and updates itself on `--update`. Not a default member, so release builds leave it out
-- `crates/axio/src/main.rs`, `stdin.rs`: arguments, the commands, the `-p` or piped prompt from stdin, and the stdin and stdout `axio acp` and `-p` JSON run on
+- `crates/axio/src/main.rs`, `handoff.rs`, `stdin.rs`: arguments, command handoff, `-p` and piped prompts, and stdio for `axio acp` and `-p` JSON
 - `crates/axio-core/src/workspace.rs`, `crates/axio/src/setup.rs`: opening a workspace (configuration sources, project trust, imports, the agent); the binary asks the startup questions and prints the notices
 - `crates/axio-gui/`: the GPUI app behind the `gui` feature (`axio gui`), checked by the `gui` workflow; `bench/gui.py` measures it
 - `crates/axio-tui/`: terminal front end behind the default `tui` feature. `crates/axio/src/text_print.rs` handles CLI-only text
 - `crates/axio-tui/src/run.rs`: the interactive loop, slash and `!` commands, the status lines
 - `crates/axio-tui/src/term.rs`, `editor.rs`: raw keys through termios, the prompt editor and its slash-command menu
-- `crates/axio-tui/src/ui.rs`, `markdown.rs`: drawing turns, tool calls and the recap; markdown in the terminal
+- `crates/axio-tui/src/ui.rs`, `markdown.rs`, `highlight.rs`: turns, tool calls, the recap; markdown and code colours
 - `crates/axio-tui/src/menu.rs`, `panels.rs`: pickers, the model browser and the effort slider; the panels' rows
-- `crates/axio-tui/src/interactive.rs`: `/model`, `/login`, `/logout`, `/effort` and `/resume`
+- `crates/axio-tui/src/interactive.rs`: `/model`, `/login`, `/effort`, `/resume`, `/name`, `/fork`
 - `crates/axio-core/src/import.rs`, `toml_lite.rs`: offers from other harnesses, and the TOML subset they need
 - `crates/axio/src/plugin_cli.rs`, `crates/axio-core/src/plugin_cli.rs`: `axio plugin install | list | update | remove`; the plugin management itself is in core
 - `crates/axio-core/src/profile.rs`, `plugins.rs`: profiles and plugin folders
@@ -116,12 +116,12 @@ start or respond, or heavier in memory than `main` past `bench/budgets.json`;
 - `crates/axio-core/src/print.rs`: `axio -p --output-format json|stream-json`, a turn as JSON on the writer the binary gives it
 - `crates/axio/src/child.rs`, `crates/axio-core/src/child.rs`: `axio agent`, a sub-agent's process (JSON spec on stdin, JSON lines on stdout); the binary reads stdin and writes stdout, core holds the spec, the agent and its lines
 - `crates/axio-core/src/subagent.rs`, `roles.rs`, `crates/axio-core/agents/`: the Agent tool, role files and the four built-in roles; the binary passes in its own path for the children
-- `crates/axio-core/src/provider.rs`, `provider/`: model names, what model lists report (context, effort levels), retries; Anthropic Messages, OpenAI-compatible chat completions, and the Responses API for ChatGPT sign-ins; Ollama Cloud and OpenCode Go, whose live model lists fill the picker
+- `crates/axio-core/src/provider.rs`, `provider/`: model names, model metadata, retries, Anthropic Messages, OpenAI-compatible chat completions, and the Responses API for ChatGPT and custom endpoints
 - `crates/axio-core/src/message.rs`, `sse.rs`: message and block types; the server-sent events reader
 - `crates/axio-core/src/tools.rs`, `permissions.rs`: read, write, edit, bash; permission modes and rules
 - `crates/axio-core/src/session.rs`: append-only JSONL transcripts
 - `crates/axio-core/src/export.rs`, with `crates/axio/src/export.rs` parsing `axio export`'s arguments: a saved session as Markdown
-- `crates/axio-core/src/context.rs`: system prompt, AGENTS.md discovery and what fills the context window
+- `crates/axio-core/src/context.rs`: system prompt, git summary, AGENTS.md discovery and what fills the context window
 
 ## Docs
 

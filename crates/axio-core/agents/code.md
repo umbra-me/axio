@@ -1,6 +1,6 @@
 ---
 name: code
-description: Makes a self-contained code change and checks it. Give it the goal, the files involved and how to verify the result.
+description: Makes and checks a standalone code change. Include how to verify.
 tools: Read, Write, Edit, Bash, Grep, Glob
 model: inherit
 effort: inherit

@@ -25,7 +25,10 @@ static PATH: OnceLock<PathBuf> = OnceLock::new();
 /// Uses `home/auth.json`, folding in an older `mcp-auth.json` once.
 pub fn set_home(home: &Path) {
     migrate(home);
-    let _ = PATH.set(home.join("auth.json"));
+    if PATH.set(home.join("auth.json")).is_ok() {
+        // Warn at startup with or without a prompt or a model list request.
+        crate::provider::responses::configured();
+    }
 }
 
 fn migrate(home: &Path) {
@@ -53,8 +56,8 @@ pub fn path() -> Option<&'static PathBuf> {
 
 /// The file as a change starts from it: missing is empty, but a file that
 /// cannot be read or parsed is an error, since writing over it would lose
-/// every key it holds.
-fn read_whole(path: &Path) -> Result<Map<String, Value>, String> {
+/// every key it holds. `axio doctor` reads its JSON files the same way.
+pub fn read_whole(path: &Path) -> Result<Map<String, Value>, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
@@ -99,16 +102,20 @@ pub struct Held {
 }
 
 pub fn hold(path: &Path) -> Result<Held, String> {
-    make_dir(path)?;
-    let lock = std::fs::OpenOptions::new()
+    hold_at(&path.with_extension("lock"))
+}
+
+/// Holds the lock file `lock`, made when missing, until the guard drops.
+pub fn hold_at(lock: &Path) -> Result<Held, String> {
+    make_dir(lock)?;
+    let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(path.with_extension("lock"))
-        .map_err(|e| format!("could not lock the credential store: {e}"))?;
-    lock.lock()
-        .map_err(|e| format!("could not lock the credential store: {e}"))?;
-    Ok(Held { _lock: lock })
+        .open(lock)
+        .and_then(|f| f.lock().map(|()| f))
+        .map_err(|e| format!("could not lock {}: {e}", lock.display()))?;
+    Ok(Held { _lock: file })
 }
 
 /// Changes the file under its lock, starting from what it holds now.
@@ -183,7 +190,14 @@ pub fn write(path: &Path, all: &Map<String, Value>) -> Result<(), String> {
         let mut f = options
             .open(&temp)
             .map_err(|e| format!("{}: {e}", temp.display()))?;
-        writeln!(f, "{:#}", Value::Object(all.clone())).map_err(|e| e.to_string())?;
+        let value = Value::Object(all.clone());
+        #[cfg(feature = "ordered-json")]
+        let value = {
+            let mut value = value;
+            value.sort_all_objects();
+            value
+        };
+        writeln!(f, "{value:#}").map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
         std::fs::rename(&temp, path).map_err(|e| format!("{}: {e}", path.display()))
     })();
@@ -400,8 +414,8 @@ pub fn saved(path: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Whether `provider` lacks the key it needs. Providers axio has no
-/// built-in endpoint for treat their key as optional.
+/// Whether `provider` lacks the key it needs. Other chat completions
+/// endpoints treat their key as optional.
 pub fn missing_key(provider: &str) -> bool {
     let path = path().map(PathBuf::as_path);
     match provider {
@@ -413,6 +427,7 @@ pub fn missing_key(provider: &str) -> bool {
         "openai"
         | "openrouter"
         | crate::provider::OLLAMA_CLOUD
+        | crate::provider::responses::PROVIDER
         | crate::provider::opencode::PROVIDER => {
             !has(path, &key_names(provider), provider, "apiKey")
         }
@@ -611,6 +626,21 @@ mod tests {
         assert_eq!(all["mcp"]["https://s/mcp"]["access_token"], "old");
         assert_eq!(all["anthropic"]["apiKey"], "k");
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn auth_json_bytes_match_default_order() {
+        let dir = std::env::temp_dir().join(format!("axio-auth-json-bytes-{}", std::process::id()));
+        let path = dir.join("auth.json");
+        let all =
+            serde_json::from_str(r#"{"openai":{"refresh":"r","access":"a"},"mcp":{}}"#).unwrap();
+        write(&path, &all).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            bytes,
+            b"{\n  \"mcp\": {},\n  \"openai\": {\n    \"access\": \"a\",\n    \"refresh\": \"r\"\n  }\n}\n"
+        );
     }
 
     #[test]

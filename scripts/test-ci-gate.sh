@@ -41,6 +41,13 @@ gate() {
 }
 ok4="success success"
 
+# A draft supplies the actual Linux dependency step's outcome as result two.
+# Failed, cancelled and absent audits must all hold a code change.
+for outcome in failure cancelled skipped; do
+  FULL=false FULL_RESULTS="skipped skipped" gate fail "draft dependency audit $outcome" pull_request true true "success $outcome" "skipped skipped"
+done
+unset FULL FULL_RESULTS
+
 gate pass "everything passed" pull_request true true "$ok4" "success success"
 gate pass "macOS skipped by scope" pull_request true false "$ok4" "skipped skipped"
 gate fail "macOS skipped without scope saying so" pull_request true true "$ok4" "skipped success"

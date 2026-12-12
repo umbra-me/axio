@@ -163,8 +163,7 @@ pub fn agent(
         return Ok(a);
     }
     if let Some(path) = &spec.resume {
-        a.messages = crate::session::load(path)?;
-        a.session = Some(crate::session::Session::open(path.clone())?);
+        a.resume(path.clone())?;
     } else {
         let dir = match &spec.session_dir {
             Some(d) => d.clone(),
@@ -235,7 +234,11 @@ impl Inbox {
                 && let Some(id) = v["id"].as_u64()
             {
                 let text = v["text"].as_str().unwrap_or("").to_string();
-                let images = serde_json::from_value(v["images"].clone()).unwrap_or_default();
+                let images = v
+                    .get("images")
+                    .cloned()
+                    .and_then(crate::message::blocks_from_stored)
+                    .unwrap_or_default();
                 let r = if v["ok"] == true { Ok(text) } else { Err(text) };
                 let _ = self.replies.send((id, r, images));
             }
@@ -261,6 +264,12 @@ struct Lines<'a> {
 
 impl Lines<'_> {
     fn emit(&mut self, v: Value) {
+        #[cfg(feature = "ordered-json")]
+        let v = {
+            let mut v = v;
+            v.sort_all_objects();
+            v
+        };
         if writeln!(self.out, "{v}")
             .and_then(|_| self.out.flush())
             .is_err()
@@ -307,12 +316,30 @@ impl FrontEnd for Lines<'_> {
         Permission {
             prompt: question,
             options,
-            ..
+            tool,
         }: Permission<'_>,
     ) -> Option<usize> {
         self.next_call += 1;
         let id = self.next_call;
-        self.emit(json!({"type": "ask", "id": id, "question": question, "options": options}));
+        let mut message =
+            json!({"type": "ask", "id": id, "question": question, "options": options});
+        if let Some((name, input)) = tool {
+            const LIMIT: usize = 64 * 1024;
+            let serialized = input.to_string();
+            message["tool"] = if serialized.len() > LIMIT {
+                // The prefix is already JSON text and can grow 2x on re-encoding.
+                let end = serialized.floor_char_boundary((LIMIT - 128) / 2);
+                let preview = format!(
+                    "…truncated ({} bytes more)\n{}",
+                    serialized.len() - end,
+                    &serialized[..end]
+                );
+                json!({"name": name, "input": {"preview": preview}, "truncated": true})
+            } else {
+                json!({"name": name, "input": input})
+            };
+        }
+        self.emit(message);
         let rx = &self.link?.answers;
         loop {
             match rx.recv_timeout(std::time::Duration::from_millis(50)) {
@@ -523,6 +550,49 @@ mod tests {
             open.deny.is_empty(),
             "a project sandbox adds nothing the main agent lacks"
         );
+    }
+
+    #[test]
+    fn permission_wire_keeps_full_input_and_marks_truncation() {
+        let full = json!({"command": "printf first\nprintf second"});
+        let large = json!({"command": "é".repeat(40_000)});
+        for input in [&full, &large] {
+            let mut out = Vec::new();
+            Lines {
+                out: &mut out,
+                link: None,
+                cwd: PathBuf::new(),
+                usage: Usage::default(),
+                gone: false,
+                remote: Vec::new(),
+                next_call: 0,
+                can_ask: true,
+            }
+            .permission(Permission {
+                prompt: "Confirm command?",
+                options: &[],
+                tool: Some(("Bash", input)),
+            });
+            let wire: Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(wire["tool"]["name"], "Bash");
+            if input == &full {
+                assert_eq!(&wire["tool"]["input"], input);
+            } else {
+                let (marker, prefix) = wire["tool"]["input"]["preview"]
+                    .as_str()
+                    .unwrap()
+                    .split_once('\n')
+                    .unwrap();
+                let complete = input.to_string();
+                assert_eq!(
+                    marker,
+                    format!("…truncated ({} bytes more)", complete.len() - prefix.len())
+                );
+                assert!(complete.starts_with(prefix));
+                assert_eq!(wire["tool"]["truncated"], true);
+                assert!(serde_json::to_vec(&wire["tool"]["input"]).unwrap().len() <= 64 * 1024);
+            }
+        }
     }
 
     #[test]

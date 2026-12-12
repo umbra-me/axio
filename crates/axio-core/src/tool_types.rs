@@ -10,6 +10,18 @@ pub struct ToolSpec {
     pub schema: Value,
 }
 
+impl ToolSpec {
+    // Share the parser and allocation code across the built-in tool definitions.
+    #[inline(never)]
+    pub(crate) fn with_schema(name: &str, description: &str, schema: &str) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            schema: serde_json::from_str(schema).expect("invalid built-in tool schema"),
+        }
+    }
+}
+
 /// Built-in modules a profile can switch on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Modules {
@@ -29,8 +41,7 @@ pub struct Modules {
 /// by.
 pub const WEB_SEARCH: &str = "WebSearch";
 
-/// Ends the output of a command the user stopped.
-pub const STOPPED: &str = "[stopped by the user]";
+pub use crate::tool_status::STOPPED;
 
 impl Modules {
     /// The modules named in a profile or on the command line.

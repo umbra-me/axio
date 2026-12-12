@@ -47,7 +47,7 @@ pub fn complete(req: &Request, on: &mut dyn FnMut(Delta)) -> Result<Reply, Strin
     let reader = post_stream(
         &url,
         &headers,
-        &super::openai::body(req),
+        &super::openai::wire_body(req),
         ErrorDetails::Provider,
     )?;
     super::openai::parse_stream(reader, req, on)

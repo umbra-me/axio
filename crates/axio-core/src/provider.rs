@@ -9,6 +9,35 @@ pub mod openai;
 pub mod opencode;
 pub mod responses;
 
+macro_rules! request_object {
+    ($($key:literal: $value:expr),+ $(,)?) => {
+        $crate::provider::build_request_object(&mut [$(
+            ($key, serde_json::Value::from($value)),
+        )+])
+    };
+}
+use request_object;
+
+// Share the map insertion code across request shapes and move owned values in.
+#[inline(never)]
+fn build_request_object(fields: &mut [(&str, serde_json::Value)]) -> serde_json::Value {
+    let mut object = serde_json::Map::new();
+    for (key, value) in fields {
+        object.insert((*key).to_owned(), std::mem::take(value));
+    }
+    serde_json::Value::Object(object)
+}
+
+fn tool_arguments(input: &serde_json::Value) -> String {
+    match input {
+        serde_json::Value::String(raw) => raw.clone(),
+        #[cfg(feature = "ordered-json")]
+        other => crate::sorted_json(other).to_string(),
+        #[cfg(not(feature = "ordered-json"))]
+        other => other.to_string(),
+    }
+}
+
 /// Ollama's hosted models, which speak the OpenAI-compatible API.
 pub const OLLAMA_CLOUD: &str = "ollama-cloud";
 
@@ -28,7 +57,7 @@ pub const ABORTED: &str = "aborted";
 pub enum Api {
     Anthropic,
     OpenAi,
-    /// The Responses API, for a ChatGPT sign-in.
+    /// The Responses API, for ChatGPT sign-ins and custom endpoints.
     Responses,
 }
 
@@ -53,7 +82,7 @@ impl Model {
         };
         let api = match provider.as_str() {
             "anthropic" => Api::Anthropic,
-            crate::chatgpt::PROVIDER => Api::Responses,
+            crate::chatgpt::PROVIDER | responses::PROVIDER => Api::Responses,
             _ => Api::OpenAi,
         };
         Model { provider, id, api }
@@ -279,20 +308,21 @@ fn complete_on_api(req: &Request, on: &mut dyn FnMut(Delta)) -> Result<Reply, St
     }
 }
 
-pub(crate) fn agent() -> ureq::Agent {
-    http(None)
-}
-
 /// An HTTP client that never follows redirects: a redirect would carry
 /// headers such as `x-api-key` to whatever server it names. A 3xx comes
 /// back as an error status instead.
 pub(crate) fn http(timeout: Option<Duration>) -> ureq::Agent {
-    ureq::Agent::config_builder()
+    http_for(timeout, false)
+}
+
+fn http_for(timeout: Option<Duration>, direct: bool) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .max_redirects(0)
-        .timeout_global(timeout)
-        .build()
-        .into()
+        .timeout_global(timeout);
+    // An HTTP proxy could receive the custom endpoint's bearer key in cleartext.
+    let config = if direct { config.proxy(None) } else { config };
+    config.build().into()
 }
 
 /// A set environment variable, with empty values treated as unset.
@@ -304,10 +334,40 @@ pub fn env(name: &str) -> Option<String> {
 pub(crate) enum ErrorDetails {
     Provider,
     ChatGpt,
+    Responses,
 }
 
 impl ErrorDetails {
+    fn direct(self, url: &str) -> bool {
+        matches!(self, Self::Responses)
+            && url
+                .get(..7)
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+    }
+
+    fn read(self, status: u16, mut body: ureq::Body) -> String {
+        let text = if matches!(self, Self::Responses) {
+            if matches!(status, 300..=399 | 401) {
+                return self.body(status, "");
+            }
+            body.with_config()
+                .limit(8192)
+                .read_to_string()
+                .unwrap_or_else(|_| "could not read the endpoint's error body (8 KiB limit)".into())
+        } else {
+            body.read_to_string().unwrap_or_default()
+        };
+        self.body(status, &text)
+    }
+
     pub(crate) fn body(self, status: u16, text: &str) -> String {
+        if matches!(self, Self::Responses) {
+            match status {
+                401 => return responses::KEY_HINT.into(),
+                300..=399 => return responses::BASE_HINT.into(),
+                _ => {}
+            }
+        }
         if !matches!(self, Self::ChatGpt) || status != 401 {
             return error_body(text);
         }
@@ -329,20 +389,89 @@ impl ErrorDetails {
     }
 }
 
+/// A request body as JSON, indented as ureq's `send_json` wrote it, so
+/// the bytes a provider sees stay the same.
+pub(crate) fn json_body(body: &impl serde::Serialize) -> Vec<u8> {
+    let mut out = Vec::new();
+    // Writing to a Vec fails only on a map key that is not a string, and
+    // every body here has string keys.
+    let _ = serde_json::to_writer_pretty(&mut out, body);
+    out
+}
+
+/// A body whose `key` is the history, written one message at a time by
+/// `each` rather than held whole as JSON values. `head` holds the other
+/// fields, and `key` with any value to keep its place among them.
+pub(crate) struct Lazy<'a> {
+    pub head: serde_json::Value,
+    pub key: &'static str,
+    pub messages: &'a [Message],
+    pub each: &'a dyn Fn(&Message, &mut Vec<serde_json::Value>),
+}
+
+impl Lazy<'_> {
+    fn into_bytes(mut self) -> Vec<u8> {
+        // The history is still a placeholder here. Sort each message only
+        // when we write it, so the GUI never copies the whole transcript.
+        if cfg!(feature = "ordered-json") {
+            self.head.sort_all_objects();
+        }
+        json_body(&self)
+    }
+}
+
+impl serde::Serialize for Lazy<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let fields = self.head.as_object().into_iter().flatten();
+        let mut map = s.serialize_map(self.head.as_object().map(|o| o.len()))?;
+        for (k, v) in fields {
+            if k == self.key {
+                map.serialize_entry(k, &Each(self))?;
+            } else {
+                map.serialize_entry(k, v)?;
+            }
+        }
+        map.end()
+    }
+}
+
+struct Each<'a, 'b>(&'b Lazy<'a>);
+
+impl serde::Serialize for Each<'_, '_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = s.serialize_seq(None)?;
+        let mut items = Vec::new();
+        for m in self.0.messages {
+            (self.0.each)(m, &mut items);
+            for mut item in items.drain(..) {
+                if cfg!(feature = "ordered-json") {
+                    item.sort_all_objects();
+                }
+                seq.serialize_element(&item)?;
+            }
+        }
+        seq.end()
+    }
+}
+
 /// Sends a JSON body and returns a reader over the event stream, or the
 /// provider's error body when the status is not 2xx.
 pub(crate) fn post_stream(
     url: &str,
     headers: &[(&str, String)],
-    body: &serde_json::Value,
+    body: &[u8],
     errors: ErrorDetails,
 ) -> Result<BufReader<impl Read + use<>>, String> {
-    let mut req = agent().post(url);
+    let mut req = http_for(None, errors.direct(url)).post(url);
     for (k, v) in headers {
         req = req.header(*k, v);
     }
+    // Where `send_json` put it: after the caller's headers.
     let resp = req
-        .send_json(body)
+        .header("content-type", "application/json; charset=utf-8")
+        .send(body)
         .map_err(|e| format!("request to {url} failed: {e}"))?;
     let status = resp.status().as_u16();
     let retry_after = resp
@@ -352,12 +481,11 @@ pub(crate) fn post_stream(
         .and_then(|v| v.trim().parse::<u64>().ok())
         .map(|s| format!(" (retry after {s}s)"))
         .unwrap_or_default();
-    let mut body = resp.into_body();
+    let body = resp.into_body();
     if !(200..300).contains(&status) {
-        let text = body.read_to_string().unwrap_or_default();
         return Err(format!(
             "{status} from {url}{retry_after}: {}",
-            errors.body(status, &text)
+            errors.read(status, body)
         ));
     }
     Ok(BufReader::new(body.into_reader()))
@@ -382,7 +510,7 @@ pub(crate) fn get_json_within(
     errors: ErrorDetails,
     wait: Duration,
 ) -> Result<serde_json::Value, String> {
-    let mut req = http(Some(wait)).get(url);
+    let mut req = http_for(Some(wait), errors.direct(url)).get(url);
     for (k, v) in headers {
         req = req.header(*k, v);
     }
@@ -390,13 +518,16 @@ pub(crate) fn get_json_within(
         .call()
         .map_err(|e| format!("could not reach {url}: {e}"))?;
     let status = resp.status().as_u16();
-    let text = resp.into_body().read_to_string().unwrap_or_default();
+    if matches!(errors, ErrorDetails::Responses) && matches!(status, 404 | 405) {
+        return Ok(serde_json::json!({"data": []}));
+    }
     if !(200..300).contains(&status) {
         return Err(format!(
             "{status} from {url}: {}",
-            errors.body(status, &text)
+            errors.read(status, resp.into_body())
         ));
     }
+    let text = resp.into_body().read_to_string().unwrap_or_default();
     serde_json::from_str(&text).map_err(|_| format!("{url} did not return JSON"))
 }
 
@@ -407,7 +538,11 @@ pub(crate) fn model_ids(list: &serde_json::Value) -> Result<Vec<String>, String>
         .ok_or("the model list had no data")?;
     let mut ids: Vec<String> = data
         .iter()
-        .filter_map(|m| m["id"].as_str().map(String::from))
+        .filter_map(|m| m["id"].as_str())
+        .filter(|id| !id.is_empty() && id.len() <= 200 && !id.chars().any(|c| {
+            c.is_control() || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        }))
+        .map(String::from)
         .collect();
     ids.sort();
     Ok(ids)
@@ -439,11 +574,12 @@ pub fn info(model: &str) -> Option<Info> {
     all.iter().find(|(m, _)| m == model).map(|(_, i)| i.clone())
 }
 
-/// Providers with a built-in endpoint.
-pub const KNOWN: [&str; 6] = [
+/// Named provider rows, including the configurable Responses endpoint.
+pub const KNOWN: [&str; 7] = [
     "anthropic",
     "chatgpt",
     "openai",
+    responses::PROVIDER,
     "openrouter",
     OLLAMA_CLOUD,
     opencode::PROVIDER,
@@ -454,12 +590,18 @@ pub const KNOWN: [&str; 6] = [
 pub fn signed_in() -> Vec<String> {
     let mut out: Vec<String> = KNOWN
         .iter()
-        .filter(|p| !crate::auth::missing_key(p))
+        .filter(|p| {
+            if **p == responses::PROVIDER {
+                responses::configured()
+            } else {
+                !crate::auth::missing_key(p)
+            }
+        })
         .map(|p| p.to_string())
         .collect();
     if let Some(path) = crate::auth::path() {
         for (name, entry) in crate::auth::read(path) {
-            if !matches!(name.as_str(), "mcp" | "chatgpt")
+            if !matches!(name.as_str(), "mcp" | "chatgpt" | responses::PROVIDER)
                 && !out.contains(&name)
                 && entry["baseUrl"].is_string()
             {
@@ -475,6 +617,7 @@ pub fn models(provider: &str) -> Result<Vec<String>, String> {
     let ids = match provider {
         "anthropic" => anthropic::models()?,
         crate::chatgpt::PROVIDER => crate::chatgpt::models()?,
+        responses::PROVIDER => responses::models()?,
         opencode::PROVIDER => opencode::models()?,
         p => openai::models(p)?,
     };
@@ -561,6 +704,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tool_arguments_sort_objects_and_keep_raw_strings() {
+        let raw = r#"{"z":{"b":0,"a":1},"a":"x"}"#;
+        let object = serde_json::from_str(raw).unwrap();
+        assert_eq!(tool_arguments(&object), r#"{"a":"x","z":{"a":1,"b":0}}"#);
+        assert_eq!(tool_arguments(&serde_json::Value::from(raw)), raw);
+    }
+
+    #[test]
+    fn responses_model_listing_allows_a_server_without_a_models_route() {
+        use crate::testserve::serve;
+        for status in [404, 405] {
+            let server = serve(move |_| {
+                format!("HTTP/1.1 {status} X\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+            });
+            let list = get_json_within(
+                &format!("{}/models", server.base),
+                &[],
+                ErrorDetails::Responses,
+                LIST_WAIT,
+            );
+            assert!(
+                list.and_then(|list| model_ids(&list))
+                    .is_ok_and(|ids| ids.is_empty()),
+                "expected an empty list for {status}"
+            );
+        }
+    }
+
+    #[test]
+    fn discovery_rejects_unsafe_model_ids() {
+        use serde_json::json;
+        let limit = "é".repeat(100);
+        let list = json!({"data":[
+            {"id":"org/valid"}, {"id":limit}, {"id":"é".repeat(101)},
+            {"id":"line\nbreak"}, {"id":"with\tcontrol"}, {"id":"control\u{1b}"},
+            {"id":"bidi\u{202e}"}, {"id":"bidi\u{2067}"}, {"id":"line\u{2028}separator"}
+        ]});
+        assert!(
+            model_ids(&list).is_ok_and(|ids| ids == ["org/valid", limit.as_str()]),
+            "discovery must keep only the valid model IDs"
+        );
+    }
+
+    #[test]
     fn credentials_never_follow_a_redirect() {
         use crate::testserve::{ok, redirect, serve};
         let other = serve(|_| ok("{}"));
@@ -568,7 +755,7 @@ mod tests {
         let first = serve(move |_| redirect(&to));
         let key = [("x-api-key", "secret".to_string())];
         let url = format!("{}/v1/messages", first.base);
-        assert!(post_stream(&url, &key, &serde_json::json!({}), ErrorDetails::Provider).is_err());
+        assert!(post_stream(&url, &key, b"{}", ErrorDetails::Provider).is_err());
         assert!(
             get_json(
                 &format!("{}/v1/models", first.base),
@@ -854,7 +1041,8 @@ mod tests {
             ),
             _ => panic!("unexpected {path}"),
         });
-        // SAFETY: names only these tests read.
+        let _env = crate::testserve::env_lock();
+        // SAFETY: names only these tests read, under the lock.
         unsafe {
             std::env::set_var("OPENCODE_GO_BASE_URL", format!("{}/go", server.base));
             std::env::set_var("OPENCODE_GO_API_KEY", "k-opencode");

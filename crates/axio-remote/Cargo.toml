@@ -1,0 +1,17 @@
+[package]
+name = "axio-remote"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The transport-independent core for Axio's remote screens"
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+fake = []
+
+[dependencies]
+axio-protocol = { path = "../axio-protocol" }
+serde.workspace = true
+serde_json.workspace = true

@@ -24,6 +24,13 @@ pub enum Kind {
     Unusable,
 }
 
+impl Kind {
+    /// Hooks, plugins and MCP servers start programs of their own.
+    pub fn runs_programs(&self) -> bool {
+        matches!(self, Kind::Hooks(_) | Kind::Plugin { .. } | Kind::Mcp(_))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Support {
     Works,
@@ -502,19 +509,17 @@ impl Record {
         }
     }
 
+    /// Replaces `imports.json` whole, as settings are written.
     pub fn save(&self, home: &Path) -> Result<(), String> {
         let items: serde_json::Map<String, Value> = self
             .items
             .iter()
             .map(|(k, (f, a))| (k.clone(), json!({"fingerprint": f, "accepted": a})))
             .collect();
-        std::fs::create_dir_all(home).map_err(|e| e.to_string())?;
-        let path = home.join("imports.json");
-        std::fs::write(
-            &path,
-            format!("{:#}\n", json!({"never": self.never, "items": items})),
-        )
-        .map_err(|e| format!("{}: {e}", path.display()))
+        let mut doc = serde_json::Map::new();
+        doc.insert("never".into(), json!(self.never));
+        doc.insert("items".into(), Value::Object(items));
+        crate::settings::replace(&home.join("imports.json"), doc)
     }
 
     /// Items not answered yet, or changed since.
@@ -540,6 +545,23 @@ impl Record {
                     .is_some_and(|(f, a)| *a && *f == i.fingerprint)
             })
             .collect()
+    }
+
+    /// First run's "yes", after showing only the harnesses' names:
+    /// accepts the pending items axio can use that start no program
+    /// (skills, roles). Hooks, plugins and MCP servers are answered no, so
+    /// they wait for `axio import`, which lists each with what it runs.
+    /// Returns how many were accepted and how many usable ones left out.
+    pub fn accept_inert(&mut self, pending: &[&Item]) -> (usize, usize) {
+        let (mut taken, mut left) = (0, 0);
+        for item in pending {
+            let usable = !matches!(item.support, Support::No(_));
+            let take = usable && !item.kind.runs_programs();
+            taken += usize::from(take);
+            left += usize::from(usable && item.kind.runs_programs());
+            self.answer(item, take);
+        }
+        (taken, left)
     }
 
     pub fn answer(&mut self, item: &Item, accepted: bool) {
@@ -690,6 +712,65 @@ mod tests {
             .unwrap_or_else(|| panic!("{harness} {name} missing"))
             .support
             .clone()
+    }
+
+    #[test]
+    fn first_runs_yes_takes_only_what_runs_nothing() {
+        let h = fake_home("first-run-yes");
+        let items = scan(&h);
+        let runs = |i: &Item| matches!(i.kind, Kind::Hooks(_) | Kind::Plugin { .. } | Kind::Mcp(_));
+        assert!(items.iter().any(|i| matches!(i.kind, Kind::Hooks(_))));
+        assert!(items.iter().any(|i| matches!(i.kind, Kind::Mcp(_))));
+        let mut record = Record::default();
+        let pending = record.pending(&items);
+        let (taken, left) = record.accept_inert(&pending);
+        let accepted = record.accepted(&items);
+        assert!(
+            accepted.iter().all(|i| !runs(i)),
+            "accepted something that runs: {:?}",
+            accepted.iter().map(|i| i.id()).collect::<Vec<_>>()
+        );
+        assert!(accepted.iter().any(|i| matches!(i.kind, Kind::Skills(_))));
+        assert_eq!(taken, accepted.len());
+        let usable_runs = items
+            .iter()
+            .filter(|i| runs(i) && !matches!(i.support, Support::No(_)))
+            .count();
+        assert_eq!(left, usable_runs);
+        std::fs::remove_dir_all(h).unwrap();
+    }
+
+    #[test]
+    fn the_record_is_private_and_never_written_over_an_odd_file() {
+        let home = std::env::temp_dir().join(format!("axio-import-saved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let record = Record {
+            never: true,
+            ..Record::default()
+        };
+        record.save(&home).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(home.join("imports.json"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert!(Record::load(&home).never);
+        let names: Vec<String> = std::fs::read_dir(&home)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(names.is_empty(), "{names:?}");
+        std::fs::remove_file(home.join("imports.json")).unwrap();
+        std::fs::create_dir(home.join("imports.json")).unwrap();
+        assert!(record.save(&home).is_err());
+        assert!(home.join("imports.json").is_dir());
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
