@@ -10,6 +10,7 @@ import time
 HERE = Path(__file__).resolve().parent
 SKIP = {
     'setup': 'requires fork, SIGKILL and a POSIX PTY with a separate stdout pipe',
+    'paste': 'uses a POSIX clipboard stub and Unix mode checks',
     'pty_check': 'uses /bin/sh and compares stty settings before and after Axio',
     'resize': 'uses TIOCSWINSZ and measures the raw spinner bytes ConPTY redraws',
     'escapes': 'asserts forbidden escapes on the raw application stream, upstream of ConPTY',
