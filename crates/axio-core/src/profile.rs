@@ -24,6 +24,7 @@ fn builtin(name: &str) -> Option<Profile> {
     let modules = match name {
         "minimal" => Modules::default(),
         "standard" => Modules {
+            ask_user: true,
             search: true,
             plan: true,
             background: true,
@@ -39,6 +40,7 @@ fn builtin(name: &str) -> Option<Profile> {
             sandbox: true,
             agents: true,
             websearch: true,
+            ..Modules::default()
         },
         _ => return None,
     };

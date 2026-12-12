@@ -103,6 +103,7 @@ awk '{ print NR, $0 }' > "$T/list" <<'LIST'
 60 settings_context
 60 rewind_history
 90 permissions
+40 ask_user
 60 acp
 60 get
 90 mcp_prompt

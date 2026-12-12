@@ -41,10 +41,11 @@
     },
     "overhead.standard.tokens": {
       "unit": "tokens",
-      "held": 1863,
+      "held": 1982,
       "slack": 0,
       "source": "cargo test",
-      "what": "system prompt and tool list of a turn, standard profile, empty project"
+      "what": "system prompt and tool list of a turn, standard profile, empty project",
+      "raised": "AskUser adds its schema and description to standard (+119 tokens, #289)"
     },
     "overhead.worker.tokens": {
       "unit": "tokens",

@@ -1,9 +1,11 @@
+use crate::front_end::FrontEnd;
 pub use crate::output::shorten;
 use crate::output::{MAX_BYTES, MAX_LINES};
 pub use crate::path::resolve;
 pub use crate::process::kill;
 pub use crate::text::strip_ansi;
-use crate::tool_status::tool_status_text;
+use crate::tool_status::{ASK_USER_DECLINED, tool_status_text};
+use crate::tool_types::{ASK_USER, Answer, Question};
 pub use crate::tool_types::{Modules, STOPPED, ToolSpec, WEB_SEARCH};
 use serde_json::{Value, json};
 use std::io::Read;
@@ -32,7 +34,99 @@ pub fn specs_for(m: Modules) -> Vec<ToolSpec> {
         }
         v.push(crate::background::stop_spec());
     }
+    if m.ask_user {
+        v.push(ToolSpec {
+            name: ASK_USER.into(),
+            description: "Ask the user to choose or reply.".into(),
+            schema: serde_json::from_str(
+                r#"{
+                "type":"object",
+                "properties":{
+                    "question":{"type":"string"},
+                    "options":{"type":"array","minItems":2,"maxItems":6,"items":{
+                        "type":"object","properties":{
+                            "label":{"type":"string"},"description":{"type":"string"}
+                        },"required":["label"],"additionalProperties":false
+                    }},
+                    "multi_select":{"type":"boolean"}
+                },
+                "required":["question","options"],"additionalProperties":false
+            }"#,
+            )
+            .expect("AskUser schema"),
+        });
+    }
     v
+}
+
+#[cold]
+pub(crate) fn ask_user(input: &Value, ui: &mut dyn FrontEnd) -> Result<String, String> {
+    let prompt = str_arg(input, "question")?;
+    if prompt.trim().is_empty() {
+        return Err("question cannot be empty".into());
+    }
+    let entries = input["options"]
+        .as_array()
+        .filter(|v| (2..=6).contains(&v.len()))
+        .ok_or("provide 2 to 6 options")?;
+    let multi = match input.get("multi_select") {
+        Some(v) => v.as_bool().ok_or("multi_select must be a boolean")?,
+        None => false,
+    };
+    let mut labels = Vec::with_capacity(entries.len());
+    let mut options = Vec::with_capacity(entries.len() + 2);
+    for entry in entries {
+        let label = str_arg(entry, "label")?;
+        if label.trim().is_empty() || labels.contains(&label) {
+            return Err("option labels must be nonempty and distinct".into());
+        }
+        let description = match entry.get("description") {
+            Some(v) => v.as_str().ok_or("description must be a string")?,
+            None => "",
+        };
+        labels.push(label);
+        options.push((
+            if multi {
+                format!("[ ] {label}")
+            } else {
+                label.into()
+            },
+            description,
+        ));
+    }
+    let other = options.len();
+    options.push(("Other…".into(), "Enter a custom answer"));
+    options.push(("Done".into(), ""));
+    let mut selected = 0u8;
+    let mut current = None;
+    loop {
+        let visible = &options[..other + 1 + usize::from(selected != 0)];
+        match ui.answer_question(Question {
+            prompt,
+            options: visible,
+            other,
+            current,
+        })? {
+            Answer::Choice(i) if i < other => {
+                selected ^= 1 << i;
+                if !multi {
+                    break;
+                }
+                let mark = if selected & (1 << i) == 0 { " " } else { "x" };
+                options[i].0.replace_range(1..2, mark);
+                current = Some(i);
+            }
+            Answer::Choice(i) if i == other + 1 && selected != 0 => break,
+            Answer::Text(text) if !text.trim().is_empty() => return Ok(text),
+            _ => return Err(ASK_USER_DECLINED.into()),
+        }
+    }
+    labels.retain(|_| {
+        let keep = selected & 1 != 0;
+        selected >>= 1;
+        keep
+    });
+    Ok(json!(labels).to_string())
 }
 
 /// Runs a core or module tool. `poll` is called while a command runs, with
@@ -645,6 +739,34 @@ mod tests {
                 ),
                 ("Bash", vec!["command", "timeout"]),
             ]
+        );
+    }
+
+    #[test]
+    fn ask_user_schema_is_offered_by_standard_only() {
+        let offers = |name| {
+            let profile = crate::profile::load(Path::new("/nonexistent"), name).unwrap();
+            specs_for(profile.modules)
+                .into_iter()
+                .find(|tool| tool.name == "AskUser")
+        };
+        assert!(offers("minimal").is_none());
+        assert!(offers("full").is_none());
+        let schema = offers("standard").expect("standard offers AskUser").schema;
+        let props = &schema["properties"];
+        assert_eq!(schema["required"], json!(["question", "options"]));
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(props["question"]["type"], "string");
+        assert_eq!(props["multi_select"]["type"], "boolean");
+        let options = &props["options"];
+        assert_eq!(options["type"], "array");
+        assert_eq!(options["minItems"], 2);
+        assert_eq!(options["maxItems"], 6);
+        assert_eq!(options["items"]["required"], json!(["label"]));
+        assert_eq!(options["items"]["properties"]["label"]["type"], "string");
+        assert_eq!(
+            options["items"]["properties"]["description"]["type"],
+            "string"
         );
     }
 

@@ -44,6 +44,8 @@ macro_rules! tool_status_text {
 pub(crate) use tool_status_text;
 
 pub const USER_DECLINED: &str = tool_status_text!(USER_DECLINED);
+pub const ASK_USER_DECLINED: &str = "user declined";
+pub const ASK_USER_UNAVAILABLE: &str = "AskUser: no user available";
 pub const DENY_RULE_PREFIX: &str = tool_status_text!(DENY_RULE_PREFIX);
 pub const HOOK_BLOCK_PREFIX: &str = concat!(tool_status_text!(HOOK_BLOCKED), ": ");
 pub const PLAN_MODE_DENIAL_PREFIX: &str = tool_status_text!(PLAN_MODE_DENIAL_PREFIX);

@@ -246,6 +246,7 @@ pub fn tool_title(name: &str, input: &serde_json::Value, cwd: &Path) -> (String,
         "TaskStop" => s("task_id").to_string(),
         "TodoWrite" => String::new(),
         "Agent" => s("description").to_string(),
+        crate::tool_types::ASK_USER => clip(s("question").lines().next().unwrap_or(""), 90),
         _ => String::new(),
     };
     let title = match name.strip_prefix("mcp__").and_then(|r| r.split_once("__")) {

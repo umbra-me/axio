@@ -10,6 +10,8 @@ use crate::front_end::{Event, FrontEnd, Permission, ToolReply};
 use crate::message::{Block, Message};
 use crate::provider::{Model, Stop, Usage};
 use crate::skills::Library;
+use crate::tool_status::ASK_USER_DECLINED;
+use crate::tool_types::{Answer, Question};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Write;
@@ -1095,7 +1097,24 @@ impl Turn<'_> {
     }
 }
 
+// Both pickers use the same ACP option shape. Keep one copy in the binary.
+#[inline(never)]
+fn permission_option(i: usize, name: &str, kind: &str) -> Value {
+    json!({"optionId": i.to_string(), "name": name, "kind": kind})
+}
+
 impl Turn<'_> {
+    fn request_options(&self, id: &str, question: &str, options: Vec<Value>) -> Option<Value> {
+        let mut reply = self.peer.request(
+            "session/request_permission",
+            json!({"sessionId": self.session,
+                   "toolCall": {"toolCallId": id, "title": question, "status": "pending"},
+                   "options": options}),
+        )?;
+        let outcome = reply.get_mut("result")?.get_mut("outcome")?;
+        (outcome["outcome"] == "selected").then(|| outcome.take())
+    }
+
     fn asking(&mut self, name: &str, input: &Value) {
         let (locations, content) = self.shown(name, input);
         let id = self.new_call();
@@ -1306,6 +1325,47 @@ impl FrontEnd for Turn<'_> {
         ))
     }
 
+    fn answer_question(&mut self, q: Question<'_>) -> Result<Answer, &'static str> {
+        let (id, _) = self.current.as_ref().ok_or(ASK_USER_DECLINED)?;
+        let opts = q
+            .options
+            .iter()
+            .enumerate()
+            .map(|(i, (label, detail))| {
+                let described;
+                let name = if detail.is_empty() {
+                    label
+                } else {
+                    described = format!("{label} — {detail}");
+                    &described
+                };
+                let mut option = permission_option(i, name, "allow_once");
+                if i == q.other {
+                    option["_meta"] = json!({"axio": {"freeText": true}});
+                }
+                option
+            })
+            .collect();
+        let outcome = self
+            .request_options(id, q.prompt, opts)
+            .ok_or(ASK_USER_DECLINED)?;
+        let i: usize = outcome["optionId"]
+            .as_str()
+            .filter(|id| id.len() == 1)
+            .and_then(|id| id.parse().ok())
+            .filter(|&i| i < q.options.len())
+            .ok_or(ASK_USER_DECLINED)?;
+        if i == q.other {
+            // ACP permission replies carry the option ID; the client's text is an extension.
+            let text = outcome["_meta"]["axio"]["answer"]
+                .as_str()
+                .ok_or("ACP client did not provide a custom answer")?;
+            Ok(Answer::Text(text.into()))
+        } else {
+            Ok(Answer::Choice(i))
+        }
+    }
+
     fn confirm(&mut self, question: &str) -> bool {
         self.permission(Permission {
             prompt: question,
@@ -1342,20 +1402,13 @@ impl FrontEnd for Turn<'_> {
                     _ if i == last && name.starts_with("No") => "reject_once",
                     _ => "allow_always",
                 };
-                json!({"optionId": i.to_string(), "name": name, "kind": kind})
+                permission_option(i, name, kind)
             })
             .collect();
-        let reply = self.peer.request(
-            "session/request_permission",
-            json!({"sessionId": self.session,
-                   "toolCall": {"toolCallId": id, "title": question, "status": "pending"},
-                   "options": opts}),
-        )?;
-        let outcome = &reply["result"]["outcome"];
-        if outcome["outcome"] != "selected" {
-            return None;
-        }
-        outcome["optionId"].as_str()?.parse().ok()
+        self.request_options(&id, question, opts)?["optionId"]
+            .as_str()?
+            .parse()
+            .ok()
     }
 }
 
@@ -1487,7 +1540,13 @@ mod tests {
                         cwd.to_path_buf(),
                         String::new(),
                     );
-                    a.set_tools(crate::tools::Modules::default(), crate::mcp::Mcp::default());
+                    a.set_tools(
+                        crate::tools::Modules {
+                            ask_user: true,
+                            ..Default::default()
+                        },
+                        crate::mcp::Mcp::default(),
+                    );
                     a.max_retries = 0;
                     a.set_permissions(crate::permissions::Permissions::default());
                     let sessions = crate::session::dir_for(&sessions, cwd);
@@ -2085,6 +2144,98 @@ mod tests {
         };
         c.send(json!({"jsonrpc": "2.0", "id": ask["id"], "result": {"outcome": outcome}}));
         ask
+    }
+
+    #[test]
+    fn ask_user_maps_choices_and_cancel_to_one_acp_tool_call() {
+        let dir = temp("ask-user");
+        let mut c = Client::start(&dir, |req| {
+            once(
+                req,
+                call(
+                    "AskUser",
+                    json!({
+                        "question": "Which format?",
+                        "options": [{"label":"JSON", "description":"Machine-readable"}, {"label":"Text"}],
+                        "multi_select": req.messages.last().is_some_and(|m| m.text() == "choose several")
+                    }),
+                ),
+            )
+        });
+        let sid = c.new_session(&dir);
+        for (n, result, expected) in [
+            (
+                1,
+                json!({"outcome":{"outcome":"selected","optionId":"1"}}),
+                r#"["Text"]"#,
+            ),
+            (
+                2,
+                json!({"outcome":{"outcome":"cancelled"}}),
+                "user declined",
+            ),
+            (
+                3,
+                json!({"outcome":{"outcome":"selected","optionId":"2","_meta":{"axio":{"answer":"YAML"}}}}),
+                "YAML",
+            ),
+            (4, json!(false), "user declined"),
+        ] {
+            c.next += 1;
+            let id = c.next;
+            c.send(
+                json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt",
+                "params": {"sessionId": sid, "prompt": [{"type":"text", "text":"choose"}]}}),
+            );
+            let ask = c.wait("permission request", |v| {
+                v["method"] == "session/request_permission" && v["id"] == n
+            });
+            c.send(json!({"jsonrpc": "2.0", "id": ask["id"], "result": result}));
+            let params = &ask["params"];
+            assert_eq!(params["toolCall"]["title"], "Which format?");
+            assert_eq!(params["options"][0]["name"], "JSON — Machine-readable");
+            assert_eq!(params["options"][1]["name"], "Text");
+            assert_eq!(params["options"][0]["kind"], "allow_once");
+            assert_eq!(params["options"][1]["kind"], "allow_once");
+            assert_eq!(params["options"][2]["_meta"]["axio"]["freeText"], true);
+            let done = c.wait("prompt result", |v| {
+                v["id"] == id && v.get("method").is_none()
+            });
+            assert_eq!(done["result"]["stopReason"], "end_turn");
+            let updates = c.updates("tool_call_update");
+            let final_call = updates.last().unwrap();
+            assert_eq!(final_call["toolCallId"], params["toolCall"]["toolCallId"]);
+            assert_eq!(final_call["content"][0]["content"]["text"], expected);
+        }
+        c.next += 1;
+        let id = c.next;
+        c.send(
+            json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt",
+            "params": {"sessionId": sid, "prompt": [{"type":"text", "text":"choose several"}]}}),
+        );
+        let first = answer(&c, 5, Some("0"));
+        let second = answer(&c, 6, Some("1"));
+        let done = answer(&c, 7, Some("3"));
+        let call_id = &first["params"]["toolCall"]["toolCallId"];
+        assert_eq!(&second["params"]["toolCall"]["toolCallId"], call_id);
+        assert_eq!(&done["params"]["toolCall"]["toolCallId"], call_id);
+        assert_eq!(first["params"]["options"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            second["params"]["options"][0]["name"],
+            "[x] JSON — Machine-readable"
+        );
+        assert_eq!(done["params"]["options"][1]["name"], "[x] Text");
+        assert_eq!(done["params"]["options"][3]["name"], "Done");
+        c.wait("prompt result", |v| {
+            v["id"] == id && v.get("method").is_none()
+        });
+        let updates = c.updates("tool_call_update");
+        assert_eq!(
+            updates.last().unwrap()["content"][0]["content"]["text"],
+            r#"["JSON","Text"]"#
+        );
+        drop(c);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

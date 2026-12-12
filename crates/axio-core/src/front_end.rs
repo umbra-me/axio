@@ -6,6 +6,8 @@ use crate::cost::Spend;
 use crate::message::{Block, Message};
 use crate::provider::{Stop, Usage};
 use crate::session;
+use crate::tool_status::ASK_USER_UNAVAILABLE;
+use crate::tool_types::{Answer, Question};
 use crate::workspace::{self, Opened, Options, SetupHost};
 use serde_json::Value;
 use std::fs::{self, File};
@@ -45,6 +47,11 @@ pub trait FrontEnd {
     /// Chooses a zero-based option. Closing the question returns `None`.
     fn permission(&mut self, _: Permission<'_>) -> Option<usize> {
         None
+    }
+
+    /// Asks a model's multiple-choice question in a front end with a user.
+    fn answer_question(&mut self, _: Question<'_>) -> Result<Answer, &'static str> {
+        Err(ASK_USER_UNAVAILABLE)
     }
 
     /// Asks a yes/no question. The default answer is no.

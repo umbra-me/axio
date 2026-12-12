@@ -313,8 +313,8 @@ A profile picks built-in modules, which plugins load, and defaults.
 | Profile | Tools |
 |---|---|
 | `minimal` | Read, Write, Edit, Bash: the Pi-sized core |
-| `standard` (default) | the core plus the `search`, `plan`, `background`, `agents` and `websearch` modules |
-| `full` | `standard` plus `web` and `sandbox` |
+| `standard` (default) | the core, `AskUser`, and the `search`, `plan`, `background`, `agents` and `websearch` modules |
+| `full` | the core and the `search`, `plan`, `background`, `agents`, `websearch`, `web` and `sandbox` modules |
 
 | Module | Adds |
 |---|---|
@@ -325,6 +325,13 @@ A profile picks built-in modules, which plugins load, and defaults.
 | `web` | `WebFetch`: an http(s) GET, with HTML reduced to text and links kept. With a `prompt`, the fast model answers it from the page and only the answer enters the conversation |
 | `websearch` | Web search, with a model on Anthropic's own API (`api.anthropic.com`): the model searches from inside a reply, up to five times a turn, and each search shows as a `WebSearch` call with the pages it found. Anthropic runs it, and bills a cent a search on top of the tokens the results are read as; both are in the session's cost. No tool of axio's runs, so nothing asks first: `"deny": ["WebSearch"]` turns it off |
 | `sandbox` | Bash may write only in the project and temporary folders, and has no network unless `"sandboxNetwork": true`; Write and Edit follow the same limits. Seatbelt on macOS, bubblewrap on Linux; not available on Windows. Hooks and MCP servers are not sandboxed |
+
+With `AskUser`, the model can offer choices during a turn. In the terminal,
+Enter chooses or toggles an option, Done confirms multiple selections, Other
+accepts a typed answer, and Esc declines. ACP sends the choices through
+`session/request_permission`. For Other, the option advertises
+`_meta.axio.freeText` and the client sends the answer in
+`result.outcome._meta.axio.answer`.
 
 Choose one with `--profile`, `AXIO_PROFILE` or `"profile"` in settings;
 `/profile` shows the current one. `axio profile full` (or `min`, `standard`,

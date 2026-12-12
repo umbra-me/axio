@@ -638,6 +638,67 @@ fn tool_call(n: usize, tool: &str, input: Value) -> String {
     format!("data: {event}\n\ndata: [DONE]\n\n")
 }
 
+#[test]
+fn ask_user_returns_immediately_without_an_interactive_front_end() {
+    let replies = [
+        tool_call(
+            1,
+            "AskUser",
+            json!({
+                "question": "Which format?",
+                "options": [{"label":"JSON"}, {"label":"Text"}]
+            }),
+        ),
+        answer("done"),
+    ];
+    for (args, offered) in [
+        (
+            &[
+                "-m",
+                "golden/fixture",
+                "--no-session",
+                "--profile",
+                "standard",
+                "-p",
+                "pick",
+            ][..],
+            true,
+        ),
+        (
+            &[
+                "-m",
+                "golden/fixture",
+                "--no-session",
+                "--profile",
+                "minimal",
+                "-p",
+                "pick",
+            ][..],
+            false,
+        ),
+        (
+            &["work", "-m", "golden/fixture", "--json", "pick"][..],
+            false,
+        ),
+    ] {
+        let run = run_axio(args, &replies, |_| {});
+        assert!(run.status.success(), "{}", run.stderr);
+        let (_, body) = run.requests.split_once("=== request 1 ===\n").unwrap();
+        let (first, next) = body.split_once("=== request 2 ===\n").unwrap();
+        let first: Value = serde_json::from_str(first).unwrap();
+        let next: Value = serde_json::from_str(next).unwrap();
+        let tools = first["tools"].as_array().unwrap();
+        assert_eq!(
+            tools.iter().any(|t| t["function"]["name"] == "AskUser"),
+            offered
+        );
+        assert_eq!(
+            next["messages"].as_array().unwrap().last().unwrap()["content"],
+            "AskUser: no user available"
+        );
+    }
+}
+
 fn answer(text: &str) -> String {
     let event = json!({"choices": [{"index": 0, "delta": {"content": text}, "finish_reason": "stop"}],
         "usage": {"prompt_tokens": 10, "completion_tokens": 2}});

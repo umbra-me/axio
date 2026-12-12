@@ -23,6 +23,21 @@ pub struct Modules {
     /// The provider's own web search (Anthropic's), which runs inside a
     /// reply: no tool of axio's, so nothing here asks before a search.
     pub websearch: bool,
+    pub ask_user: bool,
+}
+
+pub const ASK_USER: &str = "AskUser";
+
+pub struct Question<'a> {
+    pub prompt: &'a str,
+    pub options: &'a [(String, &'a str)],
+    pub other: usize,
+    pub current: Option<usize>,
+}
+
+pub enum Answer {
+    Choice(usize),
+    Text(String),
 }
 
 /// The name rules, roles and the interface know the provider's web search
