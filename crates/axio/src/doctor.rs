@@ -121,7 +121,7 @@ pub fn main(args: &[String], home: &Path, cwd: &Path) -> Result<ExitCode, String
         inspect: Some(workspace::Inspect::Mcp),
         ..Default::default()
     };
-    match workspace::prepare(home, cwd, &options, &mut crate::setup::Console) {
+    match workspace::prepare(home, cwd, &options, &mut crate::setup::Console::default()) {
         Ok(workspace::Opened::Mcp(config)) => {
             for skipped in &config.skipped {
                 say("warn", "mcp", &format!("skipped {skipped}"));

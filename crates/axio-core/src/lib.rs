@@ -42,6 +42,9 @@ pub mod crypto;
 /// A saved session as Markdown. The `axio export` command — argument parsing
 /// and where the text goes — is the binary's.
 pub mod export;
+/// First run: whether anything is signed in, the setup questions and which
+/// are answered on disk.
+pub mod first_run;
 /// Blocking adapter callbacks for turn events and questions.
 pub mod front_end;
 /// Branch, recent commits and a dirty count for the system prompt.
