@@ -566,6 +566,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "axio-dispatch"
+version = "0.14.0"
+dependencies = [
+ "axio-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "axio-gui"
 version = "0.14.0"
 dependencies = [

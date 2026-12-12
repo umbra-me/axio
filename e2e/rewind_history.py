@@ -76,7 +76,7 @@ wrote = os.path.exists(note)
 line(b'second message\r', 3)
 # Adjacent raw Esc bytes can be consumed as one key. Wait for the
 # first key's editor redraw before sending the second.
-step([b'\x1b'], 3, gap=0.1, until='› ')
+step([b'\x1b'], 3, gap=0, until='› ')
 picker = step([b'\x1b'], 3, gap=0, until='Rewind to before')
 actions = step([b'\x1b[B', b'\r'], 1)
 rewound = step([b'\x1b[B', b'\r'], 1)

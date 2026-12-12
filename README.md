@@ -39,7 +39,8 @@ axio --name "parser bug"  # name the session you are starting
 axio sessions --search parser
 axio export -o session.md # the last session here as Markdown, to read or pass on
 axio update               # install the latest release (--check only looks)
-axio app                  # open the desktop app (macOS; in development, no download yet)
+axio doctor               # check the install and local configuration
+axio gui                  # the desktop app; axio app is the same command (see Pieces)
 ```
 
 ### Shell completions
@@ -99,6 +100,31 @@ Your keys, settings and sessions are not the installer's to remove: they
 stay in `~/.axio/agent` (or `AXIO_HOME`), and the uninstaller says so.
 Delete that folder to erase them. A project's own `.axio/` folder stays
 with the project.
+
+## Pieces
+
+The desktop app and later optional programs are pieces: their own
+executables, named `axio-<piece>`, installed beside `axio` or on `PATH`.
+`axio gui` opens the desktop app, and `axio app` is the same command. A
+build that includes the `gui` feature runs the app in this process.
+A build without it hands the command to `axio-gui`.
+
+A piece can add commands without a change to axio. `~/.axio/pieces.json`
+lists them:
+
+```json
+{"pieces": [{"name": "dictation", "path": "/absolute/path/to/axio-dictation", "commands": [{"name": "dictate", "summary": "push-to-talk, on this computer"}]}]}
+```
+
+`axio dictate` then hands off to that program, or to `axio-dictation` beside
+`axio` or in an absolute directory on `PATH` when `path` is absent. A
+relative path, and a `PATH` entry that is `.`, empty or relative, is not
+used. A command axio already knows stays axio's. If the file is missing,
+a symlink, or not this manifest, nothing changes.
+
+`ax pieces add <piece>` will install a piece. That command is not built
+yet. Until it is, put `axio-<piece>` beside `axio` or on `PATH` yourself.
+If it is not there, axio says it is not installed and names this section.
 
 ## Try work in progress
 
@@ -383,6 +409,13 @@ that runs other commands (`bash -c`, `eval`, `xargs`, `find -exec`, `trap`).
 Deny rules cannot see what a script or another program runs, so treat them as
 a guard against mistakes, and use the `sandbox` module or a container for a
 hard boundary.
+
+For the dispatch store, Axio's Bash check covers recognized literal words
+and redirect operands, including supported home prefixes. Variables other
+than HOME, command substitutions, globs, and computed paths need the full
+profile's OS sandbox. This includes changing into the dispatch directory
+and then referring to its contents by a relative path.
+
 Web search (the `websearch` module) is the one thing nothing asks about:
 Anthropic runs each search inside a reply, so there is no call for axio to
 hold, and hooks do not see it. The deny rule `WebSearch` turns it off, in
@@ -390,6 +423,20 @@ every mode.
 Sub-agents follow the same mode and rules, and their questions come to your
 terminal. Without a terminal (`-p`), a call that would ask is refused with a
 note on how to allow it. PreToolUse hooks can still allow, deny or ask.
+
+
+### Durable dispatch
+
+The optional dispatch piece treats Axio's agent tools as the adversary.
+Arbitrary code running as the same user is out of scope. The protected
+dispatch path blocks Write and Edit. The Bash check covers recognized
+literal words and redirect operands, including supported home prefixes.
+Variables other than HOME, command substitutions, globs, relative paths
+after changing into the dispatch directory, and other computed paths
+need the full profile's OS sandbox. Dispatch binds approvals to a CLI
+generation and the jobs file's identity and modification time. A detected
+rewrite pauses jobs before they can fire. Real unattended firing stays
+gated off until the owner approves it. See the [dispatch crate](crates/axio-dispatch/README.md).
 
 ## Sub-agents
 
