@@ -6,6 +6,15 @@ pub fn read<R: BufRead>(
     reader: R,
     mut on_data: impl FnMut(&str) -> Result<bool, String>,
 ) -> Result<(), String> {
+    read_events(reader, &mut on_data)
+}
+
+// All HTTP bodies use the same reader type. Share its event loop across callbacks.
+#[inline(never)]
+fn read_events(
+    reader: impl BufRead,
+    on_data: &mut dyn FnMut(&str) -> Result<bool, String>,
+) -> Result<(), String> {
     let mut data = String::new();
     for line in reader.lines() {
         let line = line.map_err(|e| format!("stream read failed: {e}"))?;
@@ -56,5 +65,27 @@ mod tests {
         })
         .unwrap();
         assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn stops_before_reading_a_malformed_next_line() {
+        let mut n = 0;
+        read(&b"data: a\n\n\xff\n"[..], |data| {
+            assert_eq!(data, "a");
+            n += 1;
+            Ok(false)
+        })
+        .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn passes_on_the_error_from_a_final_unterminated_event() {
+        let error = read("data: last".as_bytes(), |data| {
+            assert_eq!(data, "last");
+            Err("event rejected".into())
+        })
+        .unwrap_err();
+        assert_eq!(error, "event rejected");
     }
 }

@@ -90,6 +90,7 @@ awk '{ print NR, $0 }' > "$T/list" <<'LIST'
 60 resize
 60 mention
 60 paste
+60 file_search
 60 escapes
 60 compact
 60 pick
@@ -101,6 +102,8 @@ awk '{ print NR, $0 }' > "$T/list" <<'LIST'
 60 fkey
 60 stdin_wait
 60 hook_banner
+60 prompt_after
+60 hook_prompt
 90 agents_tui
 60 fast_mode
 90 panels

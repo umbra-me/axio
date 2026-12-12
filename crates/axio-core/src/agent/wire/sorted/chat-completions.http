@@ -1,0 +1,234 @@
+POST /chat/completions HTTP/1.1
+accept-encoding: gzip
+content-length: 6888
+user-agent: ureq/3.5.1
+accept: */*
+host: 127.0.0.1:PORT
+authorization: Bearer k-wire
+content-type: application/json; charset=utf-8
+
+{
+  "messages": [
+    {
+      "content": "You are \"axio\".\nBe brief ✓",
+      "role": "system"
+    },
+    {
+      "content": [
+        {
+          "text": "Fix the \"parser\" in src/a.rs\nand run tests ✓ — naïve 😀 \u0001 </tag> \\ /\n\n\n\nsecond paragraph\ttab",
+          "type": "text"
+        },
+        {
+          "image_url": {
+            "url": "data:image/png;base64,iVBORw0KGgo="
+          },
+          "type": "image_url"
+        }
+      ],
+      "role": "user"
+    },
+    {
+      "content": "I'll read it.",
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "function": {
+            "arguments": "{\"a\":[1.5,true],\"limit\":20,\"path\":\"src/a.rs\",\"z\":null}",
+            "name": "Read"
+          },
+          "id": "call_1",
+          "type": "function"
+        },
+        {
+          "function": {
+            "arguments": "{\"command\":\"cargo test\"",
+            "name": "Bash"
+          },
+          "id": "call_2",
+          "type": "function"
+        }
+      ]
+    },
+    {
+      "content": "fn main() {}\n// sixty lines\r\n",
+      "role": "tool",
+      "tool_call_id": "call_1"
+    },
+    {
+      "content": "error: test failed\n",
+      "role": "tool",
+      "tool_call_id": "call_2"
+    },
+    {
+      "content": null,
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "function": {
+            "arguments": "[1,2]",
+            "name": "Odd"
+          },
+          "id": "call_3",
+          "type": "function"
+        }
+      ]
+    },
+    {
+      "content": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+      "role": "tool",
+      "tool_call_id": "call_3"
+    },
+    {
+      "content": "and keep going",
+      "role": "user"
+    },
+    {
+      "content": "It was 1916, in Petoskey.",
+      "role": "assistant"
+    },
+    {
+      "content": "next",
+      "role": "user"
+    }
+  ],
+  "model": "model-1",
+  "reasoning_effort": "high",
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  },
+  "tools": [
+    {
+      "function": {
+        "description": "Reads a file.",
+        "name": "Read",
+        "parameters": {
+          "properties": {
+            "limit": {
+              "type": "integer"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Runs a command.",
+        "name": "Bash",
+        "parameters": {
+          "properties": {
+            "command": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "type": "function"
+    }
+  ]
+}
+=====
+POST /chat/completions HTTP/1.1
+accept-encoding: gzip
+content-length: 6301
+user-agent: ureq/3.5.1
+accept: */*
+host: 127.0.0.1:PORT
+authorization: Bearer k-wire
+content-type: application/json; charset=utf-8
+
+{
+  "messages": [
+    {
+      "content": "You write compaction summaries of a coding agent's session.",
+      "role": "system"
+    },
+    {
+      "content": "<transcript>\nUser: Fix the \"parser\" in src/a.rs\nand run tests ✓ — naïve 😀 \u0001 </tag> \\ /\n\nUser: [an image]\n\nUser: \n\nUser: second paragraph\ttab\n\nAssistant: I'll read it.\n\nAssistant called Read: {\"a\":[1.5,true],\"limit\":20,\"path\":\"src/a.rs\",\"z\":null}\n\nAssistant called Bash: \"{\\\"command\\\":\\\"cargo test\\\"\"\n\nTool result: fn main() {}\n// sixty lines\r\n\n\nTool error: error: test failed\n\n\nAssistant called Odd: [1,2]\n\nTool result: éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé […]\n\nUser: and keep going\n\nAssistant: It was \n\nAssistant: 1916\n\nAssistant: , in Petoskey.\n\nUser: next\n\nAssistant: done\n\n</transcript>\n\nSummarize the transcript inside <summary></summary> tags. Include relevant information in the summary such that this conversation will be continued by a new context window without needing to redo work or be reprovided with relevant constraints or context. Be sure to preserve: (1) any difficulties or problems that came up, and how they were handled or resolved; (2) any possibilities, options, or approaches that were raised, tried, or set aside, and why; (3) anything that was asked for, decided, agreed, ruled out, or established as a preference, constraint, or boundary - stated exactly; (4) exactly where things stand now - what has been covered, settled, or completed so far; (5) anything still open, unresolved, promised, or expected to happen next; (6) specific details that would be hard to reconstruct - names, numbers, dates, exact wording, links or references - kept exactly. Be complete on these even at the cost of length; keep everything else concise. Weight the two voices differently: keep what the user said, asked for, shared, or established carefully and close to their own words; your own explanations and reasoning can be condensed much further, to what they concluded or produced - as long as nothing in the six items above is dropped. Do not call any tools while writing this summary; respond with text only.",
+      "role": "user"
+    }
+  ],
+  "model": "model-1",
+  "reasoning_effort": "high",
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  },
+  "tools": []
+}
+=====
+POST /chat/completions HTTP/1.1
+accept-encoding: gzip
+content-length: 1323
+user-agent: ureq/3.5.1
+accept: */*
+host: 127.0.0.1:PORT
+authorization: Bearer k-wire
+content-type: application/json; charset=utf-8
+
+{
+  "messages": [
+    {
+      "content": "You are \"axio\".\nBe brief ✓",
+      "role": "system"
+    },
+    {
+      "content": "Fix the \"parser\" in src/a.rs\nand run tests ✓ — naïve 😀 \u0001 </tag> \\ /\n\n\n\nsecond paragraph\ttab\n\nand keep going\n\nnext\n\nThis session was compacted. The user's recent requests are above, verbatim. Summary of the work so far:\n<summary>\nthe summary\n</summary>\n\nafter",
+      "role": "user"
+    }
+  ],
+  "model": "model-1",
+  "reasoning_effort": "high",
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  },
+  "tools": [
+    {
+      "function": {
+        "description": "Reads a file.",
+        "name": "Read",
+        "parameters": {
+          "properties": {
+            "limit": {
+              "type": "integer"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Runs a command.",
+        "name": "Bash",
+        "parameters": {
+          "properties": {
+            "command": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "type": "function"
+    }
+  ]
+}

@@ -19,6 +19,9 @@ pub enum Outcome {
     Exit,
     /// Shift+Tab: the next permission mode.
     CycleMode,
+    /// Tab on an `@` word that completion cannot take further: search the
+    /// whole tree for what follows the `@`.
+    Files(String),
     Redraw,
     /// Ctrl-V: read a clipboard image and insert it as an `@` mention.
     PasteImage,
@@ -41,6 +44,10 @@ pub struct Editor {
     pub color: bool,
     /// Where `@path` completion looks.
     pub cwd: Option<std::path::PathBuf>,
+    /// The tree's files for the `@` picker, and whether the walk stopped
+    /// early. Walked on first use and dropped when a prompt is sent, since
+    /// a turn or a `!` command may change them.
+    pub files: Option<std::rc::Rc<(Vec<String>, bool)>>,
     search: Option<Search>,
     /// A dim status line under the input, hidden while the command menu
     /// is open.
@@ -219,31 +226,42 @@ impl Editor {
         self.set(&text);
     }
 
-    /// Completes a slash command name at the end of the line: the whole
-    /// name when one matches, else the part all matches share.
-    fn complete(&mut self) {
-        let start = self.buf[..self.cursor]
+    fn word_start(&self) -> usize {
+        self.buf[..self.cursor]
             .iter()
             .rposition(|c| c.is_whitespace())
-            .map_or(0, |i| i + 1);
+            .map_or(0, |i| i + 1)
+    }
+
+    /// Replaces the `@` word before the cursor with a mention of `path`.
+    pub fn mention_file(&mut self, path: &str) {
+        let start = self.word_start();
+        let done = format!("{} ", crate::context::mention(path));
+        self.buf.splice(start..self.cursor, done.chars());
+        self.cursor = start + done.chars().count();
+    }
+
+    /// Completes a slash command name at the end of the line: the whole
+    /// name when one matches, else the part all matches share.
+    fn complete(&mut self) -> Outcome {
+        let start = self.word_start();
         let word: String = self.buf[start..self.cursor].iter().collect();
         if let Some(partial) = word.strip_prefix('@') {
-            if let Some(done) = self
-                .cwd
-                .as_deref()
-                .and_then(|cwd| complete_path(cwd, partial))
-            {
-                self.buf.splice(start + 1..self.cursor, done.chars());
-                self.cursor = start + 1 + done.chars().count();
+            match self.cwd.as_deref().and_then(|d| complete_path(d, partial)) {
+                Some(done) if done != partial => {
+                    self.buf.splice(start + 1..self.cursor, done.chars());
+                    self.cursor = start + 1 + done.chars().count();
+                }
+                _ => return Outcome::Files(partial.into()),
             }
-            return;
+            return Outcome::Editing;
         }
         let text = self.text();
         let Some(prefix) = text.strip_prefix('/') else {
-            return;
+            return Outcome::Editing;
         };
         if self.cursor != self.buf.len() || prefix.contains(char::is_whitespace) {
-            return;
+            return Outcome::Editing;
         }
         let matches: Vec<&String> = self
             .commands
@@ -265,6 +283,7 @@ impl Editor {
                 self.set(&format!("/{shared}"));
             }
         }
+        Outcome::Editing
     }
 
     /// The newest history entry before `before` that contains `query`.
@@ -435,7 +454,7 @@ impl Editor {
                     return Outcome::Submit("/rewind".into());
                 }
             }
-            Key::Ctrl('i') | Key::Tab => self.complete(),
+            Key::Ctrl('i') | Key::Tab => return self.complete(),
             Key::Ctrl('o') if self.buf.is_empty() => return Outcome::Submit("/output".into()),
             // Free: Ctrl-V is not a line-editing key here. Terminals that
             // paste text themselves still send that as a bracketed paste.
@@ -459,6 +478,7 @@ impl Editor {
                     self.buf.clear();
                     self.cursor = 0;
                     self.browsing = None;
+                    self.files = None;
                     if !text.trim().is_empty() && self.history.last() != Some(&text) {
                         self.history.push(text.clone());
                     }
@@ -835,6 +855,38 @@ mod tests {
         e.set("@.h");
         e.handle(Key::Ctrl('i'));
         assert_eq!(e.text(), "@.hidden ");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Tab on an `@` word that completion cannot take further asks for
+    /// the picker that searches the whole tree, and the pick replaces it.
+    #[test]
+    fn tab_on_a_mention_it_cannot_complete_searches_the_tree() {
+        let dir = std::env::temp_dir().join(format!("axio-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        for f in ["src/main.rs", "src/markdown.rs"] {
+            std::fs::write(dir.join(f), "").unwrap();
+        }
+        let mut e = Editor {
+            cwd: Some(dir.clone()),
+            ..Editor::default()
+        };
+        e.handle(Key::Paste("look at @wid".into()));
+        assert_eq!(e.handle(Key::Tab), Outcome::Files("wid".into()));
+        e.mention_file("deep/widget.rs");
+        assert_eq!(e.text(), "look at @deep/widget.rs ");
+        e.set("@src/ma");
+        assert_eq!(e.handle(Key::Tab), Outcome::Files("src/ma".into()));
+        e.set("@sr");
+        assert_eq!(e.handle(Key::Tab), Outcome::Editing);
+        assert_eq!(e.text(), "@src/");
+        // The list found is kept until a prompt is sent.
+        e.files = Some(std::rc::Rc::new((vec!["a".into()], false)));
+        e.handle(Key::Char('x'));
+        assert!(e.files.is_some());
+        e.handle(Key::Enter);
+        assert!(e.files.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -83,7 +83,8 @@ def capture(port, terminal="xterm", tty=True, token=True, turns=False):
             offset = wait_for(ready)
             if turns and tty and terminal != "dumb":
                 os.write(master, b"! test -z \"${OSC7577_TOKEN+x}\" && echo fixture-env-clean\r")
-                offset = wait_for(ready, offset)
+                # The prompt can redraw during startup before the shell command completes.
+                offset = wait_for(ready, wait_for(b"\r\nfixture-env-clean\r\n", offset))
             if turns:
                 os.write(master, b"fixture-success\r")
                 offset = wait_for(ready, wait_for(b"fixture-answer", offset))

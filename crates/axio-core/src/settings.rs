@@ -29,6 +29,12 @@ pub struct Settings {
     pub theme: Option<String>,
     /// An unfocused terminal's notification mode, off when not set.
     pub notify: Option<Notify>,
+    /// Replaces axio's base system prompt: text, or `@file`.
+    pub system_prompt: Option<String>,
+    /// Added to the system prompt: text, or `@file`.
+    pub append_system_prompt: Option<String>,
+    /// Add a short git summary to the system prompt. Off when unset.
+    pub git_context: Option<bool>,
     #[serde(default)]
     pub status_line: StatusLine,
     #[serde(default)]
@@ -163,6 +169,9 @@ impl Settings {
             fast_mode: over.fast_mode.or(self.fast_mode),
             theme: over.theme.or(self.theme),
             notify: over.notify.or(self.notify),
+            system_prompt: over.system_prompt.or(self.system_prompt),
+            append_system_prompt: over.append_system_prompt.or(self.append_system_prompt),
+            git_context: over.git_context.or(self.git_context),
             permissions: PermissionSettings {
                 default_mode: over
                     .permissions
@@ -184,11 +193,13 @@ impl Settings {
     }
 
     pub fn load(home: &Path, project: Option<&Path>) -> Result<Settings, String> {
-        let mut files = vec![home.join("settings.json")];
-        if let Some(root) = project {
-            files.push(root.join(".axio/settings.json"));
-        }
-        Settings::from_files(&files)
+        let global = Settings::read(&home.join("settings.json"))?.anchor(home);
+        Ok(match project {
+            Some(root) => {
+                global.overlay(Settings::read(&root.join(".axio/settings.json"))?.anchor(root))
+            }
+            None => global,
+        })
     }
 
     /// `files` overlaid in order, as startup does.
@@ -196,6 +207,20 @@ impl Settings {
         files.iter().try_fold(Settings::default(), |all, f| {
             Ok(all.overlay(Settings::read(f)?))
         })
+    }
+
+    /// Prompt `@file`s made absolute from `dir`, so a relative one is read
+    /// beside its settings and never from whatever folder axio runs in.
+    fn anchor(mut self, dir: &Path) -> Settings {
+        for value in [&mut self.system_prompt, &mut self.append_system_prompt]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(name) = value.strip_prefix('@') {
+                *value = format!("@{}", crate::path::resolve(dir, name).display());
+            }
+        }
+        self
     }
 }
 
@@ -247,6 +272,9 @@ pub const KEYS: &[&str] = &[
     "theme",
     "compactModel",
     "notify",
+    "systemPrompt",
+    "appendSystemPrompt",
+    "gitContext",
     "sandboxNetwork",
     "importFromOtherHarnesses",
     "statusLine",
@@ -744,6 +772,10 @@ mod tests {
             (s.effort.as_deref(), s.fast_mode),
             (Some("high"), Some(true))
         );
+        assert_eq!(s.git_context, None, "git context stays off unless set");
+        std::fs::write(home.join("settings.json"), r#"{"gitContext": true}"#).unwrap();
+        assert_eq!(Settings::load(&home, None).unwrap().git_context, Some(true));
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -860,6 +892,21 @@ mod tests {
         assert_eq!(
             get(&files, "theme").unwrap(),
             Some(serde_json::json!("dark"))
+        );
+        write(&user, "systemPrompt", serde_json::json!("use this")).unwrap();
+        assert_eq!(
+            get(&files, "systemPrompt").unwrap(),
+            Some(serde_json::json!("use this"))
+        );
+        write(&user, "appendSystemPrompt", serde_json::json!("extra")).unwrap();
+        assert_eq!(
+            get(&files, "appendSystemPrompt").unwrap(),
+            Some(serde_json::json!("extra"))
+        );
+        write(&user, "gitContext", serde_json::json!(true)).unwrap();
+        assert_eq!(
+            get(&files, "gitContext").unwrap(),
+            Some(serde_json::json!(true))
         );
         assert_eq!(
             get(&files, "statusLine.afterTurn").unwrap(),

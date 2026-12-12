@@ -44,12 +44,18 @@ pub struct Options {
     pub trust: bool,
     pub no_project_config: bool,
     pub no_import: bool,
+    /// Add git state to the system prompt for this run (`--git-context`).
+    pub git_context: bool,
     /// Before `AXIO_PROFILE`; the host puts a program-name profile here.
     pub profile: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub ultra: bool,
     pub permission_mode: Option<String>,
+    /// Replaces the base system prompt: text, or `@file`.
+    pub system_prompt: Option<String>,
+    /// Added to the system prompt: text, or `@file`.
+    pub append_system_prompt: Option<String>,
     pub resume: Resume,
     /// A display name for the session this run opens.
     pub name: Option<String>,
@@ -84,6 +90,24 @@ pub enum Notice<'a> {
     SkippedRole(&'a str),
     /// Imports were neither accepted nor declined.
     ImportLater,
+}
+
+/// The line a host prints for `notice`. Shared so the terminal and the
+/// command-line host say the same thing.
+pub fn notice_line(notice: Notice<'_>) -> String {
+    match notice {
+        Notice::Untrusted => "axio: ignoring this project's configuration (not trusted; run with --trust to allow it)".into(),
+        Notice::Duplicate(what) => format!("axio: ignored duplicate {what}"),
+        Notice::InvalidRule(rule) => format!("axio: ignored the permission rule {rule:?}"),
+        Notice::SkippedHook(why) => format!("axio: skipped hook: {why}"),
+        Notice::SkippedMcp(why) => format!("axio: skipped MCP server: {why}"),
+        Notice::McpFailed(why) => {
+            format!("axio: MCP server failed to start: {}", crate::text::clean(why))
+        }
+        Notice::McpPending(line) => format!("axio: {line}"),
+        Notice::SkippedRole(why) => format!("axio: skipped role file {why}"),
+        Notice::ImportLater => "asking again next time; `axio import` reviews this any time".into(),
+    }
 }
 
 /// New or changed items from other harnesses, in order.
@@ -152,6 +176,16 @@ fn trusted_project(
         host.notice(Notice::Untrusted);
     }
     Ok(trusted.then_some(root))
+}
+
+/// `git status` runs only for a project the user has trusted, or with
+/// `--trust` for this run. Reading `.git` does not.
+fn git_status_allowed(home: &Path, cwd: &Path, options: &Options) -> bool {
+    if options.trust {
+        return true;
+    }
+    let root = settings::project_root(cwd);
+    settings::Trust::load(home).decision(&root) == settings::Decision::Trusted
 }
 
 /// Where configuration comes from: `~/.axio/agent`, then a trusted project,
@@ -398,6 +432,9 @@ pub struct Prepared {
     pub resumed: usize,
     /// `startup` or `resume`, for the SessionStart hooks.
     pub source: &'static str,
+    /// Skills, instructions, hooks, roles and MCP, loaded after the first
+    /// frame when this is set.
+    pending: Option<Later>,
 }
 
 /// What [`prepare`] built: an agent, or the listing [`Options::inspect`]
@@ -485,10 +522,6 @@ pub(crate) fn prepare_with_session(
         allowed: profile.plugins.clone(),
         imported,
     };
-    let library = sources.library();
-    for shadowed in &library.shadowed {
-        host.notice(Notice::Duplicate(shadowed));
-    }
     let spec = model_spec(options, config.model.clone(), profile.model.clone());
     if options.require_key
         && options.inspect.is_none()
@@ -496,11 +529,24 @@ pub(crate) fn prepare_with_session(
     {
         return Ok(Opened::NotSignedIn { model: spec, hint });
     }
-    let mut agent = Agent::new(
-        Model::parse(&spec),
-        cwd.to_path_buf(),
-        context::system_prompt(cwd, library.prompt_section().as_deref()),
-    );
+    // Listings don't use a prompt. Interactive sessions load it after the first frame.
+    let prompt = |flag: &Option<String>, setting: Option<String>| {
+        flag.clone()
+            .or(setting)
+            .filter(|_| options.inspect.is_none())
+    };
+    let base = prompt(&options.system_prompt, config.system_prompt);
+    let append = prompt(&options.append_system_prompt, config.append_system_prompt);
+    let defer = options.interactive && options.inspect.is_none();
+    let (library, system) = if defer {
+        (skills::Library::default(), String::new())
+    } else {
+        load_prompt(&sources, cwd, host, base.as_deref(), append.as_deref())?
+    };
+    let mut agent = Agent::new(Model::parse(&spec), cwd.to_path_buf(), system);
+    if options.git_context || config.git_context == Some(true) {
+        agent.git_context = Some((git_status_allowed(home, cwd, options), agent.system.len()));
+    }
     agent.effort = options
         .effort
         .clone()
@@ -582,84 +628,16 @@ pub(crate) fn prepare_with_session(
         };
         session.set_title(name)?;
     }
-    agent.hooks = sources.hooks(cwd)?;
-    for skipped in &agent.hooks.skipped {
-        host.notice(Notice::SkippedHook(skipped));
-    }
-    let mut servers = sources.mcp()?;
-    if let Some(doc) = &options.client_mcp {
-        servers.add(doc, None, std::path::Path::new("the ACP client"));
-    }
-    if options.inspect == Some(Inspect::Mcp) {
-        return Ok(Opened::Mcp(servers));
-    }
-    for skipped in &servers.skipped {
-        host.notice(Notice::SkippedMcp(skipped));
-    }
-    // Interactive startup does not wait: the prompt is drawn while servers
-    // connect, and the first request joins them. Anything else joins now,
-    // up to the cap, so a server that never answers cannot hold the run.
-    let (started, connecting) = if options.preview || servers.servers.is_empty() {
-        (mcp::Mcp::rooted(cwd), None)
-    } else {
-        let mut connecting = mcp::Connecting::spawn(&servers.servers, cwd);
-        if options.interactive {
-            (mcp::Mcp::rooted(cwd), Some(connecting))
-        } else {
-            let mut mcp = mcp::Mcp::rooted(cwd);
-            let waiting = connecting.take(&mut mcp, Some(mcp::join_cap()), &mut || {});
-            for line in &waiting {
-                host.notice(Notice::McpPending(line));
-            }
-            let keep = if connecting.pending() {
-                Some(connecting)
-            } else {
-                None
-            };
-            (mcp, keep)
-        }
+    let startup = Later {
+        base,
+        append,
+        preview: options.preview,
+        interactive: defer,
+        client_mcp: options.client_mcp.clone(),
+        subagents: config.subagents,
+        sandbox_network: config.sandbox_network.unwrap_or(false),
     };
-    let mcp_failed = started.failed.clone();
-    for failed in &mcp_failed {
-        host.notice(Notice::McpFailed(failed));
-    }
-    if profile.modules.sandbox && !options.preview {
-        let root = settings::project_root(cwd);
-        sandbox::activate(sandbox::Sandbox::for_project(
-            &root,
-            config.sandbox_network.unwrap_or(false),
-        ))?;
-    }
-    agent.set_tools(profile.modules, started);
-    if !options.interactive {
-        // The join above already spent the cap.
-        agent.note_mcp_waited();
-    }
-    if let Some(connecting) = connecting {
-        agent.defer_mcp(connecting);
-    }
-    let (roles, role_errors) = sources.roles();
-    for e in &role_errors {
-        host.notice(Notice::SkippedRole(e));
-    }
-    if options.inspect == Some(Inspect::Roles) {
-        return Ok(Opened::Roles(roles));
-    }
-    let role_list = roles.clone();
-    if profile.modules.agents && subagent::depth() == 0 {
-        agent.set_subagents(subagent::Host::new(
-            host.executable()?,
-            roles,
-            config.subagents.clone(),
-            0,
-        ));
-    }
-    if !agent.messages.is_empty() {
-        // No reply has measured the context yet; estimate it so a long
-        // resumed session can still compact before its first prompt.
-        agent.context = agent.estimated_context();
-    }
-    Ok(Opened::Ready(Box::new(Prepared {
+    let mut prepared = Prepared {
         agent,
         library,
         sources,
@@ -668,12 +646,194 @@ pub(crate) fn prepare_with_session(
         status_line,
         theme,
         notify: config.notify.unwrap_or_default(),
-        servers,
-        mcp_failed,
-        role_list,
+        servers: mcp::Config::default(),
+        mcp_failed: Vec::new(),
+        role_list: Vec::new(),
         resumed,
         source,
-    })))
+        pending: None,
+    };
+    if defer {
+        prepared.activate_sandbox(&startup)?;
+        prepared.pending = Some(startup);
+    } else if let Some(listing) = prepared.finish_startup(startup, options.inspect, host)? {
+        return Ok(listing);
+    }
+    Ok(Opened::Ready(Box::new(prepared)))
+}
+
+fn load_prompt(
+    sources: &Sources,
+    cwd: &Path,
+    host: &mut dyn SetupHost,
+    base: Option<&str>,
+    append: Option<&str>,
+) -> Result<(skills::Library, String), String> {
+    let library = sources.library();
+    for shadowed in &library.shadowed {
+        host.notice(Notice::Duplicate(shadowed));
+    }
+    let read = |v: &str| context::prompt_text(v, cwd);
+    let system = context::system_prompt(
+        cwd,
+        library.prompt_section().as_deref(),
+        base.map(read).transpose()?.as_deref(),
+        append.map(read).transpose()?.as_deref(),
+    );
+    Ok((library, system))
+}
+
+/// What an interactive open still has to load after the prompt is drawn.
+struct Later {
+    base: Option<String>,
+    append: Option<String>,
+    preview: bool,
+    interactive: bool,
+    client_mcp: Option<Value>,
+    subagents: settings::Subagents,
+    sandbox_network: bool,
+}
+
+impl Prepared {
+    /// Whether to echo input on the terminal while startup runs in a worker.
+    pub fn background_startup(&self) -> bool {
+        let Some(later) = &self.pending else {
+            return false;
+        };
+        // A worker leaves its stack and allocator pages resident after it exits.
+        // Keep the plain case on this thread, still after the first paint.
+        self.sources.project.is_some()
+            || !self.sources.imported.is_empty()
+            || later.client_mcp.is_some()
+            || [later.base.as_ref(), later.append.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|value| value.starts_with('@'))
+            || [
+                "skills",
+                "commands",
+                "plugins",
+                "agents",
+                "mcp.json",
+                "AGENTS.md",
+            ]
+            .iter()
+            .any(|path| self.sources.home.join(path).exists())
+            || self
+                .agent
+                .cwd
+                .ancestors()
+                .any(|dir| dir.join("AGENTS.md").exists() || dir.join("CLAUDE.md").exists())
+    }
+
+    /// Loads the deferred startup context before accepting a prompt.
+    pub fn finish(&mut self, host: &mut dyn SetupHost) -> Result<(), String> {
+        if let Some(later) = self.pending.take() {
+            self.finish_startup(later, None, host)?;
+        }
+        Ok(())
+    }
+
+    fn activate_sandbox(&self, startup: &Later) -> Result<(), String> {
+        if self.profile.modules.sandbox && !startup.preview {
+            sandbox::activate(sandbox::Sandbox::for_project(
+                &settings::project_root(&self.agent.cwd),
+                startup.sandbox_network,
+            ))?;
+        }
+        Ok(())
+    }
+
+    fn finish_startup(
+        &mut self,
+        later: Later,
+        inspect: Option<Inspect>,
+        host: &mut dyn SetupHost,
+    ) -> Result<Option<Opened>, String> {
+        let cwd = &self.agent.cwd;
+        if later.interactive {
+            (self.library, self.agent.system) = load_prompt(
+                &self.sources,
+                cwd,
+                host,
+                later.base.as_deref(),
+                later.append.as_deref(),
+            )?;
+            if let Some((_, offset)) = &mut self.agent.git_context {
+                *offset = self.agent.system.len();
+            }
+        }
+        self.agent.hooks = self.sources.hooks(cwd)?;
+        for skipped in &self.agent.hooks.skipped {
+            host.notice(Notice::SkippedHook(skipped));
+        }
+        let mut servers = self.sources.mcp()?;
+        if let Some(doc) = &later.client_mcp {
+            servers.add(doc, None, Path::new("the ACP client"));
+        }
+        if inspect == Some(Inspect::Mcp) {
+            return Ok(Some(Opened::Mcp(servers)));
+        }
+        for skipped in &servers.skipped {
+            host.notice(Notice::SkippedMcp(skipped));
+        }
+        let (started, connecting) = if later.preview || servers.servers.is_empty() {
+            (mcp::Mcp::rooted(cwd), None)
+        } else {
+            let mut connecting = mcp::Connecting::spawn(&servers.servers, cwd);
+            if later.interactive {
+                (mcp::Mcp::rooted(cwd), Some(connecting))
+            } else {
+                let mut mcp = mcp::Mcp::rooted(cwd);
+                let waiting = connecting.take(&mut mcp, Some(mcp::join_cap()), &mut || {});
+                for line in &waiting {
+                    host.notice(Notice::McpPending(line));
+                }
+                let keep = if connecting.pending() {
+                    Some(connecting)
+                } else {
+                    None
+                };
+                (mcp, keep)
+            }
+        };
+        self.mcp_failed = started.failed.clone();
+        for failed in &self.mcp_failed {
+            host.notice(Notice::McpFailed(failed));
+        }
+        if !later.interactive {
+            self.activate_sandbox(&later)?;
+        }
+        self.agent.set_tools(self.profile.modules, started);
+        if !later.interactive {
+            self.agent.note_mcp_waited();
+        }
+        if let Some(connecting) = connecting {
+            self.agent.defer_mcp(connecting);
+        }
+        let (roles, role_errors) = self.sources.roles();
+        for e in &role_errors {
+            host.notice(Notice::SkippedRole(e));
+        }
+        if inspect == Some(Inspect::Roles) {
+            return Ok(Some(Opened::Roles(roles)));
+        }
+        self.role_list = roles.clone();
+        if self.profile.modules.agents && subagent::depth() == 0 {
+            self.agent.set_subagents(subagent::Host::new(
+                host.executable()?,
+                roles,
+                later.subagents,
+                0,
+            ));
+        }
+        self.servers = servers;
+        if !self.agent.messages.is_empty() {
+            // The estimate before finish ran without the system prompt or tools.
+            self.agent.context = self.agent.estimated_context();
+        }
+        Ok(None)
+    }
 }
 
 /// This directory's recent sessions, and the one the host picks.
@@ -846,6 +1006,77 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_trusted_workspace_does_not_spawn_git() {
+        let d = Dir::new("git-startup");
+        d.write("project/.git/HEAD", "ref: refs/heads/main\n");
+        std::fs::create_dir_all(d.0.join("home")).unwrap();
+        context::reset_git_spawns();
+        let Opened::Ready(mut ready) = prepare(
+            &d.0.join("home"),
+            &d.0.join("project"),
+            &Options {
+                trust: true,
+                git_context: true,
+                no_session: true,
+                model: Some("stub/test".into()),
+                ..Options::default()
+            },
+            &mut Script::default(),
+        )
+        .unwrap() else {
+            panic!("expected an agent");
+        };
+        assert_eq!(
+            context::git_spawns(),
+            0,
+            "git must wait for the first prompt"
+        );
+
+        struct Quiet;
+        impl crate::front_end::FrontEnd for Quiet {
+            fn event(&mut self, _: crate::front_end::Event<'_>) {}
+        }
+        ready.agent.set_complete(|request, _| {
+            assert_eq!(request.system.matches("\n\nGit: main").count(), 1);
+            Ok(provider::Reply {
+                content: Vec::new(),
+                stop: provider::Stop::EndTurn,
+                usage: provider::Usage::default(),
+            })
+        });
+        ready.agent.prompt("first", &mut Quiet).unwrap();
+        ready.agent.prompt("second", &mut Quiet).unwrap();
+        assert_eq!(context::git_spawns(), 1, "snapshot Git once per agent");
+    }
+
+    #[test]
+    fn git_status_runs_only_when_the_project_is_trusted() {
+        let root = std::env::temp_dir().join(format!("axio-git-trust-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (home, project) = (root.join("home"), root.join("project"));
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        assert!(
+            !git_status_allowed(&home, &project, &Options::default()),
+            "an untrusted project does not run git"
+        );
+        assert!(git_status_allowed(
+            &home,
+            &project,
+            &Options {
+                trust: true,
+                ..Options::default()
+            }
+        ));
+        let mut trust = settings::Trust::load(&home);
+        trust
+            .record(&home, &settings::project_root(&project), true)
+            .unwrap();
+        assert!(git_status_allowed(&home, &project, &Options::default()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn only_an_interactive_host_is_asked_to_trust_and_its_answer_is_kept() {
         let d = Dir::new("trust-ask");
         let (home, project) = (d.0.join("home"), d.0.join("project"));
@@ -915,6 +1146,90 @@ mod tests {
         );
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(!mark.exists(), "no MCP server started");
+    }
+
+    fn system_of(home: &Path, cwd: &Path, options: &Options) -> Result<String, String> {
+        match prepare(home, cwd, options, &mut Script::default())? {
+            Opened::Ready(p) => Ok(p.agent.system),
+            _ => Err("no agent".into()),
+        }
+    }
+
+    #[test]
+    fn a_settings_prompt_file_is_read_beside_its_settings() {
+        let d = Dir::new("prompt-files");
+        let (home, work) = (d.0.join("home"), d.0.join("work"));
+        std::fs::create_dir_all(work.join(".git")).unwrap();
+        std::fs::create_dir_all(work.join("sub")).unwrap();
+        d.write(
+            "home/settings.json",
+            r#"{"appendSystemPrompt": "@extra.md"}"#,
+        );
+        d.write("home/extra.md", "From the user's settings.");
+        d.write("work/extra.md", "From the checkout.");
+        d.write("work/sub/extra.md", "From the folder.");
+        d.write("work/sub/role.md", "From the folder.");
+        d.write(
+            "work/.axio/settings.json",
+            r#"{"systemPrompt": "@role.md"}"#,
+        );
+        d.write("work/role.md", "From the project.");
+        let options = Options {
+            no_session: true,
+            profile: Some("minimal".into()),
+            ..Options::default()
+        };
+        let sub = work.join("sub");
+        // Untrusted: the project's setting is left out, and the user's
+        // relative file is read from the settings folder, not the checkout.
+        let untrusted = system_of(&home, &sub, &options).unwrap();
+        assert!(
+            untrusted.contains("From the user's settings."),
+            "{untrusted}"
+        );
+        assert!(!untrusted.contains("From the checkout."), "{untrusted}");
+        assert!(!untrusted.contains("From the folder."), "{untrusted}");
+        assert!(
+            untrusted.starts_with("You are a coding agent"),
+            "{untrusted}"
+        );
+        let ignored = Options {
+            no_project_config: true,
+            ..options.clone()
+        };
+        assert_eq!(system_of(&home, &sub, &ignored).unwrap(), untrusted);
+        // Trusted: the project's file is read from the project root.
+        let trusted = Options {
+            trust: true,
+            ..options.clone()
+        };
+        let system = system_of(&home, &sub, &trusted).unwrap();
+        assert!(system.starts_with("From the project."), "{system}");
+        assert!(system.contains("From the user's settings."), "{system}");
+        // A flag stays relative to the working directory.
+        let flag = Options {
+            system_prompt: Some("@role.md".into()),
+            ..options
+        };
+        let system = system_of(&home, &sub, &flag).unwrap();
+        assert!(system.starts_with("From the folder."), "{system}");
+    }
+
+    #[test]
+    fn a_listing_needs_no_prompt_file() {
+        let d = Dir::new("listing-prompt");
+        let (home, work) = (d.0.join("home"), d.0.join("work"));
+        std::fs::create_dir_all(work.join(".git")).unwrap();
+        d.write("home/settings.json", r#"{"systemPrompt": "@missing.md"}"#);
+        for inspect in [Inspect::Mcp, Inspect::Roles] {
+            let options = Options {
+                no_session: true,
+                append_system_prompt: Some("@gone.md".into()),
+                inspect: Some(inspect),
+                ..Options::default()
+            };
+            assert!(prepare(&home, &work, &options, &mut Script::default()).is_ok());
+        }
     }
 
     #[test]
@@ -1000,5 +1315,195 @@ mod tests {
             assert_eq!(got, want);
             assert_eq!(host.said, ["pick of 1"]);
         }
+    }
+
+    fn undated(system: &str) -> String {
+        system
+            .lines()
+            .filter(|l| !l.starts_with("Date:"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn a_plain_prompt_does_not_need_a_startup_worker() {
+        let d = Dir::new("plain-prompt");
+        let (home, work) = (d.0.join("home"), d.0.join("work"));
+        std::fs::create_dir_all(&work).unwrap();
+        let open = |system_prompt| {
+            let options = Options {
+                interactive: true,
+                no_session: true,
+                system_prompt,
+                ..Options::default()
+            };
+            let Opened::Ready(p) = prepare(&home, &work, &options, &mut Script::default()).unwrap()
+            else {
+                panic!("ready");
+            };
+            p
+        };
+        let mut plain = open(Some("Keep it short.".into()));
+        assert!(!plain.background_startup());
+        assert!(plain.agent.system.is_empty());
+        plain.finish(&mut Script::default()).unwrap();
+        assert!(plain.agent.system.starts_with("Keep it short."));
+
+        assert!(open(Some("@prompt.md".into())).background_startup());
+        d.write("home/mcp.json", "{}");
+        assert!(open(None).background_startup());
+    }
+
+    #[test]
+    fn an_interactive_open_leaves_instructions_and_skills_for_after_the_frame() {
+        let d = Dir::new("defer-frame");
+        let (home, work) = (d.0.join("home"), d.0.join("work"));
+        std::fs::create_dir_all(&work).unwrap();
+        d.write("work/AGENTS.md", "MARKER-INSTRUCTION-xyz\n");
+        d.write(
+            "home/skills/demo/SKILL.md",
+            "---\nname: demo\ndescription: Demo skill.\n---\nFollow it.\n",
+        );
+        d.write(
+            "home/agents/helper.md",
+            "---\nname: helper\ndescription: Helps.\n---\nDo the thing.\n",
+        );
+        d.write(
+            "home/settings.json",
+            r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo hi"}]}]}}"#,
+        );
+        d.write(
+            "home/mcp.json",
+            r#"{"mcpServers":{"absent":{"command":"axio-setup-no-such-program"}}}"#,
+        );
+        d.write("home/profiles/std.json", r#"{"extends":"standard"}"#);
+        let mut session = session::Session::create(&session::dir_for(&home, &work), &work).unwrap();
+        session
+            .append(&crate::message::Message::user_text("remember this"))
+            .unwrap();
+        let path = session.path.clone();
+        let options = |interactive| Options {
+            interactive,
+            git_context: true,
+            append_system_prompt: Some("Prioritise tests.".into()),
+            resume: Resume::Named(path.clone()),
+            profile: Some("std".into()),
+            ..Options::default()
+        };
+        let Opened::Ready(p) =
+            prepare(&home, &work, &options(true), &mut Script::default()).unwrap()
+        else {
+            panic!("ready");
+        };
+        assert!(
+            !p.agent.system.contains("MARKER-INSTRUCTION-xyz"),
+            "project instructions wait until after the first frame"
+        );
+        assert!(
+            p.library.skills.is_empty(),
+            "skills wait until after the first frame"
+        );
+        assert!(p.background_startup());
+        let mut interactive = p;
+        interactive.finish(&mut Script::default()).unwrap();
+        assert!(interactive.agent.system.contains("Prioritise tests."));
+        assert_eq!(
+            interactive.agent.git_context,
+            Some((false, interactive.agent.system.len())),
+            "git belongs after the loaded prompt"
+        );
+        let Opened::Ready(sync) =
+            prepare(&home, &work, &options(false), &mut Script::default()).unwrap()
+        else {
+            panic!("ready");
+        };
+        assert_eq!(
+            undated(&interactive.agent.system),
+            undated(&sync.agent.system)
+        );
+        assert_eq!(interactive.agent.tool_names(), sync.agent.tool_names());
+        assert!(interactive.agent.tool_names().contains(&"Agent"));
+        assert_eq!(interactive.agent.context, sync.agent.context);
+        assert_eq!(
+            interactive
+                .library
+                .skills
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            sync.library
+                .skills
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            interactive
+                .role_list
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            sync.role_list
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert!(interactive.role_list.iter().any(|r| r.name == "helper"));
+        assert_eq!(interactive.agent.hooks.list(), sync.agent.hooks.list());
+        assert_eq!(
+            interactive
+                .servers
+                .servers
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            sync.servers
+                .servers
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert!(interactive.agent.system.contains("MARKER-INSTRUCTION-xyz"));
+        assert!(interactive.library.skills.iter().any(|s| s.name == "demo"));
+    }
+
+    #[test]
+    fn a_resumed_session_counts_instructions_before_the_first_prompt() {
+        let d = Dir::new("defer-compact");
+        let (home, work) = (d.0.join("home"), d.0.join("work"));
+        std::fs::create_dir_all(&work).unwrap();
+        d.write(
+            "home/profiles/tight.json",
+            r#"{"extends":"minimal","compactAt":0.1}"#,
+        );
+        d.write("work/AGENTS.md", &"Project rule. ".repeat(12_000));
+        let mut session = session::Session::create(&session::dir_for(&home, &work), &work).unwrap();
+        session
+            .append(&crate::message::Message::user_text("x".repeat(70_000)))
+            .unwrap();
+        let options = Options {
+            interactive: true,
+            resume: Resume::Named(session.path.clone()),
+            profile: Some("tight".into()),
+            model: Some("anthropic/claude-haiku-4-5".into()),
+            ..Options::default()
+        };
+        let Opened::Ready(mut p) = prepare(&home, &work, &options, &mut Script::default()).unwrap()
+        else {
+            panic!("ready");
+        };
+        let early = p.agent.context;
+        p.finish(&mut Script::default()).unwrap();
+        assert!(
+            p.agent.context > early,
+            "the system prompt was missing from the estimate, early {early} finished {}",
+            p.agent.context
+        );
+        assert!(
+            p.agent.context >= p.agent.compact_at(),
+            "a long resume with a large AGENTS.md should reach compact_at, context {} at {}",
+            p.agent.context,
+            p.agent.compact_at()
+        );
     }
 }
