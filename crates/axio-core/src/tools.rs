@@ -61,13 +61,14 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec::with_schema(
             "Read",
-            "Read a text file, or look at an image (PNG, JPEG, GIF or WebP). Text is cut at 2000 lines or 50KB; use offset and limit to page through larger files.",
+            "Read text or PNG/JPEG/GIF/WebP images. Text cap: 2000 lines or 50KB. Page with offset (1-based \
+                 start line) and limit (max lines). file_path: absolute or cwd-relative.",
             r#"{
                 "type": "object",
                 "properties": {
-                    "file_path": {"type": "string", "description": "File path, relative to the working directory or absolute"},
-                    "offset": {"type": "integer", "description": "1-based line to start from"},
-                    "limit": {"type": "integer", "description": "Maximum number of lines"}
+                    "file_path": {"type": "string"},
+                    "offset": {"type": "integer"},
+                    "limit": {"type": "integer"}
                 },
                 "required": ["file_path"],
                 "additionalProperties": false
@@ -75,7 +76,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         ToolSpec::with_schema(
             "Write",
-            "Write a file, creating parent directories and replacing any existing content.",
+            "Create or overwrite a file. Make needed parent dirs.",
             r#"{
                 "type": "object",
                 "properties": {
@@ -88,14 +89,16 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         ToolSpec::with_schema(
             "Edit",
-            "Replace exact text in a file. old_string must match exactly once, whitespace included; add surrounding lines to make it unique, or set replace_all to change every occurrence (handy for renames). An empty old_string creates a new file containing new_string.",
+            "Replace old_string with new_string. Exact match once, whitespace included. Add surrounding lines \
+                 to make it unique, or set replace_all (default false) for all matches, e.g. renames. Empty \
+                 old_string creates the file with new_string.",
             r#"{
                 "type": "object",
                 "properties": {
                     "file_path": {"type": "string"},
                     "old_string": {"type": "string"},
                     "new_string": {"type": "string"},
-                    "replace_all": {"type": "boolean", "description": "Replace every occurrence (default false)"}
+                    "replace_all": {"type": "boolean"}
                 },
                 "required": ["file_path", "old_string", "new_string"],
                 "additionalProperties": false
@@ -103,12 +106,13 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         ToolSpec::with_schema(
             "Bash",
-            "Run a bash command in the working directory. Returns stdout and stderr combined. Long output keeps its beginning and end, and the result names a log file holding the full output, which you can read or search.",
+            "Run Bash in cwd. Combined stdout/stderr. Long output: head and tail plus full log to read or \
+                 search. timeout kills after N ms (default 120000, max 600000).",
             r#"{
                 "type": "object",
                 "properties": {
                     "command": {"type": "string"},
-                    "timeout": {"type": "integer", "description": "Milliseconds before the command is killed (default 120000, at most 600000)"}
+                    "timeout": {"type": "integer"}
                 },
                 "required": ["command"],
                 "additionalProperties": false
