@@ -409,6 +409,20 @@ pub fn prepare(
     options: &Options,
     host: &mut dyn SetupHost,
 ) -> Result<Opened, String> {
+    prepare_with_session(home, cwd, options, host, None)
+}
+
+pub(crate) fn prepare_with_session(
+    home: &Path,
+    cwd: &Path,
+    options: &Options,
+    host: &mut dyn SetupHost,
+    saved: Option<(
+        session::Session,
+        Vec<crate::message::Message>,
+        crate::changes::Log,
+    )>,
+) -> Result<Opened, String> {
     let project = trusted_project(home, cwd, options, host)?;
     let config = settings::Settings::load(home, project.as_deref())?;
     let profile_name = options
@@ -504,13 +518,18 @@ pub fn prepare(
         Resume::Pick => Some(pick_session(&sessions, host)?),
         Resume::New => None,
     };
-    let source = if resume.is_some() {
+    let source = if resume.is_some() || saved.is_some() {
         "resume"
     } else {
         "startup"
     };
     let mut resumed = 0;
-    if let Some(path) = resume {
+    if let Some((file, messages, log)) = saved {
+        resumed = messages.len();
+        agent.messages = messages;
+        agent.changes = std::sync::Mutex::new(log);
+        agent.session = Some(file);
+    } else if let Some(path) = resume {
         agent.resume(path)?;
         resumed = agent.messages.len();
     } else if !options.no_session {

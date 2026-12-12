@@ -2,12 +2,12 @@
 //! core only through the interface the terminal front end uses: saved
 //! sessions (`session`), messages, and the turn events of `front_end`.
 //!
-//! So far it shows one saved session, read-only (`axio gui`, in a build
+//! It opens one saved session and continues it (`axio gui`, in a build
 //! with the `gui` feature).
 //!
 //! # Sub-agents
 //!
-//! When the app runs turns, sub-agents run as `axio agent` child processes,
+//! Sub-agents run as `axio agent` child processes,
 //! as they do from the terminal, of a CLI-only `axio` of the same version
 //! that ships beside the app, not in the app's own process. A child's crash
 //! or `panic = "abort"` cannot take the window down, the core stays
@@ -28,6 +28,8 @@ pub mod text_field;
 
 pub mod bench;
 pub mod components;
+mod markdown;
+mod prompt;
 pub mod theme;
 
 pub mod sidebar;
@@ -39,6 +41,7 @@ pub mod tools;
 mod composer;
 
 pub mod transcript;
+mod turn;
 mod usage;
 
 #[allow(dead_code)]
@@ -76,12 +79,13 @@ pub mod projects;
 
 pub const USAGE: &str = "Usage: axio gui [-s <session>] [--theme light|dark]
 
-Opens a saved session in the desktop app, read-only: by its file or its id,
+Opens an Axio-managed session in the desktop app by its file or its id,
 or the latest in this directory. In development.";
 
 /// `axio gui`: which session, then the window until it closes.
 pub fn main(args: &[String], home: &Path, cwd: &Path) -> Result<(), String> {
-    let (mut given, mut chosen, mut bench, mut stream) = (None, None, false, None);
+    let (mut given, mut chosen, mut bench, mut stream, mut capture) =
+        (None, None, false, None, false);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -92,6 +96,10 @@ pub fn main(args: &[String], home: &Path, cwd: &Path) -> Result<(), String> {
             }
             // The speed kit's runs (bench/gui.py).
             "--bench" => bench = true,
+            "--bench-capture-turn" => {
+                bench = true;
+                capture = true;
+            }
             "--bench-stream" => {
                 bench = true;
                 stream = Some(it.next().ok_or("--bench-stream needs a file")?);
@@ -105,10 +113,14 @@ pub fn main(args: &[String], home: &Path, cwd: &Path) -> Result<(), String> {
             .ok_or("no saved sessions in this directory; name one with -s")?,
     };
     let bench = if bench {
-        Some(bench::Bench::new(stream.map(Path::new))?)
+        let mut bench = bench::Bench::new(stream.map(Path::new))?;
+        if capture {
+            bench.enable_capture()?;
+        }
+        Some(bench)
     } else {
         None
     };
-    window::run(path, cwd.to_path_buf(), chosen, bench);
+    window::run(path, home.to_path_buf(), chosen, bench);
     Ok(())
 }
