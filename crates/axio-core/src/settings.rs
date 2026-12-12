@@ -25,7 +25,7 @@ pub struct Settings {
     pub compact_model: Option<String>,
     /// Fast mode by default, on models that have it.
     pub fast_mode: Option<bool>,
-    /// `dark`, `light` or `none` (no colour).
+    /// Colours for code blocks in the terminal: `dark`, `light` or `none`.
     pub theme: Option<String>,
     /// Replaces axio's base system prompt: text, or `@file`.
     pub system_prompt: Option<String>,
@@ -769,15 +769,19 @@ mod tests {
         let root = tmp("proj");
         std::fs::write(
             home.join("settings.json"),
-            r#"{"model": "anthropic/a", "effort": "high", "unknownKey": 1}"#,
+            r#"{"model": "anthropic/a", "effort": "high", "theme": "light", "unknownKey": 1}"#,
         )
         .unwrap();
         std::fs::create_dir_all(root.join(".axio")).unwrap();
-        std::fs::write(root.join(".axio/settings.json"), r#"{"model": "openai/b"}"#).unwrap();
+        std::fs::write(
+            root.join(".axio/settings.json"),
+            r#"{"model": "openai/b", "theme": "none"}"#,
+        )
+        .unwrap();
         let s = Settings::load(&home, Some(&root)).unwrap();
         assert_eq!(
-            (s.model.as_deref(), s.effort.as_deref()),
-            (Some("openai/b"), Some("high"))
+            (s.model.as_deref(), s.effort.as_deref(), s.theme.as_deref()),
+            (Some("openai/b"), Some("high"), Some("none"))
         );
         let s = Settings::load(&home, None).unwrap();
         assert_eq!(s.model.as_deref(), Some("anthropic/a"));
@@ -794,6 +798,9 @@ mod tests {
 
     #[test]
     fn dotted_keys_get_set_and_list() {
+        for (i, key) in KEYS.iter().enumerate() {
+            assert!(!KEYS[..i].contains(key), "duplicate setting {key}");
+        }
         let dir = tmp("dotted");
         let (user, project) = (dir.join("settings.json"), dir.join("project.json"));
         std::fs::write(
@@ -823,6 +830,11 @@ mod tests {
         assert_eq!(doc["subagents"]["roles"]["review"]["model"], "fast");
         assert_eq!(doc["effort"], "high");
         let files = [user.clone()];
+        write(&user, "theme", serde_json::json!("dark")).unwrap();
+        assert_eq!(
+            get(&files, "theme").unwrap(),
+            Some(serde_json::json!("dark"))
+        );
         write(&user, "systemPrompt", serde_json::json!("use this")).unwrap();
         assert_eq!(
             get(&files, "systemPrompt").unwrap(),
