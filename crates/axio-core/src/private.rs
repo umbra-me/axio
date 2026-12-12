@@ -60,6 +60,13 @@ pub fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .write_all(bytes)
 }
 
+/// A name in the system temp directory. Callers must create it exclusively.
+#[inline(never)]
+pub fn temporary_path(prefix: &str, suffix: &str) -> std::io::Result<PathBuf> {
+    let nonce = crate::crypto::base64url(&crate::crypto::random(6).map_err(std::io::Error::other)?);
+    Ok(std::env::temp_dir().join(format!("{prefix}-{}-{nonce}{suffix}", std::process::id())))
+}
+
 /// Where tool output logs go: `~/.axio/agent/logs` once set at startup.
 pub fn set_logs(dir: PathBuf) {
     let _ = LOGS.set(dir);
@@ -77,11 +84,7 @@ pub fn logs() -> std::io::Result<PathBuf> {
     if let Some(d) = FALLBACK.get() {
         return Ok(d.clone());
     }
-    let d = std::env::temp_dir().join(format!(
-        "axio-logs-{}-{}",
-        std::process::id(),
-        crate::crypto::base64url(&crate::crypto::random(6).map_err(std::io::Error::other)?)
-    ));
+    let d = temporary_path("axio-logs", "")?;
     // create_dir, not create_dir_all: it fails if someone made it first.
     std::fs::create_dir(&d)?;
     dir(&d)?;

@@ -27,6 +27,8 @@ pub struct Settings {
     pub fast_mode: Option<bool>,
     /// Colours for code blocks in the terminal: `dark`, `light` or `none`.
     pub theme: Option<String>,
+    /// An unfocused terminal's notification mode, off when not set.
+    pub notify: Option<Notify>,
     /// Replaces axio's base system prompt: text, or `@file`.
     pub system_prompt: Option<String>,
     /// Added to the system prompt: text, or `@file`.
@@ -37,6 +39,34 @@ pub struct Settings {
     pub permissions: PermissionSettings,
     #[serde(default)]
     pub subagents: Subagents,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Notify {
+    #[default]
+    Off,
+    Bell,
+    Osc,
+}
+
+impl Notify {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "off" => Some(Self::Off),
+            "bell" => Some(Self::Bell),
+            "osc" => Some(Self::Osc),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Bell => "bell",
+            Self::Osc => "osc",
+        }
+    }
 }
 
 /// `"permissions"` in settings.json, as in Claude Code.
@@ -136,6 +166,7 @@ impl Settings {
             compact_model: over.compact_model.or(self.compact_model),
             fast_mode: over.fast_mode.or(self.fast_mode),
             theme: over.theme.or(self.theme),
+            notify: over.notify.or(self.notify),
             system_prompt: over.system_prompt.or(self.system_prompt),
             append_system_prompt: over.append_system_prompt.or(self.append_system_prompt),
             permissions: PermissionSettings {
@@ -237,6 +268,7 @@ pub const KEYS: &[&str] = &[
     "fastMode",
     "theme",
     "compactModel",
+    "notify",
     "systemPrompt",
     "appendSystemPrompt",
     "sandboxNetwork",
@@ -761,6 +793,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn notifications_are_off_by_default_and_can_be_overridden() {
+        check_key("notify").unwrap();
+        assert_eq!(Settings::default().notify.unwrap_or_default(), Notify::Off);
+        for mode in [Notify::Off, Notify::Bell, Notify::Osc] {
+            let json = format!(r#"{{"notify":"{}"}}"#, mode.name());
+            let settings: Settings = serde_json::from_str(&json).unwrap();
+            assert_eq!(settings.notify, Some(mode));
+            assert_eq!(Notify::parse(mode.name()), Some(mode));
+            assert_eq!(
+                settings.clone().overlay(Settings::default()).notify,
+                Some(mode)
+            );
+            assert_eq!(Settings::default().overlay(settings).notify, Some(mode));
+        }
+        assert!(serde_json::from_str::<Settings>(r#"{"notify":"unknown"}"#).is_err());
     }
 
     #[test]
