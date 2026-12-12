@@ -528,7 +528,7 @@ fn program(words: &[Word]) -> Option<Part> {
 /// Why a command cannot be checked against Bash deny rules, if it cannot:
 /// it must be plain shell (see `plain`), and every program in it known.
 fn unclear(command: &str) -> Option<&'static str> {
-    match plain(command) {
+    match plain(command, &mut |_| {}) {
         Err(why) => Some(why),
         Ok(commands) => commands
             .iter()
@@ -545,7 +545,7 @@ fn unclear(command: &str) -> Option<&'static str> {
 /// words (`>`, `>>`, `<`, `2>`, `&>`, `2>&1`); and `#` comments. Everything
 /// else (here-documents, backslashes, `!`, brackets, `$(…)`, `$((…))`,
 /// other expansions) is outside it.
-fn plain(command: &str) -> Result<Vec<Vec<Word>>, &'static str> {
+fn plain(command: &str, inspect: &mut dyn FnMut(&Word)) -> Result<Vec<Vec<Word>>, &'static str> {
     const OUTSIDE: &str = "uses shell syntax axio does not check";
     let mut commands: Vec<Vec<Word>> = vec![Vec::new()];
     let mut word = Word {
@@ -556,7 +556,7 @@ fn plain(command: &str) -> Result<Vec<Vec<Word>>, &'static str> {
     let mut in_word = false;
     let mut operand = false;
     let mut it = command.chars().peekable();
-    let end_word =
+    let mut end_word =
         |commands: &mut Vec<Vec<Word>>, word: &mut Word, in_word: &mut bool, operand: &mut bool| {
             if *in_word {
                 let w = std::mem::replace(
@@ -567,6 +567,7 @@ fn plain(command: &str) -> Result<Vec<Vec<Word>>, &'static str> {
                         split: false,
                     },
                 );
+                inspect(&w);
                 if !std::mem::take(operand) {
                     commands.last_mut().expect("never empty").push(w);
                 }
@@ -747,9 +748,12 @@ fn host(url: &str) -> Option<String> {
 
 /// `path` made absolute against `cwd`, with `.` and `..` worked out.
 fn normalize(path: &str, cwd: &Path) -> PathBuf {
-    let joined = cwd.join(path);
+    normalize_path(&cwd.join(path))
+}
+
+pub(crate) fn normalize_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
-    for c in joined.components() {
+    for c in path.components() {
         match c {
             std::path::Component::ParentDir => {
                 out.pop();
@@ -849,6 +853,16 @@ pub struct Permissions {
 
 impl Permissions {
     pub fn decide(&self, tool: &str, input: &Value, cwd: &Path) -> Verdict {
+        let protected = match tool {
+            "Write" | "Edit" => input["file_path"]
+                .as_str()
+                .is_some_and(|p| crate::sandbox::dispatch_protected(&cwd.join(p))),
+            "Bash" => check_dispatch_bash(input["command"].as_str().unwrap_or(""), cwd).is_err(),
+            _ => false,
+        };
+        if protected {
+            return Verdict::Deny(DISPATCH_DENIED.into());
+        }
         if let Some(r) = self.deny.iter().find(|r| denies(r, tool, input, cwd)) {
             return Verdict::Deny(format!(
                 concat!(tool_status_text!(DENY_RULE_PREFIX), "{}"),
@@ -1002,6 +1016,58 @@ impl Permissions {
     }
 }
 
+pub(crate) const DISPATCH_DENIED: &str = "Axio dispatch state is protected from tool writes";
+
+pub(crate) fn check_dispatch_bash(command: &str, cwd: &Path) -> Result<(), &'static str> {
+    let user = ["USER", "LOGNAME", "USERNAME"]
+        .into_iter()
+        .find_map(|key| std::env::var(key).ok().filter(|value| !value.is_empty()));
+    check_dispatch_bash_paths(
+        command,
+        cwd,
+        &crate::context::home().join("dispatch"),
+        crate::context::user_home().as_deref(),
+        user.as_deref(),
+    )
+}
+
+fn check_dispatch_bash_paths(
+    command: &str,
+    cwd: &Path,
+    dispatch: &Path,
+    home: Option<&Path>,
+    user: Option<&str>,
+) -> Result<(), &'static str> {
+    let mut denied = false;
+    // Use the same literal words and redirections as the Bash deny checker.
+    // A general shell command needs the full profile's sandbox.
+    let _ = plain(command, &mut |word| {
+        if denied || word.text.is_empty() {
+            return;
+        }
+        let tilde = word
+            .text
+            .strip_prefix('~')
+            .and_then(|text| text.split_once('/'));
+        if tilde.is_some_and(|(name, _)| !name.is_empty() && Some(name) == user) {
+            // Bash may get a named home from the account database rather than HOME.
+            denied = true;
+            return;
+        }
+        // The scanner represents both $HOME and its braced form as $HOME.
+        let home_tail = tilde
+            .map(|(_, tail)| tail)
+            .or_else(|| word.text.strip_prefix("$HOME/"));
+        let candidate = if let Some(tail) = home_tail {
+            home.map(|dir| dir.join(tail.trim_start_matches('/')))
+        } else {
+            (!word.dynamic).then(|| cwd.join(&word.text))
+        };
+        denied = candidate.is_some_and(|path| crate::sandbox::is_dispatch_path(&path, dispatch));
+    });
+    if denied { Err(DISPATCH_DENIED) } else { Ok(()) }
+}
+
 /// A deny rule refuses a command if it covers any part of it.
 fn denies(rule: &Rule, tool: &str, input: &Value, cwd: &Path) -> bool {
     if tool == "Bash"
@@ -1096,6 +1162,91 @@ mod tests {
 
     fn bash(c: &str) -> Value {
         json!({"command": c})
+    }
+
+    #[test]
+    fn dispatch_bash_checks_home_forms_in_redirects_and_arguments() {
+        let home = std::env::temp_dir().join("axio-dispatch-home-policy-fixture");
+        let protected = home.join(".axio/agent/dispatch");
+        for base in ["~", "$HOME", "${HOME}"] {
+            let word = format!("{base}/.axio/agent/dispatch/jobs.json");
+            for command in [
+                format!("printf x > {word}"),
+                format!("cp fixture.txt {word}"),
+                format!("tee {word}"),
+                format!("mv backup {word}"),
+                format!("ln -f fixture.txt {word}"),
+            ] {
+                assert!(
+                    check_dispatch_bash_paths(
+                        &command,
+                        Path::new("."),
+                        &protected,
+                        Some(&home),
+                        None
+                    )
+                    .is_err(),
+                    "{command}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dispatch_bash_checks_named_tilde_paths() {
+        let home = std::env::temp_dir().join("axio-dispatch-named-home-fixture");
+        let protected = home.join(".axio/agent/dispatch");
+        for command in [
+            "mv backup ~fixture-user/.axio/agent/dispatch/jobs.json",
+            "ln -f fixture.txt ~fixture-user/.axio/agent/dispatch/jobs.json",
+            "tee ~current-user/elsewhere",
+        ] {
+            assert!(
+                check_dispatch_bash_paths(
+                    command,
+                    Path::new("."),
+                    &protected,
+                    Some(&home),
+                    Some("current-user")
+                )
+                .is_err(),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn built_in_dispatch_deny_holds_in_bypass_mode() {
+        let home = crate::context::home();
+        let cwd = std::env::current_dir().unwrap();
+        let protected = std::path::absolute(home.join("dispatch/jobs.json")).unwrap();
+        let policy = Permissions {
+            mode: Mode::Bypass,
+            ..Permissions::default()
+        };
+        for tool in ["Write", "Edit"] {
+            assert!(matches!(
+                policy.decide(tool, &json!({"file_path": protected}), &cwd),
+                Verdict::Deny(_)
+            ));
+        }
+        let command = format!("printf fixture > '{}'", protected.display());
+        assert!(matches!(
+            policy.decide("Bash", &bash(&command), &cwd),
+            Verdict::Deny(_)
+        ));
+        assert_eq!(
+            policy.decide(
+                "Write",
+                &json!({"file_path": home.join("notes.json")}),
+                &cwd
+            ),
+            Verdict::Allow
+        );
+        assert_eq!(
+            policy.decide("Bash", &bash("printf fixture"), &cwd),
+            Verdict::Allow
+        );
     }
 
     #[test]

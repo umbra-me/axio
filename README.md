@@ -38,8 +38,10 @@ axio -r                   # pick one of this directory's recent sessions
 axio --name "parser bug"  # name the session you are starting
 axio sessions --search parser
 axio export -o session.md # the last session here as Markdown, to read or pass on
+axio settings set effort high   # change a setting without starting a session
 axio update               # install the latest release (--check only looks)
-axio app                  # open the desktop app (macOS; in development, no download yet)
+axio doctor               # check the install and local configuration
+axio gui                  # the desktop app; axio app is the same command (see Pieces)
 ```
 
 ### Shell completions
@@ -99,6 +101,31 @@ Your keys, settings and sessions are not the installer's to remove: they
 stay in `~/.axio/agent` (or `AXIO_HOME`), and the uninstaller says so.
 Delete that folder to erase them. A project's own `.axio/` folder stays
 with the project.
+
+## Pieces
+
+The desktop app and later optional programs are pieces: their own
+executables, named `axio-<piece>`, installed beside `axio` or on `PATH`.
+`axio gui` opens the desktop app, and `axio app` is the same command. A
+build that includes the `gui` feature runs the app in this process.
+A build without it hands the command to `axio-gui`.
+
+A piece can add commands without a change to axio. `~/.axio/pieces.json`
+lists them:
+
+```json
+{"pieces": [{"name": "dictation", "path": "/absolute/path/to/axio-dictation", "commands": [{"name": "dictate", "summary": "push-to-talk, on this computer"}]}]}
+```
+
+`axio dictate` then hands off to that program, or to `axio-dictation` beside
+`axio` or in an absolute directory on `PATH` when `path` is absent. A
+relative path, and a `PATH` entry that is `.`, empty or relative, is not
+used. A command axio already knows stays axio's. If the file is missing,
+a symlink, or not this manifest, nothing changes.
+
+`ax pieces add <piece>` will install a piece. That command is not built
+yet. Until it is, put `axio-<piece>` beside `axio` or on `PATH` yourself.
+If it is not there, axio says it is not installed and names this section.
 
 ## Try work in progress
 
@@ -394,6 +421,13 @@ that runs other commands (`bash -c`, `eval`, `xargs`, `find -exec`, `trap`).
 Deny rules cannot see what a script or another program runs, so treat them as
 a guard against mistakes, and use the `sandbox` module or a container for a
 hard boundary.
+
+For the dispatch store, Axio's Bash check covers recognized literal words
+and redirect operands, including supported home prefixes. Variables other
+than HOME, command substitutions, globs, and computed paths need the full
+profile's OS sandbox. This includes changing into the dispatch directory
+and then referring to its contents by a relative path.
+
 Web search (the `websearch` module) is the one thing nothing asks about:
 Anthropic runs each search inside a reply, so there is no call for axio to
 hold, and hooks do not see it. The deny rule `WebSearch` turns it off, in
@@ -401,6 +435,20 @@ every mode.
 Sub-agents follow the same mode and rules, and their questions come to your
 terminal. Without a terminal (`-p`), a call that would ask is refused with a
 note on how to allow it. PreToolUse hooks can still allow, deny or ask.
+
+
+### Durable dispatch
+
+The optional dispatch piece treats Axio's agent tools as the adversary.
+Arbitrary code running as the same user is out of scope. The protected
+dispatch path blocks Write and Edit. The Bash check covers recognized
+literal words and redirect operands, including supported home prefixes.
+Variables other than HOME, command substitutions, globs, relative paths
+after changing into the dispatch directory, and other computed paths
+need the full profile's OS sandbox. Dispatch binds approvals to a CLI
+generation and the jobs file's identity and modification time. A detected
+rewrite pauses jobs before they can fire. Real unattended firing stays
+gated off until the owner approves it. See the [dispatch crate](crates/axio-dispatch/README.md).
 
 ## Sub-agents
 
@@ -513,6 +561,41 @@ project's `.axio/settings.json` overrides them, but project configuration
 trust the project: axio asks once, remembers the answer in
 `~/.axio/agent/trust.json`, and `--trust` or `--no-project-config` decide it for
 one run. Flags beat environment variables, which beat settings.
+
+`axio settings` reads and changes these files without starting a session,
+signing in or touching the network, so it works on a fresh machine or
+offline. With no arguments at a terminal it opens the list `/settings` shows.
+Like `/settings`, it saves each change as it is made rather than on Esc, so
+a closed terminal or Ctrl-C never loses a change; Esc leaves. For scripts:
+
+```sh
+axio settings get effort
+axio settings set statusLine.afterTurn '["context","speed"]'
+axio settings set fastMode true      # the value is JSON when it parses, else text
+axio settings set compactModel null  # null removes the key
+axio settings set compactModel -- --project  # after --, a value can start with -
+axio settings list --json            # every setting that is set
+axio settings path                   # the files in effect, in the order they apply
+```
+
+`get` and `list` show the values in effect, merged as a session merges them:
+the project file over yours, a `null` leaving your value, and hooks from both
+files. Keys are dotted; an unknown one is refused with the closest known key
+named (hook events too). A value a session would refuse at start, such as an
+unknown `permissions.defaultMode` or a rule that does not parse, is refused,
+and so is a value of the wrong kind. Writes keep the file's other keys and
+nesting, hold a lock beside the file (`.settings.json.lock`) so two writers
+never lose each other's change, and replace the file whole through a
+temporary file at `0600`, as `auth.json` is written. A file that does not
+parse, is not a JSON object or is not a regular file is never written over.
+
+`--project` reads and writes this project's `.axio/settings.json` instead.
+It says whether the project is trusted before writing, writes an untrusted
+project only with `--force` (its settings apply once you trust it), and
+refuses a `.axio` folder or settings file that is a link, or a settings file
+that is not a regular file, so a project cannot point the write elsewhere.
+Options come before the command; the list itself always changes your own
+settings, so `--project` works with `get`, `set` and `list`.
 
 ## Hooks and plugins
 

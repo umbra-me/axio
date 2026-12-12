@@ -938,7 +938,7 @@ pub fn run(launch: crate::Launch) -> Result<(), String> {
                 );
             }
             ("/settings", _) => {
-                interactive::settings(&mut agent, &mut term, &home, &mut models);
+                interactive::settings(Some(&mut agent), &mut term, &home, &mut models);
                 // Status line changes apply at once.
                 if let Ok(c) = settings::Settings::load(&home, project.as_deref()) {
                     status_line = c.status_line;
